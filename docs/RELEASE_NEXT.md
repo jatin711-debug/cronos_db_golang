@@ -8,7 +8,9 @@ disks, recovery and upgrade drills at production size).
 
 It fixes the two limits the v0.14.1 notes list: events delivered a second
 time when a partition's leadership moves, and the copy a starting node made
-and then refused. Neither lost or skipped an event.
+and then refused. It also fixes a partition that could stay without a leader
+while one link between two nodes was down. None of them lost or skipped an
+event.
 
 ## Fixes
 
@@ -67,6 +69,31 @@ and then refused. Neither lost or skipped an event.
   by an earlier version are replaced or removed by the next snapshot of that
   partition; they can be deleted while the node is stopped.
 
+- **A partition gets a leader again while one link is down.** When the link
+  between a partition's leader and the node that decides elections failed,
+  and both still reached the third node, that node was elected in the
+  leader's place, as it should be. But before it leads, a node asks the other
+  replicas where their logs end, and it refused while the old leader held
+  more: the old leader had appended a publish that neither follower received.
+  The node that decides cannot reach the old leader, so it saw no reason to
+  elect anyone else, and the partition took no publishes until the link came
+  back. It happened once in CI, on `main` after v0.14.1 (production checks
+  run 45164620465): only 72 of the 150 publishes the partition test expects
+  went through in 90 seconds.
+
+  The election had already shown that such an entry was never acknowledged.
+  It heard from enough replicas to include one with every acknowledged
+  write, each first fenced so that the old leader could not have anything
+  acknowledged after, and it chose the replica with the most of the log. The
+  election now records that, with where the chosen node's log ended. The
+  chosen node leads despite a replica that holds more, provided everything
+  that replica holds beyond it is of a term before the fence and its own log
+  still reaches where it was elected; the old leader's extra entry is removed
+  when it next follows. Everything else still holds the node back as before:
+  a lost or shortened log, entries written since the election, an election
+  that could not rule out a loss (one in-sync replica), and a leadership that
+  came by handoff.
+
 ## Compatibility
 
 - **On disk:** nothing changes.
@@ -76,6 +103,12 @@ and then refused. Neither lost or skipped an event.
   before; so do handoffs decided by a node of an older build. The full copy
   uses the same message as before, sent more often, and deltas are unchanged
   for a follower.
+- **Cluster metadata:** a partition's committed assignment gains `elected`,
+  the record of the election that chose its leader. A node of an older build
+  ignores it, and an update it proposes drops it; the leader then waits as
+  before. During a rolling upgrade a partition can still be held back in the
+  case above until both the node that decides elections and the node it
+  elects run the new build.
 - **Flags:** none added, removed or changed.
 
 ## Verification
@@ -90,6 +123,13 @@ and then refused. Neither lost or skipped an event.
   before it completes, and goes ahead when the leader does not report it;
   and a joining node copies only an empty partition once the cluster state
   is read.
+- New tests for the leader elected while one link is down: the case met in
+  CI, from the election to the take-up, with the record surviving the
+  placement change that followed it; and the cases that still hold a node
+  back: its log shorter than when it was elected, a replica ahead with
+  entries from after the fence, an election with one in-sync replica, a
+  record that names another node, a handoff, and an update from an older
+  build.
 - `TestLeaderThatReturnsDoesNotDeliverAgainWhatWasFinished` (acceptance,
   three nodes as processes): fails on v0.14.1 with 230 events delivered twice
   after the leader's return, passes with 7.

@@ -716,6 +716,10 @@ func (f *ClusterFSM) applyUpdatePartition(payload json.RawMessage) interface{} {
 		existing.TransferTo = info.TransferTo
 		existing.TransferStartedMs = info.TransferStartedMs
 		existing.Retiring = info.Retiring
+		// The proposer carries the record forward with the leader it describes;
+		// an update from a build that does not know it drops it, and the
+		// leader then takes the partition up as it did before the record.
+		existing.Elected = info.Elected
 		// Every change raises the epoch. A proposal may ask for a higher one:
 		// replicas restored from a backup have accepted epochs this cluster
 		// never issued, and would refuse a leader below them.

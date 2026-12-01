@@ -168,6 +168,30 @@ type PartitionInfo struct {
 	// replicating to them and enough of Replicas hold everything it had then
 	// (see Manager.releaseRetired).
 	Retiring []string `json:"retiring,omitempty"`
+	// Elected is what the election that chose LeaderID established, when it
+	// could rule out losing an acknowledged write. It is nil after a
+	// handoff, after an election without that guarantee, and in an
+	// assignment from a build that does not record it.
+	Elected *ElectionRecord `json:"elected,omitempty"`
+}
+
+// ElectionRecord describes an election that heard from enough replicas, each
+// first fenced at FenceEpoch, to know that the leader it chose held every
+// acknowledged write. A leader of an older epoch could not have anything
+// acknowledged after the fence: too few replicas still accepted it. So a
+// replica that holds entries beyond the chosen leader's log, all of them of a
+// term below FenceEpoch, holds nothing that was acknowledged. The leader may
+// take the partition up regardless (see Manager.mayTakeUp), provided its log
+// still reaches where it ended when it was elected.
+type ElectionRecord struct {
+	// Leader is the node the election chose.
+	Leader string `json:"leader"`
+	// FenceEpoch is the epoch at which the replicas the election heard from
+	// stopped accepting older leaders before they answered.
+	FenceEpoch int64 `json:"fence_epoch"`
+	// LastOffset and LastTerm are where Leader's log ended when it was chosen.
+	LastOffset int64 `json:"last_offset"`
+	LastTerm   int64 `json:"last_term"`
 }
 
 // clone returns a copy that shares no slices or maps with the receiver.
@@ -176,6 +200,10 @@ func (p PartitionInfo) clone() PartitionInfo {
 	p.ISR = append([]string(nil), p.ISR...)
 	p.Requires = append([]string(nil), p.Requires...)
 	p.Retiring = append([]string(nil), p.Retiring...)
+	if p.Elected != nil {
+		elected := *p.Elected
+		p.Elected = &elected
+	}
 	if p.ReplicaOffsets != nil {
 		offsets := make(map[string]int64, len(p.ReplicaOffsets))
 		for id, offset := range p.ReplicaOffsets {
