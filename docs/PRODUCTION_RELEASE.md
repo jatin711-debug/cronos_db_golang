@@ -1,5 +1,28 @@
 # Production release requirements
 
+**v0.14.2 fixes the events delivered again when a partition's leadership
+moves**, which the v0.14.1 notes list as known limits: a node that returns
+leads again only once it holds what its consumer groups finished while it
+was away, and followers keep up with what the groups finish however much
+lies above their floors. It also stops a starting node from copying a log it
+already holds, gives a partition a leader while one link between two nodes
+is down, and updates OpenTelemetry (GO-2026-6975, GO-2026-6974) and the
+dashboard's router for advisories published since v0.14.1. It changes no flag, client API or on-disk format, and going
+back to v0.14.1 needs nothing; see the [v0.14.2 notes](RELEASE_V0.14.2.md).
+The release gates (a 24-hour soak, a soak on separate hosts, power-loss
+testing on real disks, production-sized drills) are still open.
+
+## v0.14.2 release
+
+The [v0.14.2 notes](RELEASE_V0.14.2.md) describe the changes and the tests
+that checked them. The chart and default image tag are `0.14.2`. The release
+workflow builds, scans and tests the images and publishes them to
+`ghcr.io/jatin711-debug/cronos-db` with attested provenance, an SBOM and a
+cosign signature; the same index is copied to `johnny711dock/cronos-db`.
+Publication status, checksums and the exact deployment digest are on the
+[release page](https://github.com/jatin711-debug/cronos_db_golang/releases/tag/v0.14.2).
+This release makes no new capacity claim.
+
 **v0.14.1 takes costs off a leader's publish, acknowledgement and read
 paths**: in the soak at 450 publishes per second the nodes that lead
 partitions use about a fifth of a core where v0.14.0 used a third to two

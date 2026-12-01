@@ -1,18 +1,47 @@
-# CronosDB, next release (unreleased)
+# CronosDB v0.14.2
 
-These notes collect what changed since v0.14.1. The version number is chosen
-when the release is cut. It is not 1.0: the release gates of the
+This release fixes the limits the v0.14.1 notes list: events delivered a
+second time when a partition's leadership moves, and the copy a starting node
+made and then refused. It also fixes a partition that could stay without a
+leader while one link between two nodes was down. None of them lost or
+skipped an event. It updates OpenTelemetry and the dashboard's router for
+advisories published since v0.14.1. It changes no flag, client API or
+on-disk format; a
+replication reply and the cluster metadata gain fields that v0.14.1 ignores.
+It is not 1.0: the release gates of the
 [1.0 readiness review](RELEASE_READINESS_1.0.0_2026-10-28.md) are still open
 (a passing 24-hour soak, a soak on separate hosts, power-loss testing on real
 disks, recovery and upgrade drills at production size).
 
-It fixes the two limits the v0.14.1 notes list: events delivered a second
-time when a partition's leadership moves, and the copy a starting node made
-and then refused. It also fixes a partition that could stay without a leader
-while one link between two nodes was down. None of them lost or skipped an
-event.
+## Who should upgrade
 
-## Fixes
+Every clustered deployment. All three fixes are in how replicas take over,
+hand over and catch up a partition. A single node gains the dependency
+updates: tracing that parses W3C baggage from clients, and the dashboard.
+
+The supported upgrade from v0.14.1 is unchanged: stop every node, replace the
+binary or image, and start them again; data directories are kept. Nothing is
+converted at the first start, and going back to v0.14.1 is the same
+procedure.
+
+## What behaves differently
+
+- **A handoff of leadership waits for its target to hold the consumer
+  progress**, as well as the log. The wait comes before the leader stops
+  taking publishes, so the time publishes are refused does not grow; a
+  handoff to a node that was away can start a little later.
+- **Followers are sent the consumer progress in one pass** when their
+  connection is made and every 30 minutes, page after page, instead of a page
+  every half second; in between they are sent deltas, which now carry a large
+  backlog in pieces instead of falling back to the full copy.
+- **A node that starts with a log of its own catches up as a follower**
+  instead of downloading a copy of the whole partition first.
+- **A replica elected while the old leader is still running leads at once**
+  when the election shows that what the old leader holds beyond it was never
+  acknowledged. Those entries are removed from the old leader when it next
+  follows; their publishers had not been told they were accepted.
+
+## Changes
 
 - **A node that returns leads again only once it knows what was finished
   while it was away.** A partition's leadership was handed back to a returning
@@ -94,6 +123,20 @@ event.
   that could not rule out a loss (one in-sync replica), and a leadership that
   came by handoff.
 
+## Security
+
+- **OpenTelemetry v1.47.0**, from v1.45.0. GO-2026-6975: parsing the W3C
+  `baggage` header of a gRPC request could allocate far more memory than the
+  header's size; the tracing interceptor extracts it from every traced
+  stream. GO-2026-6974: span attributes made of U+FFFD runes escaped the
+  attribute length limit. With it come protobuf v1.36.12, grpc-gateway
+  v2.30.0 and newer genproto, which it requires.
+- **react-router 7.18.7** in the dashboard, from 7.18.4: GHSA-2rq8-3rm6-2w8f
+  and GHSA-qhgm-jj2j-75wj (high). Both concern applications that React
+  Router renders, or loads data for, on a server. The dashboard has no such
+  server: it is a static bundle that calls the node's API. The update clears
+  the audit of what it ships.
+
 ## Compatibility
 
 - **On disk:** nothing changes.
@@ -133,3 +176,38 @@ event.
 - `TestLeaderThatReturnsDoesNotDeliverAgainWhatWasFinished` (acceptance,
   three nodes as processes): fails on v0.14.1 with 230 events delivered twice
   after the leader's return, passes with 7.
+
+Before the release:
+
+- **CI** on the pull request of the last fix (run 46621802666): every job
+  passed, including the race suite, govulncheck, the dashboard's tests and
+  audit, the fault campaign and the chart's startup with the
+  network-partition test.
+- **Nightly** on the same commit (run 46621808148): every job passed: the
+  acceptance suite three times in a row; the container suite three times
+  (network partitions, and a restart with more undelivered than the
+  containers' memory); the rolling upgrade from v0.14.1 with a rollback;
+  `TestPowerLoss` with `every_event` and with `batch`; and the soak's remote
+  mode against three nodes driven by command (20 minutes; a leader lost, a
+  leader frozen, a node replaced with an empty one). Over the whole run the
+  soak delivered 15 events a second time to each consumer group. The same
+  job on v0.14.1, in the scheduled run of 30 November (run 46432144133),
+  repeated 848.
+- **govulncheck** v1.10.0 finds no vulnerability, and `npm audit` none in
+  what the dashboard ships.
+
+## Known limits
+
+Unchanged from v0.14.1, and this release makes no new capacity claim. Every
+soak so far ran on one host, so the separate-host soak gate stays open.
+
+- **A failover still delivers some events again.** Consumers must handle
+  repeats in any case. What changed is how many: a returning leader no longer
+  repeats what was finished while it was away, and followers no longer fall
+  behind on what the groups finish in a long run. In the nightly soak, 848
+  repeats per group became 15. A leader that dies before
+  its last completions reach a follower still has those events delivered
+  again by the next one.
+- **During a rolling upgrade from v0.14.1** the leader elected while one link
+  is down can still wait for the link, as before, until both the node that
+  decides elections and the node it elects run v0.14.2.

@@ -29,6 +29,26 @@ not on separate hosts or Kubernetes; power loss was not tested; and the
 latencies are those of a shared desktop machine. A 24-hour run of `TestSoak` on
 one machine is the next step, before the separate-host run.
 
+## v0.14.2 — 2026-12-01
+
+The nightly workflow on the commit of the last fix (run 46621808148)
+ran the acceptance suite three times in a row, the container
+suite three times, the rolling upgrade from v0.14.1 with a rollback,
+`TestPowerLoss` with `every_event` and `batch`, and the soak's remote mode
+against three nodes driven by command; all passed. The soak (20 minutes at 50
+publishes per second with bursts, encrypted WAL, `every_event`, three
+disruptions) delivered 15 events a second time to each consumer group over
+the whole run; the same job on v0.14.1, in the scheduled run of 30 November
+(run 46432144133), repeated 848. CI on the pull request (run
+46621802666) passed every job.
+
+The container suite's partition test spent up to 90 seconds, in one run of
+three, re-reading a replica whose log changed while the test compared the
+replicas at the end. It did so on v0.14.1 too (run 46432144133); the test
+passed each time.
+
+This does not close the gates below: every run was on one host.
+
 ## v0.14.1 — 2026-11-23
 
 The nightly workflow ran the acceptance suite three times in a row, the
