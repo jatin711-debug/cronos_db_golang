@@ -25,7 +25,8 @@ import (
 //
 // Every node then follows the committed assignment: it promotes itself when it
 // is named leader, unless another replica holds more of the log than it does
-// (see mayTakeUp), and steps down when another node is.
+// that may have been acknowledged (see mayTakeUp), and steps down when another
+// node is.
 
 // ReplicaPosition describes where one replica's log ends.
 type ReplicaPosition struct {
@@ -273,6 +274,15 @@ func (m *Manager) replicaPositions(partitionID int32, nodes map[string]string) m
 	return m.fencedPositions(partitionID, nodes, 0)
 }
 
+// fencesReplicas reports whether position queries for an election fence the
+// replicas that answer (see fencedPositions).
+func (m *Manager) fencesReplicas() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, ok := m.positions.(ReplicaFencer)
+	return ok
+}
+
 // fencedPositions is replicaPositions for an election. With fenceEpoch above
 // zero every replica that answers has first stopped accepting leaders of an
 // older epoch, so no answer can be overtaken by a leader that is being
@@ -481,6 +491,7 @@ func (m *Manager) electNewLeader(partitionID int32, info *PartitionInfo) {
 			vacant := info.clone()
 			vacant.LeaderID, vacant.Epoch = "", info.Epoch+1
 			vacant.TransferTo, vacant.TransferStartedMs = "", 0
+			vacant.Elected = nil
 			if err := store.ProposePartition(&vacant, false); err != nil {
 				log.Printf("[CLUSTER] Partition %d: recording that leader %s is gone failed: %v", partitionID, oldLeader, err)
 				return
@@ -512,7 +523,10 @@ func (m *Manager) electNewLeader(partitionID int32, info *PartitionInfo) {
 	}
 
 	newLeader := ""
-	var positions map[string]ReplicaPosition
+	var (
+		positions map[string]ReplicaPosition
+		elected   *ElectionRecord
+	)
 	if hasPositions {
 		positions = m.fencedPositions(partitionID, candidates, fenceEpoch)
 		need, guaranteed := cleanElectionQuorum(len(members), m.config.MinInSyncReplicas)
@@ -522,6 +536,9 @@ func (m *Manager) electNewLeader(partitionID int32, info *PartitionInfo) {
 			return
 		}
 		newLeader = m.mostCompleteCapableReplica(partitionID, positions, info.Requires)
+		if chosen, ok := positions[newLeader]; ok && guaranteed && fenceEpoch > 0 && m.fencesReplicas() {
+			elected = &ElectionRecord{Leader: newLeader, FenceEpoch: fenceEpoch, LastOffset: chosen.LastOffset, LastTerm: chosen.LastTerm}
+		}
 	} else {
 		aliveIDs := make(map[string]bool, len(alive))
 		for id := range alive {
@@ -548,6 +565,7 @@ func (m *Manager) electNewLeader(partitionID int32, info *PartitionInfo) {
 		State:          PartitionStateOnline,
 		ReplicaOffsets: info.ReplicaOffsets,
 		Retiring:       slices.DeleteFunc(slices.Clone(info.Retiring), func(id string) bool { return id == newLeader }),
+		Elected:        elected,
 	}
 	if store != nil {
 		if err := store.ProposePartition(updated, false); err != nil {
@@ -637,7 +655,7 @@ func (m *Manager) reconcileLocalLeadership() {
 			if transferTo != "" {
 				members = append(members, transferTo)
 			}
-			if !m.mayTakeUp(partitionID, epoch, members, alive) {
+			if !m.mayTakeUp(partitionID, epoch, members, alive, committed.Elected) {
 				continue
 			}
 		}
@@ -705,9 +723,19 @@ func (m *Manager) reconcileLocalLeadership() {
 // partition. A node that holds the partition goes on what it hears, as
 // before, so that a failover does not wait for a replica that is down.
 //
+// A replica that holds more is no reason to wait when the election that chose
+// this node shows its extra entries were never acknowledged (see
+// ElectionRecord): they are all of a term before the election's fence, and
+// this node's log still reaches where it ended when it was chosen. That is
+// the leader the election replaced, cut off from the node that decided it but
+// not from this one, with publishes it had appended and could no longer have
+// confirmed. Waiting for it would hold the partition without a leader until
+// the link came back, since the node that decides cannot see the replica it
+// would wait for, and so never elects another (replaceLeadersThatDoNotLead).
+//
 // The check is made when this process takes a partition up, not on every
 // round while it leads it.
-func (m *Manager) mayTakeUp(partitionID int32, epoch int64, members []string, alive map[string]string) bool {
+func (m *Manager) mayTakeUp(partitionID int32, epoch int64, members []string, alive map[string]string, elected *ElectionRecord) bool {
 	nodeID := m.config.NodeID
 	m.takeUpMu.Lock()
 	_, leading := m.takenUp[partitionID]
@@ -738,13 +766,19 @@ func (m *Manager) mayTakeUp(partitionID int32, epoch int64, members []string, al
 		m.holdBack(partitionID, epoch, "unreadable", "the end of its own log could not be read")
 		return false
 	}
-	answered, ahead := 0, ""
+	vouched := elected != nil && elected.Leader == nodeID &&
+		!moreComplete(ReplicaPosition{LastOffset: elected.LastOffset, LastTerm: elected.LastTerm}, own)
+	answered, ahead, unacknowledged := 0, "", ""
 	for id, position := range positions {
 		if id == nodeID {
 			continue
 		}
 		answered++
-		if moreComplete(position, own) && (ahead == "" || moreComplete(position, positions[ahead])) {
+		switch {
+		case !moreComplete(position, own):
+		case vouched && position.LastTerm < elected.FenceEpoch:
+			unacknowledged = id
+		case ahead == "" || moreComplete(position, positions[ahead]):
 			ahead = id
 		}
 	}
@@ -757,6 +791,12 @@ func (m *Manager) mayTakeUp(partitionID int32, epoch int64, members []string, al
 	case own.Epoch == 0 && others > 0 && answered == 0:
 		m.holdBack(partitionID, epoch, "unconfirmed", "this node has never held the partition, and no other replica has said yet where its log ends")
 		return false
+	}
+	if unacknowledged != "" {
+		position := positions[unacknowledged]
+		log.Printf("[CLUSTER] Partition %d: taking up the leadership at epoch %d although %s holds more of the log (through offset %d, term %d) than this node (through offset %d, term %d): "+
+			"it was elected at a fence of epoch %d, and entries of an older term that it lacks were never acknowledged",
+			partitionID, epoch, unacknowledged, position.LastOffset, position.LastTerm, own.LastOffset, own.LastTerm, elected.FenceEpoch)
 	}
 	return true
 }
@@ -1303,6 +1343,7 @@ func (m *Manager) advanceTransfers() {
 			done.Replicas, done.ISR = withNode(info.Replicas, target), withNode(info.ISR, target)
 		}
 		done.State, done.TransferTo, done.TransferStartedMs = PartitionStateOnline, "", 0
+		done.Elected = nil // the target was shown to hold the leader's log, not elected
 		if err := store.ProposePartition(&done, false); err != nil {
 			log.Printf("[CLUSTER] Partition %d: failed to complete handoff to %s: %v", partitionID, target, err)
 			continue
