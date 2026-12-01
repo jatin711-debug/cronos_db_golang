@@ -196,6 +196,15 @@ Before the release:
 - **govulncheck** v1.10.0 finds no vulnerability, and `npm audit` none in
   what the dashboard ships.
 
+The release workflow (run 46635178248) built both images from the tag, scanned
+them, ran the network-partition and memory-limited restart tests on the amd64
+image and started the arm64 one, then published them as one index,
+`sha256:474185a6adfe3d4e9c8f51a9dc2d148881ff2be87d2064a3cae9f542c8242256`, with attested provenance, an SPDX SBOM and a cosign signature. The
+index was copied unchanged, signature and attestations included, to
+`johnny711dock/cronos-db:0.14.2` and `:latest`. `gh attestation verify` accepts
+its provenance and its SBOM under both names. A dry run of the workflow on the
+release commit (run 46631598851) had passed before the tag was made.
+
 ## Known limits
 
 Unchanged from v0.14.1, and this release makes no new capacity claim. Every

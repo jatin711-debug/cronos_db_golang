@@ -15,7 +15,8 @@ for publication status and image evidence:
 ```bash
 docker pull johnny711dock/cronos-db:0.14.2    # :latest selects the current stable release
 docker pull ghcr.io/jatin711-debug/cronos-db:0.14.2
-# For immutable deployments, pin the digest in the release's IMAGE_DIGEST asset.
+# The tested v0.14.2 image (linux/amd64 and linux/arm64), pinned for immutable deployments:
+docker pull johnny711dock/cronos-db@sha256:474185a6adfe3d4e9c8f51a9dc2d148881ff2be87d2064a3cae9f542c8242256
 ```
 
 From v0.14.0 the release workflow publishes each image itself. It carries
