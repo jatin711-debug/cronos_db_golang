@@ -29,6 +29,47 @@ not on separate hosts or Kubernetes; power loss was not tested; and the
 latencies are those of a shared desktop machine. A 24-hour run of `TestSoak` on
 one machine is the next step, before the separate-host run.
 
+## Separate-host soak — 2026-12-01
+
+The first run of `TestSoak` with its nodes on separate machines: v0.14.2 on
+four RunPod CPU pods in one data center (EU-RO-1), each on a different
+physical host (their kernels' boot IDs differ). Three nodes of 2 vCPUs and 4
+GB, run as `scripts/soak/local-remote-node.sh` runs them (384 MiB memory
+limit, 8 MiB segments, `every_event`, encrypted WAL, replication TLS); the
+soak itself on the fourth pod, 4 vCPUs. The pods reached each other through
+SSH tunnels, since CPU pods have no private network: TCP only, which is all
+the default membership uses.
+
+Two hours at 100 publishes per second with bursts of 500, 100,000 delayed
+events seeded, and all seven disruptions:
+
+| Disruption | Publishes again after | Reconciled after |
+|---|---|---|
+| Leader lost (node2, leading two partitions, down 2m23s) | 0.3 s | 151 s |
+| Leader frozen for 20 s | | 25 s |
+| Leader lost while another node caught up | 0.3 s | 188 s |
+| CDC destination down for 7 min (364 requests refused) | | 443 s |
+| Consumer group slow, then offline, 48,484 events behind | | 434 s |
+| A node replaced with an empty one (1,022 MiB lost) | | 59 s |
+| Whole cluster killed and started again | 6.4 s | 13 s |
+
+904,972 events were acknowledged; every one was delivered to both consumer
+groups and exported, and the replicas' logs were equal at the end. 8,665 and
+9,466 deliveries repeated an event the group had already received, about 1%.
+Heap in use stayed under 250 MiB per node.
+
+The run failed on 162 deliveries that arrived 1 to 3 ms before their time by
+the clock of the soak's host, each under its right scheduled time: the nodes
+delivered on time by their own clocks. The soak had no allowance for the
+clocks of other hosts, which the network-partition test has; it now measures
+them the same way (see [Fault testing](FAULT_TESTING.md#the-separate-host-soak)).
+The pods were gone before the clocks could be compared directly.
+
+Not shown yet: one node's resident memory rose by about 66 MiB an hour over
+the two hours and the other two stayed flat, which only a longer run can tell
+apart from growth that levels off. The gate asks for 24 to 72 hours; this was
+two, in one data center, over SSH tunnels.
+
 ## v0.14.2 — 2026-12-01
 
 The nightly workflow on the commit of the last fix (run 46621808148)

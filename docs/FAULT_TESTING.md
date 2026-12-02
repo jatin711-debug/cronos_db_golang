@@ -103,6 +103,16 @@ the bytes its data takes, and print its log. At the end it checks, as it does
 locally, that every acknowledged event was delivered to each group on time
 and once, and that the replicas' logs are equal.
 
+Each host keeps its own clock. A node delivers an event when its clock reaches
+the event's time, which by the clock of the machine running the soak can be a
+few milliseconds before. So in this mode the soak asks every node for its time
+throughout the run, as the network-partition test does, and fails only
+deliveries earlier than the nodes' clocks were seen ahead of its own, and
+every delivery under another time than the event was published with. The
+summary gives both counts (`early_deliveries` and `early_by_local_clock`) and
+the allowance (`clock_ahead_ms`). Keep the hosts' clocks synchronised (NTP or
+chrony): the allowance follows whatever difference it measures.
+
 ```json
 {
   "ca": "certs/ca.crt", "cert": "certs/client.crt", "key": "certs/client.key",
