@@ -70,6 +70,13 @@ import (
 // single-host evidence: it finds lost or early events, leaks and unbounded
 // growth, but the nodes share one kernel, disk, clock and power supply, and
 // its latencies are not those of production hosts.
+//
+// With CRONOS_SOAK_REMOTE the nodes run on hosts of their own, each on its
+// own clock. A node delivers an event when its clock reaches the event's time,
+// which by this machine's clock can be a few milliseconds before. The soak
+// measures how far the nodes' clocks are ahead of this one's for the whole
+// run (watchClocks) and fails only deliveries earlier than that, and every
+// delivery under another time than the event was published with.
 
 const (
 	soakTopic       = "soak"
@@ -211,10 +218,19 @@ type soakLedger struct {
 	run   string
 	epoch int64 // unix milliseconds
 
-	mu       sync.Mutex
-	streams  map[string]*soakStream
-	early    []string
-	earlyN   int
+	mu      sync.Mutex
+	streams map[string]*soakStream
+	// earlyN counts deliveries that arrived before their time by this
+	// machine's clock, or under another time than the event was published
+	// with. Which of them fail the run is decided at its end (see tooEarly):
+	// a node on another host delivers by its own clock.
+	earlyN int
+	// wrongTimeN counts the deliveries under another scheduled time, which
+	// no clock explains; earlyBy counts the others by milliseconds early.
+	wrongTimeN int
+	earlyBy    map[int64]int
+	// early keeps the first of them, to show.
+	early    []soakEarly
 	unknown  []string
 	unknownN int
 	// cdcUnknown counts exported events this run never published.
@@ -231,14 +247,68 @@ type soakLedger struct {
 	phase    func(time.Time) string
 }
 
+// soakEarly is a delivery that arrived before its time by this machine's
+// clock, or under another time than the event was published with.
+type soakEarly struct {
+	what      string
+	by        int64 // milliseconds early by this machine's clock
+	wrongTime bool
+}
+
+// soakEarlyKept is how many early deliveries a ledger keeps to show.
+const soakEarlyKept = 500
+
 func newSoakLedger(phase func(time.Time) string) *soakLedger {
 	return &soakLedger{
 		run:      "s" + strconv.FormatInt(time.Now().UnixNano()%1_000_000_000, 36),
 		epoch:    time.Now().UnixMilli(),
 		streams:  make(map[string]*soakStream),
+		earlyBy:  make(map[int64]int),
 		lateness: newPhaseHist(),
 		phase:    phase,
 	}
+}
+
+// tooEarly reports how many deliveries were early by more than allowed
+// milliseconds, or under a wrong time, and shows the first of them. allowed
+// is how far the nodes' clocks were seen ahead of this machine's: a node
+// that delivers on time by its clock is early by ours by that much.
+func (l *soakLedger) tooEarly(allowed int64) (int, []string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := l.wrongTimeN
+	for by, count := range l.earlyBy {
+		if by > allowed {
+			n += count
+		}
+	}
+	var shown []string
+	for _, e := range l.early {
+		if (e.wrongTime || e.by > allowed) && len(shown) < 50 {
+			shown = append(shown, e.what)
+		}
+	}
+	return n, shown
+}
+
+// earlyCount returns how many deliveries were early by this machine's clock
+// or under a wrong time, whether or not the nodes' clocks explain them.
+func (l *soakLedger) earlyCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.earlyN
+}
+
+// mostEarly returns the most milliseconds any delivery was early by this
+// machine's clock, among those under their right time.
+func (l *soakLedger) mostEarly() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var most int64
+	for by := range l.earlyBy {
+		most = max(most, by)
+	}
+	return most
 }
 
 func (l *soakLedger) stream(name string, poison bool) *soakStream {
@@ -320,9 +390,18 @@ func (l *soakLedger) delivered(group soakGroup, event *types.Event, receivedAt i
 	}
 	ev := &st.events[seq]
 	due := l.epoch + int64(ev.due)
-	if event.GetScheduleTs() != due || receivedAt < due {
-		l.note(&l.early, &l.earlyN, fmt.Sprintf("%s: scheduled for %d (delivery says %d), received at %d, %d ms early",
-			id, due, event.GetScheduleTs(), receivedAt, due-receivedAt))
+	if wrongTime := event.GetScheduleTs() != due; wrongTime || receivedAt < due {
+		by := due - receivedAt
+		l.earlyN++
+		if wrongTime {
+			l.wrongTimeN++
+		} else {
+			l.earlyBy[by]++
+		}
+		if len(l.early) < soakEarlyKept {
+			l.early = append(l.early, soakEarly{what: fmt.Sprintf("%s: scheduled for %d (delivery says %d), received at %d, %d ms early",
+				id, due, event.GetScheduleTs(), receivedAt, by), by: by, wrongTime: wrongTime})
+		}
 	}
 	switch {
 	case group == groupSlow:
@@ -657,6 +736,11 @@ type soak struct {
 	l   *soakLedger
 	cdc *cdcReceiver
 	out string
+	// clocks is where watchClocks keeps how far the nodes' clocks are ahead
+	// of this machine's, for a remote cluster; clockAhead is what the run
+	// allowed for it at the end, in milliseconds.
+	clocks     *atomic.Int64
+	clockAhead int64
 
 	observer *client.Client
 	producer *client.Producer
@@ -1326,6 +1410,8 @@ func runSoak(t *testing.T, cfg soakSettings, c *cluster, rc *remoteConfig) {
 	if rc != nil {
 		s.cdc = startCDCReceiver(t, s.l, rc.CDCListen, rc.CDCURL)
 		t.Logf("remote cluster: the nodes must send their change feed to %s", s.cdc.url)
+		// Nodes on other hosts deliver by their own clocks; see tooEarly.
+		s.clocks = c.watchClocks()
 	} else {
 		s.cdc = startCDCReceiver(t, s.l, "", "")
 		c.env = []string{fmt.Sprintf("GOMAXPROCS=%d", cfg.nodeProcs), "CRONOS_CDC_WEBHOOK_URL=" + s.cdc.url}
@@ -1536,9 +1622,15 @@ func runSoak(t *testing.T, cfg soakSettings, c *cluster, rc *remoteConfig) {
 	}
 
 	s.l.mu.Lock()
-	early, unknown, cdcUnknown := slices.Clone(s.l.early), slices.Clone(s.l.unknown), s.l.cdcUnknown
-	earlyN, unknownN := s.l.earlyN, s.l.unknownN
+	unknown, cdcUnknown := slices.Clone(s.l.unknown), s.l.cdcUnknown
+	unknownN := s.l.unknownN
 	s.l.mu.Unlock()
+	if s.clocks != nil {
+		s.clockAhead = s.clocks.Load() + 1 // both clocks are read in whole milliseconds
+		t.Logf("the nodes' clocks were up to %d ms ahead of this machine's; a delivery is early if it is earlier than that (the most any was: %d ms)",
+			s.clockAhead, s.l.mostEarly())
+	}
+	earlyN, early := s.l.tooEarly(s.clockAhead)
 	if earlyN > 0 {
 		t.Errorf("%d deliveries arrived before their scheduled time:\n  %s", earlyN, strings.Join(early, "\n  "))
 	}
@@ -1708,6 +1800,8 @@ func (s *soak) report(early, unknown int) {
 		"poison_delivered":      s.l.poisonDelivered.Load(),
 		"max_poison_deliveries": s.l.maxPoisonDeliveries(),
 		"early_deliveries":      early,
+		"early_by_local_clock":  s.l.earlyCount(),
+		"clock_ahead_ms":        s.clockAhead,
 		"unknown_deliveries":    unknown,
 		"refused_attempts":      s.refused.Load(),
 		"failed_attempts":       s.failedAttempts.Load(),
