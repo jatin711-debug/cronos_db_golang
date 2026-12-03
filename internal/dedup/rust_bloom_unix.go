@@ -34,10 +34,18 @@ type RustBloomFilter struct {
 	ptr unsafe.Pointer // opaque handle owned by the Rust library
 }
 
-// NewRustBloomFilter creates a Rust-backed bloom filter sized for expectedItems at fpr.
+// emptyKeySentinel is a non-nil pointer passed for empty strings so Rust's
+// slice::from_raw_parts never receives a null pointer.
+var emptyKeySentinel byte
+
+// NewRustBloomFilter creates a Rust-backed bloom filter sized for expectedItems at fpr,
+// or returns nil if native initialization fails.
 // A finalizer frees the native allocation when the Go object is GC'd.
 func NewRustBloomFilter(expectedItems uint64, fpr float64) *RustBloomFilter {
 	ptr := C.bloom_new(C.ulonglong(expectedItems), C.double(fpr))
+	if ptr == nil {
+		return nil
+	}
 	bf := &RustBloomFilter{ptr: ptr}
 
 	// Ensure memory is freed when Go object is GC'd
@@ -50,16 +58,27 @@ func NewRustBloomFilter(expectedItems uint64, fpr float64) *RustBloomFilter {
 
 // Add inserts key into the native bloom filter without copying the string.
 func (bf *RustBloomFilter) Add(key string) {
-	// Unsafe string data access (no copy)
-	// Key is not stored by Rust, only read, so this is safe for duration of call
+	// Unsafe string data access (no copy).
+	// Key is not stored by Rust, only read, so this is safe for duration of call.
 	p := unsafe.StringData(key)
+	if p == nil {
+		p = &emptyKeySentinel
+	}
 	C.bloom_add(bf.ptr, (*C.uchar)(unsafe.Pointer(p)), C.size_t(len(key)))
+	runtime.KeepAlive(key)
+	runtime.KeepAlive(bf)
 }
 
 // MayContain reports whether key might be present in the native bloom filter.
 func (bf *RustBloomFilter) MayContain(key string) bool {
 	p := unsafe.StringData(key)
-	return bool(C.bloom_check(bf.ptr, (*C.uchar)(unsafe.Pointer(p)), C.size_t(len(key))))
+	if p == nil {
+		p = &emptyKeySentinel
+	}
+	result := bool(C.bloom_check(bf.ptr, (*C.uchar)(unsafe.Pointer(p)), C.size_t(len(key))))
+	runtime.KeepAlive(key)
+	runtime.KeepAlive(bf)
+	return result
 }
 
 // MayContainBatch checks multiple keys in a single cgo crossing.
@@ -126,20 +145,26 @@ func (bf *RustBloomFilter) MayContainBatch(keys []string) []bool {
 	for i, r := range results {
 		out[i] = bool(r)
 	}
+	runtime.KeepAlive(bf)
 	return out
 }
 
 // Count returns the approximate number of items added to the native filter.
 func (bf *RustBloomFilter) Count() uint64 {
-	return uint64(C.bloom_count(bf.ptr))
+	result := uint64(C.bloom_count(bf.ptr))
+	runtime.KeepAlive(bf)
+	return result
 }
 
 // Reset clears the native bloom filter.
 func (bf *RustBloomFilter) Reset() {
 	C.bloom_reset(bf.ptr)
+	runtime.KeepAlive(bf)
 }
 
 // MemoryUsageBytes returns the native filter's approximate memory footprint.
 func (bf *RustBloomFilter) MemoryUsageBytes() uint64 {
-	return uint64(C.bloom_memory_usage(bf.ptr))
+	result := uint64(C.bloom_memory_usage(bf.ptr))
+	runtime.KeepAlive(bf)
+	return result
 }

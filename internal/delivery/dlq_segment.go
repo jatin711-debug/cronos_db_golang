@@ -324,64 +324,142 @@ func (sw *DLQSegmentWriter) GetSegmentCount() int {
 	return count
 }
 
-// Compact rewrites all segments into a single compacted segment, removing duplicates.
-// This should be called during low-traffic periods.
+// Compact crash-safely rewrites all segments into a single new segment with a
+// strictly higher sequence number, keeping only records for which keep returns
+// true (or all records if keep is nil). Old segments are deleted only after the
+// compacted segment is synced and renamed into place.
 func (sw *DLQSegmentWriter) Compact(keep func(data []byte) bool) error {
+	if keep == nil {
+		return sw.compactChecked(nil)
+	}
+	return sw.compactChecked(func(data []byte) (bool, error) {
+		return keep(data), nil
+	})
+}
+
+func (sw *DLQSegmentWriter) compactChecked(keep func(data []byte) (bool, error)) error {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 
-	// Close active file BEFORE reading so Windows can read/delete it
 	if sw.activeFile != nil {
-		sw.activeFile.Close()
+		if err := sw.activeFile.Sync(); err != nil {
+			return fmt.Errorf("sync active dlq before compact: %w", err)
+		}
+		if err := sw.activeFile.Close(); err != nil {
+			return fmt.Errorf("close active dlq before compact: %w", err)
+		}
 		sw.activeFile = nil
 	}
 
-	// Read all entries (lock-free — we already hold the lock)
-	allData, _, err := scanEntries(sw.dataDir)
+	// Remember existing segment files so only superseded files are removed
+	// after the new compacted segment is durably in place.
+	dirEntries, err := os.ReadDir(sw.dataDir)
 	if err != nil {
-		return err
+		_ = sw.openActiveSegment()
+		return fmt.Errorf("read dlq dir: %w", err)
 	}
-
-	// Remove old segments
-	entries, _ := os.ReadDir(sw.dataDir)
-	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".dlq") {
-			os.Remove(filepath.Join(sw.dataDir, entry.Name()))
+	var oldFiles []string
+	var maxSeq int64 = sw.seqNum
+	for _, entry := range dirEntries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".dlq") {
+			continue
+		}
+		oldFiles = append(oldFiles, entry.Name())
+		seqStr := strings.TrimSuffix(entry.Name(), ".dlq")
+		if seq, parseErr := strconv.ParseInt(seqStr, 10, 64); parseErr == nil && seq > maxSeq {
+			maxSeq = seq
 		}
 	}
 
-	// Reset and write compacted data
-	sw.seqNum = 0
-	sw.size = 0
-	filename := filepath.Join(sw.dataDir, fmt.Sprintf("%020d.dlq", sw.seqNum))
-	file, err := os.OpenFile(filename, os.O_CREATE|os.O_WRONLY, 0644)
+	// Read all entries (lock-free — we already hold sw.mu).
+	allData, _, err := scanEntries(sw.dataDir)
 	if err != nil {
-		return fmt.Errorf("create compacted dlq: %w", err)
-	}
-
-	if err := sw.writeHeader(file); err != nil {
-		file.Close()
+		_ = sw.openActiveSegment()
 		return err
 	}
 
-	writer := bufio.NewWriterSize(file, dlqCompactBufSize)
+	nextSeq := maxSeq + 1
+	finalName := fmt.Sprintf("%020d.dlq", nextSeq)
+	finalPath := filepath.Join(sw.dataDir, finalName)
+	tmpPath := finalPath + ".tmp"
+
+	tmpFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		_ = sw.openActiveSegment()
+		return fmt.Errorf("create compacted dlq temp file: %w", err)
+	}
+
+	cleanupTmp := func(cause error) error {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		_ = sw.openActiveSegment()
+		return cause
+	}
+
+	if err := sw.writeHeader(tmpFile); err != nil {
+		return cleanupTmp(fmt.Errorf("write compacted dlq header: %w", err))
+	}
+
+	newSize := int64(dlqHeaderSize)
+	writer := bufio.NewWriterSize(tmpFile, dlqCompactBufSize)
 	for _, data := range allData {
-		if keep != nil && !keep(data) {
-			continue
+		if keep != nil {
+			ok, keepErr := keep(data)
+			if keepErr != nil {
+				return cleanupTmp(keepErr)
+			}
+			if !ok {
+				continue
+			}
 		}
 		length := 4 + len(data)
 		record := make([]byte, 4+length)
 		binary.BigEndian.PutUint32(record[0:4], uint32(length))
 		binary.BigEndian.PutUint32(record[4:8], crc32.ChecksumIEEE(data))
 		copy(record[8:], data)
-		writer.Write(record)
-		sw.size += int64(len(record))
+		if _, err := writer.Write(record); err != nil {
+			return cleanupTmp(fmt.Errorf("write compacted dlq record: %w", err))
+		}
+		newSize += int64(len(record))
 	}
 
-	writer.Flush()
-	if err := file.Sync(); err != nil {
-		return fmt.Errorf("sync compacted dlq: %w", err)
+	if err := writer.Flush(); err != nil {
+		return cleanupTmp(fmt.Errorf("flush compacted dlq: %w", err))
 	}
-	sw.activeFile = file
+	if err := tmpFile.Sync(); err != nil {
+		return cleanupTmp(fmt.Errorf("sync compacted dlq: %w", err))
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		_ = sw.openActiveSegment()
+		return fmt.Errorf("close compacted dlq temp file: %w", err)
+	}
+
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		_ = os.Remove(tmpPath)
+		_ = sw.openActiveSegment()
+		return fmt.Errorf("rename compacted dlq: %w", err)
+	}
+	if err := utils.SyncDirectory(sw.dataDir); err != nil {
+		_ = sw.openActiveSegment()
+		return fmt.Errorf("sync dlq dir after rename: %w", err)
+	}
+
+	active, err := os.OpenFile(finalPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		_ = sw.openActiveSegment()
+		return fmt.Errorf("reopen compacted dlq: %w", err)
+	}
+	sw.activeFile = active
+	sw.seqNum = nextSeq
+	sw.size = newSize
+
+	for _, name := range oldFiles {
+		if name == finalName {
+			continue
+		}
+		_ = os.Remove(filepath.Join(sw.dataDir, name))
+	}
+	_ = utils.SyncDirectory(sw.dataDir)
 	return nil
 }

@@ -401,6 +401,66 @@ func (d *DeadLetterQueue) retryAll() {
 	}
 }
 
+// NeedsCompaction reports whether the DLQ journal or tracking maps hold
+// tombstones or removed entries that Compact can reclaim.
+func (d *DeadLetterQueue) NeedsCompaction() bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if len(d.removed) > 0 {
+		return true
+	}
+	if d.writer != nil && d.writer.GetSegmentCount() > 1 {
+		return true
+	}
+	return len(d.seen) > len(d.entries)
+}
+
+// Compact rewrites the DLQ journal to drop tombstones, removed entries, and
+// duplicate records, and rebuilds the in-memory tracking maps from only the
+// surviving live records. Callers in replicated mode should only invoke Compact
+// once all followers have acknowledged the current DLQ version.
+func (d *DeadLetterQueue) Compact() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.writer == nil {
+		return nil
+	}
+
+	keptSeen := make(map[[32]byte]struct{}, len(d.entries))
+	err := d.writer.compactChecked(func(raw []byte) (bool, error) {
+		data, err := d.unseal(raw)
+		if err != nil {
+			return false, err
+		}
+		var e DLQEntry
+		if err := json.Unmarshal(data, &e); err != nil {
+			return false, nil
+		}
+		if e.Tombstone {
+			return false, nil
+		}
+		if d.removed[e.DeliveryID] || d.removed[deadLetterIdentity(&e)] {
+			return false, nil
+		}
+		canon, err := json.Marshal(&e)
+		if err != nil {
+			return false, err
+		}
+		key := sha256.Sum256(canon)
+		if _, dup := keptSeen[key]; dup {
+			return false, nil
+		}
+		keptSeen[key] = struct{}{}
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	d.seen = keptSeen
+	d.removed = make(map[string]bool)
+	return nil
+}
+
 // Close closes the DLQ and releases file handles.
 func (d *DeadLetterQueue) Close() error {
 	d.StopRetryWorker()

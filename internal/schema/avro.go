@@ -14,17 +14,27 @@ var avroValidationCodec = avro.Config{
 	MaxMapAllocSize:   65_536,
 }.Freeze()
 
-// validateAvro validates that binary payload conforms to an Avro schema definition.
-func validateAvro(schemaDef string, payload []byte) error {
+func parseAvroSchema(schemaDef string) (avro.Schema, error) {
 	schema, err := avro.Parse(schemaDef)
 	if err != nil {
-		return fmt.Errorf("parse avro schema: %w", err)
+		return nil, fmt.Errorf("parse avro schema: %w", err)
 	}
+	return schema, nil
+}
 
+// validateAvro validates that binary payload conforms to an Avro schema definition.
+func validateAvro(schemaDef string, payload []byte) error {
+	schema, err := parseAvroSchema(schemaDef)
+	if err != nil {
+		return err
+	}
+	return validateCompiledAvro(schema, payload)
+}
+
+func validateCompiledAvro(schema avro.Schema, payload []byte) error {
 	// Unmarshal into a generic map — any decode error means payload doesn't match schema
 	var dummy map[string]interface{}
-	err = avroValidationCodec.Unmarshal(schema, payload, &dummy)
-	if err != nil {
+	if err := avroValidationCodec.Unmarshal(schema, payload, &dummy); err != nil {
 		return fmt.Errorf("avro decode mismatch: %w", err)
 	}
 	return nil

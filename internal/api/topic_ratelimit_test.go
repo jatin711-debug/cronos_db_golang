@@ -155,7 +155,7 @@ func TestTopicRateLimiter_CapacityCapped(t *testing.T) {
 
 	// Get the bucket
 	rl.mu.RLock()
-	bucket := rl.buckets["subject1:topic1"]
+	bucket := rl.buckets[topicBucketKey{subject: "subject1", topic: "topic1"}]
 	rl.mu.RUnlock()
 
 	if bucket == nil {

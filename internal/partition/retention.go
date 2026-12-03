@@ -160,6 +160,11 @@ func (p *Partition) PruneWAL(ctx context.Context, opts storage.PruneOptions) (in
 			err = startErr
 		}
 	}
+	if err == nil && p.DLQ != nil && p.DLQ.NeedsCompaction() && (!p.followed || p.deadLettersSafeToPrune()) {
+		if compactErr := p.DLQ.Compact(); compactErr != nil {
+			log.Printf("[Partition %d] DLQ compaction failed: %v", p.ID, compactErr)
+		}
+	}
 	if err == nil {
 		err = p.Wal.Failure()
 	}
