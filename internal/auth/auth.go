@@ -37,6 +37,10 @@ type Config struct {
 	JWTPublicKey interface{}
 	// Policy is the in-memory RBAC policy; nil means policy is not configured.
 	Policy *Policy
+	// ExpectedIssuer, when non-empty, requires the JWT "iss" claim to match.
+	ExpectedIssuer string
+	// ExpectedAudience, when non-empty, requires the JWT "aud" claim to contain it.
+	ExpectedAudience string
 }
 
 // Policy is a simple in-memory RBAC policy keyed by JWT subject.
@@ -214,6 +218,16 @@ func extractBearer(md metadata.MD) string {
 // signing method. Used by both the gRPC auth.Interceptor and the
 // HTTP auth middleware in internal/api/web_handler.go.
 func ParseToken(tokenStr string, cfg *Config) (*Claims, error) {
+	opts := []jwt.ParserOption{
+		jwt.WithValidMethods([]string{"HS256", "HS384", "HS512", "EdDSA", "RS256", "RS384", "RS512", "ES256", "ES384", "ES512"}),
+		jwt.WithExpirationRequired(),
+	}
+	if cfg != nil && cfg.ExpectedIssuer != "" {
+		opts = append(opts, jwt.WithIssuer(cfg.ExpectedIssuer))
+	}
+	if cfg != nil && cfg.ExpectedAudience != "" {
+		opts = append(opts, jwt.WithAudience(cfg.ExpectedAudience))
+	}
 	token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(t *jwt.Token) (interface{}, error) {
 		switch t.Method.(type) {
 		case *jwt.SigningMethodHMAC:
@@ -239,7 +253,7 @@ func ParseToken(tokenStr string, cfg *Config) (*Claims, error) {
 		default:
 			return nil, fmt.Errorf("unsupported signing method: %v", t.Header["alg"])
 		}
-	}, jwt.WithValidMethods([]string{"HS256", "HS384", "HS512", "EdDSA", "RS256", "RS384", "RS512", "ES256", "ES384", "ES512"}))
+	}, opts...)
 	if err != nil {
 		return nil, err
 	}

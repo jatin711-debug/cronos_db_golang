@@ -78,10 +78,10 @@ func (h *WebHandler) Register(mux *http.ServeMux) {
 	apiMux.HandleFunc("/compaction/run", h.handleRunCompaction)
 	apiMux.HandleFunc("/cluster/rebalance", h.handleRebalance)
 
-	// Wrap the inner apiMux with both authMiddleware (so every JSON
-	// path is RBAC-gated) and http.StripPrefix (so the inner mux's
-	// "/topology" patterns match "/api/admin/topology" requests).
-	mux.Handle("/api/admin/", h.authMiddleware(http.StripPrefix("/api/admin", apiMux)))
+	// Wrap the inner apiMux with securityHeadersMiddleware, authMiddleware
+	// (so every JSON path is RBAC-gated), and http.StripPrefix (so the inner
+	// mux's "/topology" patterns match "/api/admin/topology" requests).
+	mux.Handle("/api/admin/", securityHeadersMiddleware(h.authMiddleware(http.StripPrefix("/api/admin", apiMux))))
 
 	// SPA. We try to load the embedded dist; if it's empty (e.g. the
 	// developer ran `go build` without `make dashboard` first), we
@@ -94,15 +94,15 @@ func (h *WebHandler) Register(mux *http.ServeMux) {
 	sub, err := fs.Sub(dashboardFS, "web/dist")
 	if err != nil {
 		h.logger.Warn("dashboard dist not embedded; serving 404 from /ui/. Run `make dashboard` to build the SPA.", "err", err)
-		mux.HandleFunc("/ui/", func(w http.ResponseWriter, r *http.Request) {
+		mux.Handle("/ui/", securityHeadersMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "dashboard not built; run `make dashboard`", http.StatusNotFound)
-		})
+		})))
 	} else {
 		// SPA file server: serve static assets when they exist, otherwise
 		// fall back to index.html so React Router can handle client-side
 		// routes like /ui/partitions on hard refresh.
 		spa := spaFileServer(sub)
-		mux.Handle("/ui/", http.StripPrefix("/ui/", spa))
+		mux.Handle("/ui/", securityHeadersMiddleware(http.StripPrefix("/ui/", spa)))
 	}
 	// Redirect /ui -> /ui/ and / -> /ui/ so a bare host root lands on
 	// the dashboard.
@@ -115,6 +115,19 @@ func (h *WebHandler) Register(mux *http.ServeMux) {
 			return
 		}
 		http.Redirect(w, r, "/ui/", http.StatusFound)
+	})
+}
+
+// securityHeadersMiddleware sets defensive browser security headers on the
+// dashboard SPA and admin JSON proxy responses.
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hdr := w.Header()
+		hdr.Set("X-Content-Type-Options", "nosniff")
+		hdr.Set("X-Frame-Options", "DENY")
+		hdr.Set("Referrer-Policy", "no-referrer")
+		hdr.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'")
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -379,8 +392,16 @@ func (h *WebHandler) handleRunRetention(w http.ResponseWriter, r *http.Request) 
 		h.writeGRPCError(w, status.Error(codes.InvalidArgument, err.Error()))
 		return
 	}
-	maxAge, _ := strconv.ParseInt(r.URL.Query().Get("max_age_hours"), 10, 64)
-	maxSize, _ := strconv.ParseInt(r.URL.Query().Get("max_size_bytes"), 10, 64)
+	maxAge, err := parseOptionalNonNegativeInt64(r, "max_age_hours")
+	if err != nil {
+		h.writeGRPCError(w, status.Error(codes.InvalidArgument, err.Error()))
+		return
+	}
+	maxSize, err := parseOptionalNonNegativeInt64(r, "max_size_bytes")
+	if err != nil {
+		h.writeGRPCError(w, status.Error(codes.InvalidArgument, err.Error()))
+		return
+	}
 	resp, err := h.adminHandler.RunRetention(r.Context(), &types.RunRetentionRequest{
 		PartitionId:  partitionOrAll(r, pid),
 		MaxAgeHours:  maxAge,
@@ -492,6 +513,18 @@ func parsePartitionIDOrZero(r *http.Request) (int32, error) {
 		return 0, errors.New("partition_id must be a non-negative 32-bit integer")
 	}
 	return int32(n), nil
+}
+
+func parseOptionalNonNegativeInt64(r *http.Request, name string) (int64, error) {
+	v := r.URL.Query().Get(name)
+	if v == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return 0, errors.New(name + " must be a non-negative integer")
+	}
+	return n, nil
 }
 
 // ensure context import is used even when no other call site needs it.

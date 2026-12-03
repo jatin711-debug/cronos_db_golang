@@ -36,10 +36,10 @@ func BackupWAL(walDir string, destDir string) error {
 	destSegmentsDir := filepath.Join(destDir, "segments")
 	destIndexDir := filepath.Join(destDir, "index")
 
-	if err := os.MkdirAll(destSegmentsDir, 0755); err != nil {
+	if err := os.MkdirAll(destSegmentsDir, 0700); err != nil {
 		return fmt.Errorf("create backup segments dir: %w", err)
 	}
-	if err := os.MkdirAll(destIndexDir, 0755); err != nil {
+	if err := os.MkdirAll(destIndexDir, 0700); err != nil {
 		return fmt.Errorf("create backup index dir: %w", err)
 	}
 
@@ -150,7 +150,7 @@ func BackupWAL(walDir string, destDir string) error {
 			return fmt.Errorf("invalid active segment header %s", activeSegment)
 		}
 		if string(header[32:36]) == boundaryMagic && int64(binary.BigEndian.Uint64(header[36:44])) == maxBackedUpOffset {
-			if err := utils.AtomicWriteFile(filepath.Join(destSegmentsDir, activeSegment), header, 0644); err != nil {
+			if err := utils.AtomicWriteFile(filepath.Join(destSegmentsDir, activeSegment), header, 0600); err != nil {
 				return fmt.Errorf("copy active segment boundary: %w", err)
 			}
 		}
@@ -160,7 +160,7 @@ func BackupWAL(walDir string, destDir string) error {
 	manifest := fmt.Sprintf("backup_time=%s\nsegments=%d\nindexes=%d\nlast_offset=%d\n",
 		time.Now().UTC().Format(time.RFC3339), backedUpSegments, backedUpIndexes, maxBackedUpOffset)
 	manifestPath := filepath.Join(destDir, "backup.manifest")
-	if err := utils.AtomicWriteFile(manifestPath, []byte(manifest), 0644); err != nil {
+	if err := utils.AtomicWriteFile(manifestPath, []byte(manifest), 0600); err != nil {
 		return fmt.Errorf("write manifest: %w", err)
 	}
 
@@ -203,7 +203,7 @@ func saveBackupCheckpoint(destDir string, ckpt BackupCheckpoint) error {
 	if err != nil {
 		return err
 	}
-	return utils.AtomicWriteFile(path, data, 0644)
+	return utils.AtomicWriteFile(path, data, 0600)
 }
 
 // RestoreWAL restores WAL segments and their indexes from a backup directory.
@@ -217,10 +217,10 @@ func RestoreWAL(backupDir string, walDir string) error {
 		return err
 	}
 
-	if err := os.MkdirAll(segmentsDir, 0755); err != nil {
+	if err := os.MkdirAll(segmentsDir, 0700); err != nil {
 		return fmt.Errorf("create wal segments dir: %w", err)
 	}
-	if err := os.MkdirAll(indexDir, 0755); err != nil {
+	if err := os.MkdirAll(indexDir, 0700); err != nil {
 		return fmt.Errorf("create wal index dir: %w", err)
 	}
 
@@ -298,11 +298,11 @@ func copyFile(src, dst string) error {
 	}
 	defer in.Close()
 
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 		return err
 	}
 
-	out, err := os.Create(dst)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}

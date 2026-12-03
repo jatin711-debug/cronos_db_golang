@@ -105,11 +105,12 @@ func (c *SegmentCipher) Encrypt(plaintext []byte) ([]byte, error) {
 	if c.aead == nil {
 		return nil, fmt.Errorf("cipher not initialized")
 	}
-	nonce := make([]byte, c.aead.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+	ns := c.aead.NonceSize()
+	out := make([]byte, ns, ns+len(plaintext)+c.aead.Overhead())
+	if _, err := io.ReadFull(rand.Reader, out); err != nil {
 		return nil, err
 	}
-	return c.aead.Seal(nonce, nonce, plaintext, nil), nil
+	return c.aead.Seal(out, out, plaintext, nil), nil
 }
 
 // Decrypt decrypts ciphertext produced by Encrypt. Expects nonce || ciphertext.
@@ -151,7 +152,7 @@ func (c *SegmentCipher) EncryptRecord(plaintext []byte, ciphertextPos int64) ([]
 	}
 	_ = ciphertextPos // retained for signature compatibility; v2 uses a random nonce
 	ns := c.aead.NonceSize()
-	out := make([]byte, 1+ns)
+	out := make([]byte, 1+ns, 1+ns+len(plaintext)+c.aead.Overhead())
 	out[0] = recordCipherV2
 	if _, err := io.ReadFull(rand.Reader, out[1:1+ns]); err != nil {
 		return nil, fmt.Errorf("generate record nonce: %w", err)

@@ -61,6 +61,11 @@ type Config struct {
 	VersionGate *VersionGate
 	// SLORecorder optionally records per-RPC latency and error samples.
 	SLORecorder SLORecorder
+	// IP Rate Limiting (optional overrides; default 0 uses built-in defaults)
+	// RateLimitPerIP sets the per-IP request rate limit (requests/sec) when auth is enabled.
+	RateLimitPerIP float64
+	// RateLimitBurstPerIP sets the per-IP burst capacity when auth is enabled.
+	RateLimitBurstPerIP float64
 	// ExperimentalFeatures allows registration of the unverified transaction API.
 	ExperimentalFeatures bool
 }
@@ -80,8 +85,10 @@ func DefaultConfig() *Config {
 		KeepaliveMinTime:      10 * time.Second,
 		KeepaliveTimeout:      20 * time.Second,
 		MaxConnectionIdle:     120 * time.Second,
-		MaxConnectionAge:      120 * time.Second,
+		MaxConnectionAge:      0, // 0 = unlimited so long-lived Subscribe/Ack streams are not torn down
 		MaxConnectionAgeGrace: 5 * time.Second,
+		RateLimitPerIP:        50000.0,
+		RateLimitBurstPerIP:   100000.0,
 	}
 }
 
@@ -124,10 +131,19 @@ func NewGRPCServer(config *Config) (*GRPCServer, error) {
 		// subject is "anonymous", so audit records carry no security value.
 		AuditUnaryInterceptor(config.AuditLogger, config.Auth != nil && config.Auth.Enabled),
 	)
+	ipRate := config.RateLimitPerIP
+	ipBurst := config.RateLimitBurstPerIP
+	if ipRate <= 0 {
+		ipRate = 50000.0
+	}
+	if ipBurst <= 0 {
+		ipBurst = max(ipRate*2, 100000.0)
+	}
+
 	if !devMode {
 		unary = append(unary,
 			MetricsInterceptor(),
-			RateLimitInterceptor(1000000.0, 2000000.0),
+			RateLimitInterceptor(ipRate, ipBurst),
 		)
 	}
 
@@ -147,7 +163,7 @@ func NewGRPCServer(config *Config) (*GRPCServer, error) {
 	if !devMode {
 		stream = append(stream,
 			MetricsStreamInterceptor(),
-			RateLimitStreamInterceptor(1000000.0, 2000000.0),
+			RateLimitStreamInterceptor(ipRate, ipBurst),
 		)
 	}
 
@@ -170,8 +186,11 @@ func NewGRPCServer(config *Config) (*GRPCServer, error) {
 		grpc.ReadBufferSize(connBufferSize),
 		grpc.ConnectionTimeout(30 * time.Second),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
-			Time:    config.KeepaliveMinTime,
-			Timeout: config.KeepaliveTimeout,
+			MaxConnectionIdle:     config.MaxConnectionIdle,
+			MaxConnectionAge:      config.MaxConnectionAge,
+			MaxConnectionAgeGrace: config.MaxConnectionAgeGrace,
+			Time:                  config.KeepaliveMinTime,
+			Timeout:               config.KeepaliveTimeout,
 		}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 			MinTime:             5 * time.Second,

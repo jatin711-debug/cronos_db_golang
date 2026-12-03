@@ -996,6 +996,14 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 		if err := partition.GetReplayError(); err != nil {
 			return err
 		}
+	} else {
+		// Replicated partitions only schedule timers once promoted to leader
+		// (which runs replayWALTimers). Clear any pre-crash cold-store entries
+		// left on disk so a follower's hydrator never loops over stale or
+		// compacted offsets.
+		if err := partition.resetSchedule(); err != nil {
+			return fmt.Errorf("clear stale schedule on replicated start: %w", err)
+		}
 	}
 	// Re-seed the dedup store from the WAL tail. The dedup Pebble store runs with
 	// DisableWAL + NoSync for throughput, so claims made just before a crash may be

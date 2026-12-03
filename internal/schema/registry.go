@@ -15,6 +15,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/iskorotkov/avro/v2"
+	"github.com/jatin711-debug/cronos_db_golang/pkg/utils"
 )
 
 // Type identifies the schema format.
@@ -43,6 +46,45 @@ type Schema struct {
 	Hash uint64 `json:"hash"`
 	// Descriptor holds FileDescriptorProto bytes for protobuf dynamic validation.
 	Descriptor []byte `json:"descriptor,omitempty"`
+
+	// Cached compiled representations populated at Register/Load time so hot-path
+	// Validate calls do not re-parse schema definitions on every publish.
+	parsedJSON map[string]interface{}
+	parsedAvro avro.Schema
+}
+
+func validateSchemaTopic(topic string) error {
+	if topic == "" || strings.TrimSpace(topic) == "" {
+		return fmt.Errorf("topic is required")
+	}
+	if len(topic) > 255 {
+		return fmt.Errorf("topic exceeds 255 characters")
+	}
+	if topic == "." || topic == ".." || strings.ContainsAny(topic, "/\\\x00") || strings.Contains(topic, "..") {
+		return fmt.Errorf("invalid topic name %q", topic)
+	}
+	return nil
+}
+
+func compileSchema(s *Schema) error {
+	switch s.Type {
+	case TypeJSON:
+		parsed, err := parseJSONSchema(s.Definition)
+		if err != nil {
+			return err
+		}
+		s.parsedJSON = parsed
+	case TypeAvro:
+		parsed, err := parseAvroSchema(s.Definition)
+		if err != nil {
+			return err
+		}
+		s.parsedAvro = parsed
+	case TypeProtobuf:
+	default:
+		return fmt.Errorf("unsupported schema type %q", s.Type)
+	}
+	return nil
 }
 
 // CompatibilityMode defines schema evolution policy when registering a new version.
@@ -91,6 +133,9 @@ func (r *Registry) Register(topic string, schemaType Type, definition string) (i
 
 // RegisterWithDescriptor adds a new schema version with an optional protobuf descriptor.
 func (r *Registry) RegisterWithDescriptor(topic string, schemaType Type, definition string, descriptor []byte) (int, error) {
+	if err := validateSchemaTopic(topic); err != nil {
+		return 0, err
+	}
 	h := fnv.New64a()
 	h.Write([]byte(definition))
 	if len(descriptor) > 0 {
@@ -129,12 +174,16 @@ func (r *Registry) RegisterWithDescriptor(topic string, schemaType Type, definit
 		Hash:       hash,
 		Descriptor: descriptor,
 	}
-	r.schemas[topic] = append(versions, schema)
+	if err := compileSchema(&schema); err != nil {
+		return 0, err
+	}
 
-	// Persist to disk
+	// Persist atomically before publishing in memory so a disk failure never
+	// leaves in-memory state ahead of disk.
 	if err := r.persist(schema); err != nil {
 		return 0, err
 	}
+	r.schemas[topic] = append(versions, schema)
 	return newVersion, nil
 }
 
@@ -184,8 +233,14 @@ func (r *Registry) Validate(topic string, payload []byte) error {
 
 	switch schema.Type {
 	case TypeJSON:
+		if schema.parsedJSON != nil {
+			return validateCompiledJSONSchema(schema.parsedJSON, payload)
+		}
 		return validateJSONSchema(schema.Definition, payload)
 	case TypeAvro:
+		if schema.parsedAvro != nil {
+			return validateCompiledAvro(schema.parsedAvro, payload)
+		}
 		return validateAvro(schema.Definition, payload)
 	case TypeProtobuf:
 		return validateProtobuf(schema.Definition, payload, schema.Descriptor)
@@ -261,22 +316,14 @@ func (r *Registry) Load() error {
 		if err := json.Unmarshal(data, &s); err != nil {
 			return fmt.Errorf("decode schema %s: %w", entry.Name(), err)
 		}
-		if s.Topic == "" || s.Version < 1 || strings.TrimSpace(s.Definition) == "" {
+		if err := validateSchemaTopic(s.Topic); err != nil {
+			return fmt.Errorf("schema %s has invalid topic: %w", entry.Name(), err)
+		}
+		if s.Version < 1 || strings.TrimSpace(s.Definition) == "" {
 			return fmt.Errorf("schema %s requires topic, positive version and definition", entry.Name())
 		}
-		switch s.Type {
-		case TypeJSON:
-			var definition map[string]json.RawMessage
-			if err := json.Unmarshal([]byte(s.Definition), &definition); err != nil || definition == nil {
-				return fmt.Errorf("schema %s has an invalid JSON definition", entry.Name())
-			}
-		case TypeAvro:
-			if !json.Valid([]byte(s.Definition)) {
-				return fmt.Errorf("schema %s has an invalid Avro definition", entry.Name())
-			}
-		case TypeProtobuf:
-		default:
-			return fmt.Errorf("schema %s has unsupported type %q", entry.Name(), s.Type)
+		if err := compileSchema(&s); err != nil {
+			return fmt.Errorf("schema %s invalid definition: %w", entry.Name(), err)
 		}
 		loaded[s.Topic] = append(loaded[s.Topic], s)
 	}
@@ -297,10 +344,17 @@ func (r *Registry) Load() error {
 }
 
 func (r *Registry) persist(s Schema) error {
-	path := filepath.Join(r.dir, fmt.Sprintf("%s_v%d.json", s.Topic, s.Version))
+	if err := validateSchemaTopic(s.Topic); err != nil {
+		return err
+	}
+	filename := fmt.Sprintf("%s_v%d.json", s.Topic, s.Version)
+	path := filepath.Join(r.dir, filename)
+	if filepath.Dir(path) != filepath.Clean(r.dir) {
+		return fmt.Errorf("schema path escapes registry directory")
+	}
 	data, err := json.Marshal(s)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+	return utils.AtomicWriteFile(path, data, 0600)
 }

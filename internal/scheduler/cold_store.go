@@ -125,6 +125,12 @@ func (cs *ColdStore) StoreBatch(entries []struct {
 	return nil
 }
 
+// ColdEntry identifies a single scheduled reference stored in ColdStore.
+type ColdEntry struct {
+	Offset     int64
+	ScheduleTS int64
+}
+
 // ScanRange returns all offsets with schedule_ts in [startTS, endTS].
 // The returned offsets are sorted by schedule_ts ascending.
 func (cs *ColdStore) ScanRange(startTS, endTS int64) ([]int64, error) {
@@ -133,6 +139,24 @@ func (cs *ColdStore) ScanRange(startTS, endTS int64) ([]int64, error) {
 
 // ScanRangeLimit bounds the reference slice; zero retains the legacy API.
 func (cs *ColdStore) ScanRangeLimit(startTS, endTS int64, limit int) ([]int64, error) {
+	entries, err := cs.ScanRangeEntriesLimit(startTS, endTS, limit)
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	offsets := make([]int64, len(entries))
+	for i, e := range entries {
+		offsets[i] = e.Offset
+	}
+	return offsets, nil
+}
+
+// ScanRangeEntriesLimit returns up to limit (offset, schedule_ts) entries with
+// schedule_ts in [startTS, endTS], sorted by schedule_ts ascending. A limit of
+// zero returns all matching entries.
+func (cs *ColdStore) ScanRangeEntriesLimit(startTS, endTS int64, limit int) ([]ColdEntry, error) {
 	// Start at the floor when it is above startTS. The floor can be raised
 	// after the scan only if the scan covered everything from it.
 	// A negative startTS keys after every other (keys are unsigned), so such
@@ -148,7 +172,7 @@ func (cs *ColdStore) ScanRangeLimit(startTS, endTS int64, limit int) ([]int64, e
 	cs.scansActive++
 	cs.floorMu.Unlock()
 
-	offsets, firstTS, found, err := cs.scan(from, endTS, limit)
+	entries, firstTS, found, err := cs.scan(from, endTS, limit)
 
 	cs.floorMu.Lock()
 	cs.scansActive--
@@ -160,12 +184,12 @@ func (cs *ColdStore) ScanRangeLimit(startTS, endTS int64, limit int) ([]int64, e
 		cs.floor, cs.floorSet = min(next, cs.lowestDuringScan), true
 	}
 	cs.floorMu.Unlock()
-	return offsets, err
+	return entries, err
 }
 
-// scan returns the offsets with schedule_ts in [startTS, endTS], at most
+// scan returns the entries with schedule_ts in [startTS, endTS], at most
 // limit of them (zero is no limit), and the schedule time of the first.
-func (cs *ColdStore) scan(startTS, endTS int64, limit int) (offsets []int64, firstTS int64, found bool, err error) {
+func (cs *ColdStore) scan(startTS, endTS int64, limit int) (entries []ColdEntry, firstTS int64, found bool, err error) {
 	if startTS > endTS {
 		return nil, 0, false, nil
 	}
@@ -188,18 +212,25 @@ func (cs *ColdStore) scan(startTS, endTS int64, limit int) (offsets []int64, fir
 
 	for iter.First(); iter.Valid(); iter.Next() {
 		key := iter.Key()
-		if !found && len(key) >= 8 {
-			firstTS, found = int64(binary.BigEndian.Uint64(key[0:8])), true
+		var schedTS int64
+		if len(key) >= 8 {
+			schedTS = int64(binary.BigEndian.Uint64(key[0:8]))
+			if !found {
+				firstTS, found = schedTS, true
+			}
 		}
-		offsets = append(offsets, cs.parseOffsetFromKey(key))
-		if limit > 0 && len(offsets) >= limit {
+		entries = append(entries, ColdEntry{
+			Offset:     cs.parseOffsetFromKey(key),
+			ScheduleTS: schedTS,
+		})
+		if limit > 0 && len(entries) >= limit {
 			break
 		}
 	}
 	if err := iter.Error(); err != nil {
 		return nil, 0, false, fmt.Errorf("cold store scan: %w", err)
 	}
-	return offsets, firstTS, found, nil
+	return entries, firstTS, found, nil
 }
 
 // Delete removes a stored offset reference.

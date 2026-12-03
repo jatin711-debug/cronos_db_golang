@@ -3,10 +3,17 @@ package scheduler
 import (
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 )
+
+// logStartReader is optionally implemented by EventReader (such as *storage.WAL)
+// so the hydrator can tell when a cold-store offset lies below the retained log.
+type logStartReader interface {
+	GetFirstOffset() int64
+}
 
 const (
 	// maxHydratePerPass bounds how many cold references one pass takes.
@@ -37,11 +44,14 @@ func (s *Scheduler) hydrate() int {
 	s.tickMu.Unlock()
 
 	total := 0
-	for total < maxHydratePerPass {
-		limit := min(chunk, maxHydratePerPass-total)
-		took, read := s.hydrateChunk(limit)
+	processed := 0
+	for processed < maxHydratePerPass {
+		limit := min(chunk, maxHydratePerPass-processed)
+		took, cleaned, read := s.hydrateChunk(limit)
 		total += took
-		if took < limit || read < limit {
+		handled := took + cleaned
+		processed += handled
+		if handled < limit || read < limit {
 			break // the budget stopped it, or the window holds no more
 		}
 		chunk = min(2*chunk, maxHydratePerPass)
@@ -63,7 +73,8 @@ func (s *Scheduler) hydrate() int {
 }
 
 // hydrateChunk takes up to limit cold references due within the window. It
-// returns how many it took and how many it read.
+// returns how many were hydrated into the wheel/ready queue, how many orphaned
+// references (missing from the WAL) were removed, and how many were read.
 //
 // The events are read from the log before tickMu is taken: reading is the
 // slow part, and while tickMu is held the wheel fires no timers. Under tickMu
@@ -72,7 +83,7 @@ func (s *Scheduler) hydrate() int {
 // alone, and its cold entry is deleted as it is taken: a publish that makes
 // room can return a timer taken a moment ago to the cold store, and a delete
 // at the end of the pass would have removed that copy too.
-func (s *Scheduler) hydrateChunk(limit int) (took, read int) {
+func (s *Scheduler) hydrateChunk(limit int) (took, cleaned, read int) {
 	s.tickMu.Lock()
 	resets := s.resets
 	s.tickMu.Unlock()
@@ -80,19 +91,36 @@ func (s *Scheduler) hydrateChunk(limit int) (took, read int) {
 	s.mu.RLock()
 	lookaheadMs := max(s.hydratorInterval.Milliseconds(), 10000)
 	s.mu.RUnlock()
-	offsets, err := s.coldStore.ScanRangeLimit(0, time.Now().UnixMilli()+s.hotWindowMs+lookaheadMs, limit)
+	entries, err := s.coldStore.ScanRangeEntriesLimit(0, time.Now().UnixMilli()+s.hotWindowMs+lookaheadMs, limit)
 	if err != nil {
 		log.Printf("[SCHEDULER] Hydrator scan error (partition=%d): %v", s.partitionID, err)
-		return 0, 0
+		return 0, 0, 0
 	}
-	if len(offsets) == 0 {
-		return 0, 0
+	if len(entries) == 0 {
+		return 0, 0, 0
 	}
-	events := make([]*types.Event, 0, len(offsets))
-	for _, offset := range offsets {
-		event, err := s.eventReader.ReadEvent(offset)
+
+	var firstOffset int64
+	hasFirst := false
+	if r, ok := s.eventReader.(logStartReader); ok {
+		firstOffset = r.GetFirstOffset()
+		hasFirst = firstOffset > 0
+	}
+
+	events := make([]*types.Event, 0, len(entries))
+	var orphans []ColdEntry
+	for _, entry := range entries {
+		if hasFirst && entry.Offset < firstOffset {
+			orphans = append(orphans, entry)
+			continue
+		}
+		event, err := s.eventReader.ReadEvent(entry.Offset)
 		if err != nil {
-			log.Printf("[SCHEDULER] Hydrator read error at offset %d: %v", offset, err)
+			if strings.Contains(err.Error(), "not found") {
+				orphans = append(orphans, entry)
+				continue
+			}
+			log.Printf("[SCHEDULER] Hydrator read error at offset %d: %v", entry.Offset, err)
 			continue
 		}
 		if event != nil {
@@ -103,11 +131,25 @@ func (s *Scheduler) hydrateChunk(limit int) (took, read int) {
 	s.tickMu.Lock()
 	defer s.tickMu.Unlock()
 	if s.resets != resets {
-		return 0, len(offsets) // the log may have been cut and written again; the next pass reads anew
+		return 0, 0, len(entries) // the log may have been cut and written again; the next pass reads anew
 	}
 	if s.budget != nil {
 		s.budget.hydrateMu.Lock()
 		defer s.budget.hydrateMu.Unlock()
+	}
+	if len(orphans) > 0 {
+		s.budgetMu.Lock()
+		for _, orphan := range orphans {
+			if err := s.coldStore.DeleteIfPresent(orphan.Offset, orphan.ScheduleTS); err != nil {
+				log.Printf("[SCHEDULER] Hydrator orphan delete error at offset %d: %v", orphan.Offset, err)
+				continue
+			}
+			cleaned++
+		}
+		s.budgetMu.Unlock()
+		if cleaned > 0 {
+			log.Printf("[SCHEDULER] Hydrator removed %d orphaned cold-store entries (partition=%d)", cleaned, s.partitionID)
+		}
 	}
 	for _, event := range events {
 		taken, keepGoing := s.hydrateOne(event)
@@ -118,7 +160,7 @@ func (s *Scheduler) hydrateChunk(limit int) (took, read int) {
 			break // earliest due first; the rest stays in the cold store
 		}
 	}
-	return took, len(offsets)
+	return took, cleaned, len(entries)
 }
 
 // hydrateOne moves one cold reference into the wheel, or the ready queue if it

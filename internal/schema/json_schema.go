@@ -16,12 +16,26 @@ import (
 // Other schema keywords (enum, pattern, minimum, additionalProperties, ...) are
 // not enforced. Unknown schema keywords are ignored so the registry stays permissive by
 // default.
-func validateJSONSchema(schemaDef string, payload []byte) error {
+func parseJSONSchema(schemaDef string) (map[string]interface{}, error) {
 	var schema map[string]interface{}
 	if err := json.Unmarshal([]byte(schemaDef), &schema); err != nil {
-		return fmt.Errorf("parse json schema: %w", err)
+		return nil, fmt.Errorf("parse json schema: %w", err)
 	}
+	if schema == nil {
+		return nil, fmt.Errorf("parse json schema: expected JSON object")
+	}
+	return schema, nil
+}
 
+func validateJSONSchema(schemaDef string, payload []byte) error {
+	schema, err := parseJSONSchema(schemaDef)
+	if err != nil {
+		return err
+	}
+	return validateCompiledJSONSchema(schema, payload)
+}
+
+func validateCompiledJSONSchema(schema map[string]interface{}, payload []byte) error {
 	var value interface{}
 	if err := json.Unmarshal(payload, &value); err != nil {
 		return fmt.Errorf("invalid json payload: %w", err)
