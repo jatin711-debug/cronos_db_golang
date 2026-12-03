@@ -20,27 +20,34 @@ pub struct BloomFilter {
 }
 
 impl BloomFilter {
-    fn new(expected_items: u64, fpr: f64) -> Self {
-        let ln2 = 0.69314718056;
-        let bits_per_item = (-1.0 * fpr.ln() / (ln2 * ln2)).ceil() as u64;
-        let num_hashes = (bits_per_item as f64 * ln2).ceil() as u64;
-        
-        // Ensure size is multiple of 64 for atomic access
-        let mut size_bits = expected_items * bits_per_item;
-        size_bits = (size_bits + 63) / 64 * 64;
-        
-        let num_u64 = (size_bits / 64) as usize;
-        let mut bits = Vec::with_capacity(num_u64);
+    fn try_new(expected_items: u64, fpr: f64) -> Option<Self> {
+        if expected_items == 0 || !fpr.is_finite() || fpr <= 0.0 || fpr >= 1.0 {
+            return None;
+        }
+        let ln2 = 0.69314718056_f64;
+        let bits_per_item = ((-1.0 * fpr.ln() / (ln2 * ln2)).ceil() as u64).max(1);
+        let num_hashes = ((bits_per_item as f64 * ln2).ceil() as u64).max(1);
+
+        // Ensure size is a positive multiple of 64 for atomic access without overflow.
+        let raw_bits = expected_items.checked_mul(bits_per_item)?;
+        let size_bits = raw_bits.checked_add(63)? / 64 * 64;
+        if size_bits == 0 {
+            return None;
+        }
+
+        let num_u64 = usize::try_from(size_bits / 64).ok()?;
+        let mut bits = Vec::new();
+        bits.try_reserve_exact(num_u64).ok()?;
         for _ in 0..num_u64 {
             bits.push(AtomicU64::new(0));
         }
 
-        BloomFilter {
+        Some(BloomFilter {
             bits,
             size_bits,
             num_hashes,
             num_items: AtomicU64::new(0),
-        }
+        })
     }
 
     // Double hashing: h1 + i*h2
@@ -102,10 +109,21 @@ impl BloomFilter {
 
 // FFI Interface
 
+#[inline]
+unsafe fn key_slice<'a>(key_ptr: *const u8, key_len: size_t) -> &'a [u8] {
+    if key_len == 0 || key_ptr.is_null() {
+        &[]
+    } else {
+        slice::from_raw_parts(key_ptr, key_len)
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn bloom_new(expected_items: u64, fpr: f64) -> *mut BloomFilter {
-    let bf = BloomFilter::new(expected_items, fpr);
-    Box::into_raw(Box::new(bf))
+    match BloomFilter::try_new(expected_items, fpr) {
+        Some(bf) => Box::into_raw(Box::new(bf)),
+        None => std::ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
@@ -117,26 +135,38 @@ pub unsafe extern "C" fn bloom_free(ptr: *mut BloomFilter) {
 
 #[no_mangle]
 pub unsafe extern "C" fn bloom_add(ptr: *mut BloomFilter, key_ptr: *const u8, key_len: size_t) {
+    if ptr.is_null() {
+        return;
+    }
     let bf = &*ptr;
-    let key = slice::from_raw_parts(key_ptr, key_len);
+    let key = key_slice(key_ptr, key_len);
     bf.add(key);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn bloom_check(ptr: *mut BloomFilter, key_ptr: *const u8, key_len: size_t) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
     let bf = &*ptr;
-    let key = slice::from_raw_parts(key_ptr, key_len);
+    let key = key_slice(key_ptr, key_len);
     bf.contains(key)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn bloom_count(ptr: *mut BloomFilter) -> u64 {
+    if ptr.is_null() {
+        return 0;
+    }
     let bf = &*ptr;
     bf.num_items.load(Ordering::Relaxed)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn bloom_memory_usage(ptr: *mut BloomFilter) -> u64 {
+    if ptr.is_null() {
+        return 0;
+    }
     let bf = &*ptr;
     // Vec size * 8 bytes per u64
     (bf.bits.len() as u64) * 8
@@ -144,6 +174,9 @@ pub unsafe extern "C" fn bloom_memory_usage(ptr: *mut BloomFilter) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn bloom_reset(ptr: *mut BloomFilter) {
+    if ptr.is_null() {
+        return;
+    }
     let bf = &*ptr;
     for atom in bf.bits.iter() {
         atom.store(0, Ordering::Relaxed);
@@ -160,6 +193,9 @@ pub unsafe extern "C" fn bloom_check_batch(
     num_keys: size_t,
     results_out: *mut bool,
 ) {
+    if ptr.is_null() || num_keys == 0 || keys_array.is_null() || keys_lens.is_null() || results_out.is_null() {
+        return;
+    }
     let bf = &*ptr;
 
     // If batch size is small, serial is faster. If large, use parallel.
@@ -169,7 +205,7 @@ pub unsafe extern "C" fn bloom_check_batch(
         let results = slice::from_raw_parts_mut(results_out, num_keys);
 
         for i in 0..num_keys {
-            let key = slice::from_raw_parts(safe_keys[i].0, lens[i]);
+            let key = key_slice(safe_keys[i].0, lens[i]);
             results[i] = bf.contains(key);
         }
     } else {
@@ -180,8 +216,43 @@ pub unsafe extern "C" fn bloom_check_batch(
         let results = slice::from_raw_parts_mut(results_out, num_keys);
 
         results.par_iter_mut().zip(safe_keys.par_iter()).zip(lens.par_iter()).for_each(|((res, key_ptr), &len)| {
-            let key = slice::from_raw_parts(key_ptr.0, len);
+            let key = key_slice(key_ptr.0, len);
             *res = bf.contains(key);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_rejects_invalid_params() {
+        assert!(bloom_new(0, 0.01).is_null());
+        assert!(bloom_new(100, 0.0).is_null());
+        assert!(bloom_new(100, 1.0).is_null());
+        assert!(bloom_new(100, -0.5).is_null());
+        assert!(bloom_new(100, f64::NAN).is_null());
+    }
+
+    #[test]
+    fn ffi_handles_null_and_empty_keys() {
+        unsafe {
+            // Null filter handle must be a safe no-op.
+            bloom_add(std::ptr::null_mut(), std::ptr::null(), 0);
+            assert!(!bloom_check(std::ptr::null_mut(), std::ptr::null(), 0));
+            assert_eq!(bloom_count(std::ptr::null_mut()), 0);
+            assert_eq!(bloom_memory_usage(std::ptr::null_mut()), 0);
+            bloom_reset(std::ptr::null_mut());
+            bloom_check_batch(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), 0, std::ptr::null_mut());
+
+            // Empty key with null pointer must not trigger UB.
+            let ptr = bloom_new(1024, 0.01);
+            assert!(!ptr.is_null());
+            assert!(!bloom_check(ptr, std::ptr::null(), 0));
+            bloom_add(ptr, std::ptr::null(), 0);
+            assert!(bloom_check(ptr, std::ptr::null(), 0));
+            bloom_free(ptr);
+        }
     }
 }

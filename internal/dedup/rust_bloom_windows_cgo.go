@@ -47,9 +47,16 @@ func NewRustBloomFilter(expectedItems uint64, fpr float64) *RustBloomFilter {
 	return bf
 }
 
+// emptyKeySentinel is a non-nil pointer passed for empty strings so Rust's
+// slice::from_raw_parts never receives a null pointer.
+var emptyKeySentinel byte
+
 // Add inserts key into the native bloom filter without copying the string.
 func (bf *RustBloomFilter) Add(key string) {
 	p := unsafe.StringData(key)
+	if p == nil {
+		p = &emptyKeySentinel
+	}
 	C.bloom_add(bf.ptr, (*C.uchar)(unsafe.Pointer(p)), C.size_t(len(key)))
 	runtime.KeepAlive(key)
 	runtime.KeepAlive(bf)
@@ -58,6 +65,9 @@ func (bf *RustBloomFilter) Add(key string) {
 // MayContain reports whether key might be present in the native bloom filter.
 func (bf *RustBloomFilter) MayContain(key string) bool {
 	p := unsafe.StringData(key)
+	if p == nil {
+		p = &emptyKeySentinel
+	}
 	result := bool(C.bloom_check(bf.ptr, (*C.uchar)(unsafe.Pointer(p)), C.size_t(len(key))))
 	runtime.KeepAlive(key)
 	runtime.KeepAlive(bf)
