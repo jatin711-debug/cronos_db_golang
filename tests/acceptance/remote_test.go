@@ -55,6 +55,7 @@ type remoteNode struct {
 	GRPC    string `json:"grpc"`
 	HTTP    string `json:"http"`
 	Cluster string `json:"cluster"`
+	Pprof   string `json:"pprof,omitempty"`
 	Start   string `json:"start"`
 	Kill    string `json:"kill"`
 	Freeze  string `json:"freeze"`

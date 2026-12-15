@@ -61,13 +61,20 @@ func TestLimit_IsTheContainersWhenThereIsOne(t *testing.T) {
 
 func TestUsed_ReadsAnonymousMemoryWhereTheSystemReportsIt(t *testing.T) {
 	none := filepath.Join(t.TempDir(), "absent")
-	point(t, none, none, file(t, "Name:\tcronos-api\nVmRSS:\t  900000 kB\nRssAnon:\t  500000 kB\nRssFile:\t  400000 kB\n"))
+	point(t, none, none, file(t, "Name:\tcronos-api\nVmRSS:\t  900000 kB\nRssAnon:\t  500000 kB\nRssFile:\t  400000 kB\nRssShmem:\t   1024 kB\n"))
 	anonymous, ok := anonymousResident()
 	if !ok || anonymous != 500000*1024 {
 		t.Fatalf("anonymous memory read as %d (%v), want 512000000", anonymous, ok)
 	}
-	if used := Used(); used == 0 || used > anonymous {
-		t.Fatalf("used %d, want above zero and at most the anonymous memory %d", used, anonymous)
+	sample := Measure()
+	if sample.Held == 0 || sample.Held > anonymous {
+		t.Fatalf("used %d, want above zero and at most the anonymous memory %d", sample.Held, anonymous)
+	}
+	if sample.Anon != 500000*1024 || sample.File != 400000*1024 || sample.Shmem != 1024*1024 {
+		t.Fatalf("unexpected RSS breakdown: %+v", sample)
+	}
+	if sample.Outside == 0 {
+		t.Fatalf("expected non-zero outside-Go memory when RssAnon is 500 MiB, got %+v", sample)
 	}
 
 	point(t, none, none, none)
