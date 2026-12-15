@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -51,6 +52,10 @@ type Schema struct {
 	// Validate calls do not re-parse schema definitions on every publish.
 	parsedJSON *compiledJSONSchema
 	parsedAvro avro.Schema
+	// legacyJSON is set instead of parsedJSON for a JSON definition stored
+	// before v0.15.0 that full validation cannot compile; see
+	// legacy_json_schema.go.
+	legacyJSON map[string]any
 }
 
 func validateSchemaTopic(topic string) error {
@@ -236,6 +241,9 @@ func (r *Registry) Validate(topic string, payload []byte) error {
 		if schema.parsedJSON != nil {
 			return validateCompiledJSONSchema(schema.parsedJSON, payload)
 		}
+		if schema.legacyJSON != nil {
+			return validateLegacyJSONSchema(schema.legacyJSON, payload)
+		}
 		return validateJSONSchema(schema.Definition, payload)
 	case TypeAvro:
 		if schema.parsedAvro != nil {
@@ -323,7 +331,18 @@ func (r *Registry) Load() error {
 			return fmt.Errorf("schema %s requires topic, positive version and definition", entry.Name())
 		}
 		if err := compileSchema(&s); err != nil {
-			return fmt.Errorf("schema %s invalid definition: %w", entry.Name(), err)
+			if s.Type != TypeJSON {
+				return fmt.Errorf("schema %s invalid definition: %w", entry.Name(), err)
+			}
+			legacy, legacyErr := parseLegacyJSONSchema(s.Definition)
+			if legacyErr != nil {
+				return fmt.Errorf("schema %s invalid definition: %w", entry.Name(), err)
+			}
+			s.legacyJSON = legacy
+			slog.Warn("stored JSON schema does not compile under full JSON Schema validation; "+
+				"enforcing only type, properties, required and items for it as before v0.15.0. "+
+				"Correct the definition or add a corrected version to enable full validation",
+				"topic", s.Topic, "version", s.Version, "file", entry.Name(), "error", err)
 		}
 		loaded[s.Topic] = append(loaded[s.Topic], s)
 	}

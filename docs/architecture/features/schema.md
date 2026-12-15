@@ -26,6 +26,14 @@ Schema module provides topic schema registration and compatibility checks to red
   fields and duplicate topic versions fail startup. A failed reload preserves
   the previous in-memory registry. Keep the same schema files on every node;
   configuration distribution is the operator's responsibility.
+- A stored JSON definition that is a JSON object but does not compile under the
+  full validator below (for example an ECMAScript lookahead `pattern`, an
+  external `$ref` or an empty `enum`, all accepted before v0.15.0) does not
+  fail startup. The node logs a warning naming the topic, version and file, and
+  enforces only the pre-v0.15.0 subset for that version: `type`, `properties`,
+  `required` and `items` (`internal/schema/legacy_json_schema.go`). Correcting
+  the definition, or adding a version that compiles, enables full validation.
+  `Register` always compiles strictly.
 - `AdminService.ListSchemas` (topic, latest version, compatibility mode) and `GetSchema` (one version of a topic; version 0 is the latest, `NotFound` when absent) are read-only and require global `"admin": true` when auth is enabled. The dashboard and `cronos-admin admin schema-list` / `schema-get` call them.
 - Compatibility modes are held in memory only and nothing in the server sets one, so `ListSchemas` reports `BACKWARD` for every topic.
 
