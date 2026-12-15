@@ -199,6 +199,20 @@ func (m *MemoryMonitor) Usage() (used, limit uint64) {
 	return m.lastUsed.Load(), m.limit
 }
 
+// PaceRuntime re-computes GOMEMLIMIT from a fresh memory measurement so nodes
+// that do not take publishes (followers) still tighten GC when off-heap memory
+// grows.
+func (m *MemoryMonitor) PaceRuntime() {
+	if m == nil || !m.measuring.TryLock() {
+		return
+	}
+	defer m.measuring.Unlock()
+	threshold := uint64(float64(m.limit) * m.maxPercent / 100)
+	sample := m.measure()
+	m.paceRuntime(threshold, sample)
+	m.lastUsed.Store(sample.Held)
+}
+
 // BackpressureManager combines global memory monitoring and per-partition
 // token-bucket rate limiting for publish admission control.
 type BackpressureManager struct {
@@ -261,4 +275,12 @@ func (bp *BackpressureManager) CanAcceptN(partitionID int32, count int64) bool {
 // not refused for memory.
 func (bp *BackpressureManager) MemoryUsage() (used, limit uint64) {
 	return bp.memoryMonitor.Usage()
+}
+
+// PaceRuntime refreshes the Go memory limit on nodes without active publishes.
+func (bp *BackpressureManager) PaceRuntime() {
+	if bp == nil {
+		return
+	}
+	bp.memoryMonitor.PaceRuntime()
 }

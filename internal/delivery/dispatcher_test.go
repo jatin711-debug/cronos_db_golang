@@ -642,3 +642,52 @@ func TestActiveDelivery_CreditsConsumed(t *testing.T) {
 		t.Errorf("expected 5 credits, got %d", ad.CreditsConsumed)
 	}
 }
+
+func TestDispatcher_UnsubscribeCleansUpGroupCursor(t *testing.T) {
+	d := NewDispatcher(nil)
+	defer d.Close()
+
+	s1 := newMockStream()
+	s2 := newMockStream()
+	sub1 := makeTestSubscription("sub-1", 0, s1)
+	sub1.ConsumerGroup = "ephemeral-group"
+	sub2 := makeTestSubscription("sub-2", 0, s2)
+	sub2.ConsumerGroup = "ephemeral-group"
+
+	if err := d.Subscribe(sub1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Subscribe(sub2); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DispatchGroup("ephemeral-group", []*types.Event{makeTestEvent(0, 1, "m1")}); err != nil {
+		t.Fatal(err)
+	}
+
+	d.groupCursorMu.Lock()
+	_, existsWithTwo := d.groupCursor["ephemeral-group"]
+	d.groupCursorMu.Unlock()
+	if !existsWithTwo {
+		t.Fatal("expected groupCursor entry after delivery")
+	}
+
+	if err := d.Unsubscribe("sub-1"); err != nil {
+		t.Fatal(err)
+	}
+	d.groupCursorMu.Lock()
+	_, existsWithOne := d.groupCursor["ephemeral-group"]
+	d.groupCursorMu.Unlock()
+	if !existsWithOne {
+		t.Fatal("groupCursor deleted while another subscriber in the group is still active")
+	}
+
+	if err := d.Unsubscribe("sub-2"); err != nil {
+		t.Fatal(err)
+	}
+	d.groupCursorMu.Lock()
+	_, existsAfterLast := d.groupCursor["ephemeral-group"]
+	d.groupCursorMu.Unlock()
+	if existsAfterLast {
+		t.Fatal("groupCursor leaked after last subscriber in consumer group unsubscribed")
+	}
+}

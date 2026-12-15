@@ -250,22 +250,37 @@ func (l *Leader) shipProgressDelta(f *FollowerInfo, client types.ReplicationServ
 		f.progressFullAt = time.Time{}
 	case err == nil && f.client == client:
 		var later map[string][]int64
+		carried := 0
+		overflow := false
 		for _, group := range groups {
 			completed := group.GetCompletedOffsets()
 			// Ascending: everything from the first at or beyond logEnd.
-			for i, offset := range completed {
-				if offset >= logEnd {
-					if later == nil {
-						later = make(map[string][]int64)
-					}
-					later[group.GetGroupId()] = append([]int64(nil), completed[i:]...)
-					break
-				}
+			first := sort.Search(len(completed), func(i int) bool { return completed[i] >= logEnd })
+			if first == len(completed) {
+				continue
 			}
+			carried += len(completed) - first
+			if carried > maxRoundCarry {
+				overflow = true
+				break
+			}
+			if later == nil {
+				later = make(map[string][]int64)
+			}
+			later[group.GetGroupId()] = append([]int64(nil), completed[first:]...)
 		}
 		f.progressSent, f.progressSentAt = version, time.Now()
-		f.progressSentLogEnd, f.progressSentReach = logEnd, min(progressReach(groups), logEnd)
-		f.progressCarry = later
+		if overflow {
+			// Too many completions lie beyond this follower's log end; drop
+			// the carry buffer and record the full reach so a clean full copy
+			// runs as soon as the follower catches up.
+			f.progressSentLogEnd, f.progressSentReach = logEnd, progressReach(groups)
+			f.progressCarry = nil
+			f.progressFullAt = time.Time{}
+		} else {
+			f.progressSentLogEnd, f.progressSentReach = logEnd, min(progressReach(groups), logEnd)
+			f.progressCarry = later
+		}
 		f.feedSent, f.feedSentKnown = feedOffset, feedKnown
 	}
 	firstFailure := err != nil && !f.progressFailing

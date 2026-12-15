@@ -54,7 +54,7 @@ func NewPebbleStore(dataDir string, partitionID int32, ttlHours int32, mem *pebb
 	// size follows the node's memory limit: up to 64 MiB, Pebble's default 4.
 	opts := &pebble.Options{
 		Logger:                      nil,
-		MemTableStopWritesThreshold: 10,                      // Allow more memtables before stalling (increased from 4)
+		MemTableStopWritesThreshold: 4,                       // Stay within pebblemem's planned memtable budget
 		L0CompactionThreshold:       2,                       // Trigger L0 compaction earlier (reduced from 4)
 		L0StopWritesThreshold:       20,                      // Allow more L0 files before stalling (increased from 12)
 		MaxConcurrentCompactions:    func() int { return 3 }, // Increase parallel compaction (increased from 2)
@@ -362,34 +362,76 @@ func (p *PebbleStore) flushPendingMap(pending map[string]int64) error {
 	return nil
 }
 
-// PruneExpired flushes pending writes then deletes TTL-expired Pebble keys.
+// pruneBatchSize caps how many keys a single short-lived iterator pass visits
+// before closing the iterator and committing its delete batch, so a large dedup
+// store never pins a Pebble snapshot across the entire sweep.
+const pruneBatchSize = 4096
+
+// PruneExpired flushes pending writes then deletes TTL-expired Pebble keys in
+// bounded batches using short-lived iterators.
 func (p *PebbleStore) PruneExpired() (int, error) {
 	if err := p.flushPending(); err != nil {
 		return 0, fmt.Errorf("flush pending before prune: %w", err)
 	}
 	now := time.Now().UnixMilli()
 	pruned := 0
+	var resumeAfter []byte
 
-	iter, err := p.db.NewIter(nil)
-	if err != nil {
-		return 0, fmt.Errorf("create iterator: %w", err)
-	}
-	defer iter.Close()
-
-	for iter.First(); iter.Valid(); iter.Next() {
-		value := iter.Value()
-		_, expirationTS, _, err := p.parseValue(value)
+	for {
+		var iterOpts *pebble.IterOptions
+		if len(resumeAfter) > 0 {
+			lower := make([]byte, len(resumeAfter)+1)
+			copy(lower, resumeAfter)
+			iterOpts = &pebble.IterOptions{LowerBound: lower}
+		}
+		iter, err := p.db.NewIter(iterOpts)
 		if err != nil {
-			log.Printf("Failed to parse dedup value: %v", err)
-			continue
+			return pruned, fmt.Errorf("create iterator: %w", err)
 		}
 
-		if expirationTS <= now {
-			if err := p.db.Delete(iter.Key(), pebble.NoSync); err != nil {
-				return pruned, fmt.Errorf("delete expired key: %w", err)
+		var expired [][]byte
+		var lastKey []byte
+		visited := 0
+		for iter.First(); iter.Valid() && visited < pruneBatchSize; iter.Next() {
+			visited++
+			key := iter.Key()
+			lastKey = append(lastKey[:0], key...)
+
+			_, expirationTS, _, err := p.parseValue(iter.Value())
+			if err != nil {
+				log.Printf("Failed to parse dedup value: %v", err)
+				continue
 			}
-			pruned++
+			if expirationTS <= now {
+				expired = append(expired, append([]byte(nil), key...))
+			}
 		}
+		more := iter.Valid()
+		iterErr := iter.Close()
+		if iterErr != nil {
+			return pruned, fmt.Errorf("close prune iterator: %w", iterErr)
+		}
+
+		if len(expired) > 0 {
+			batch := p.db.NewBatch()
+			for _, k := range expired {
+				if err := batch.Delete(k, nil); err != nil {
+					batch.Close()
+					return pruned, fmt.Errorf("batch delete expired key: %w", err)
+				}
+			}
+			if err := batch.Commit(pebble.NoSync); err != nil {
+				batch.Close()
+				return pruned, fmt.Errorf("commit expired dedup deletes: %w", err)
+			}
+			batch.Close()
+			pruned += len(expired)
+		}
+
+		if !more || len(lastKey) == 0 {
+			break
+		}
+		resumeAfter = append(resumeAfter[:0], lastKey...)
 	}
 
 	return pruned, nil

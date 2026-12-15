@@ -27,6 +27,8 @@ type BloomFilter interface {
 	Reset()
 	// MemoryUsageBytes returns approximate memory used by the filter.
 	MemoryUsageBytes() uint64
+	// Close releases any off-heap resources owned by the filter.
+	Close()
 }
 
 // GoBloomFilter is a lock-free pure-Go bloom filter for fast dedup negative checks.
@@ -176,6 +178,9 @@ func (bf *GoBloomFilter) Reset() {
 func (bf *GoBloomFilter) MemoryUsageBytes() uint64 {
 	return uint64(len(bf.bits)) * 8
 }
+
+// Close is a no-op for the Go-heap bloom filter.
+func (bf *GoBloomFilter) Close() {}
 
 // BloomPebbleStore combines a bloom filter with PebbleDB for fast-path dedup.
 // Negative bloom results skip Pebble reads entirely; positives fall through to
@@ -775,9 +780,12 @@ func (s *BloomPebbleStore) addCounters(stats *DedupStats) {
 	stats.BloomCount = s.bloom.Count()
 }
 
-// Close waits for bloom rebuild and closes the underlying Pebble store.
+// Close waits for bloom rebuild, releases the bloom filter, and closes Pebble.
 func (s *BloomPebbleStore) Close() error {
 	s.rebuildWG.Wait()
+	if s.bloom != nil {
+		s.bloom.Close()
+	}
 	return s.pebble.Close()
 }
 

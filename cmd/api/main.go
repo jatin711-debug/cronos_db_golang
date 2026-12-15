@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -217,7 +218,10 @@ func run() int {
 	pebbleMem := pebblemem.Plan(memoryLimit, cfg.PartitionCount)
 	pebbleMem.Cache = pebble.NewCache(pebbleMem.CacheBytes)
 	defer pebbleMem.Cache.Unref()
+	pebbleMem.TableCache = pebble.NewTableCache(pebbleMem.Cache, max(runtime.GOMAXPROCS(0), 1), pebbleMem.TableCacheSize)
+	defer pebbleMem.TableCache.Unref()
 	slog.Info("Pebble memory", "cache_bytes", pebbleMem.CacheBytes,
+		"table_cache_size", pebbleMem.TableCacheSize,
 		"dedup_memtable_bytes", pebbleMem.MemTableSize(pebblemem.Dedup),
 		"cold_memtable_bytes", pebbleMem.MemTableSize(pebblemem.Cold))
 

@@ -479,7 +479,25 @@ func (d *Dispatcher) Unsubscribe(subscriptionID string) error {
 			d.partitionSubs[partitionID] = newSubs
 		}
 	}
+	groupStillActive := false
+	for _, subs := range d.partitionSubs {
+		for _, s := range subs {
+			if s.ConsumerGroup == sub.ConsumerGroup {
+				groupStillActive = true
+				break
+			}
+		}
+		if groupStillActive {
+			break
+		}
+	}
 	d.partitionsMu.Unlock()
+
+	if !groupStillActive {
+		d.groupCursorMu.Lock()
+		delete(d.groupCursor, sub.ConsumerGroup)
+		d.groupCursorMu.Unlock()
+	}
 
 	return nil
 }
@@ -807,7 +825,7 @@ func (d *Dispatcher) dispatchGroupBatch(partitionID int32, events []*types.Event
 
 		if !d.tryReserveInFlight(1) {
 			d.releasePending(sub.ConsumerGroup, batchEvents)
-			deliveryMessagePool.Put(delivery)
+			putDeliveryMessage(delivery)
 			// Credits were consumed per event while assigning.
 			d.releaseCredits(sub, int32(len(batchEvents)))
 			metrics.IncDispatcherBackpressureSkip(strconv.FormatInt(int64(partitionID), 10), "in_flight_cap", len(batchEvents))
@@ -833,7 +851,7 @@ func (d *Dispatcher) dispatchGroupBatch(partitionID int32, events []*types.Event
 				log.Printf("[DISPATCHER] in-flight underflow: %v", err)
 			}
 			d.releaseCredits(sub, int32(len(batchEvents)))
-			deliveryMessagePool.Put(delivery)
+			putDeliveryMessage(delivery)
 			if sub.circuitBreaker != nil {
 				sub.circuitBreaker.RecordFailure(
 					d.config.CircuitBreakerFailureThreshold,
@@ -892,6 +910,11 @@ var deliveryMessagePool = sync.Pool{
 	New: func() interface{} {
 		return &DeliveryMessage{}
 	},
+}
+
+func putDeliveryMessage(m *DeliveryMessage) {
+	*m = DeliveryMessage{}
+	deliveryMessagePool.Put(m)
 }
 
 // maxDeliveryIDBuf is the on-stack buffer size used to build delivery IDs
@@ -1078,7 +1101,7 @@ func (d *Dispatcher) processRetries(now time.Time) {
 
 		if !d.tryReserveInFlight(1) {
 			// Re-queue with short backoff to try later
-			deliveryMessagePool.Put(retryDelivery)
+			putDeliveryMessage(retryDelivery)
 			d.pushRetry(active, time.Second)
 			continue
 		}
@@ -1087,7 +1110,7 @@ func (d *Dispatcher) processRetries(now time.Time) {
 			if err := d.decInFlight(1); err != nil {
 				log.Printf("[DISPATCHER] in-flight underflow: %v", err)
 			}
-			deliveryMessagePool.Put(retryDelivery)
+			putDeliveryMessage(retryDelivery)
 			if active.Subscription.circuitBreaker != nil && !errors.Is(err, errEventIneligible) {
 				active.Subscription.circuitBreaker.RecordFailure(
 					d.config.CircuitBreakerFailureThreshold,
@@ -1307,7 +1330,7 @@ func (d *Dispatcher) retryDelivery(active *ActiveDelivery) error {
 	retryDelivery.Batch = active.Delivery.Batch
 
 	if !d.tryReserveInFlight(1) {
-		deliveryMessagePool.Put(retryDelivery)
+		putDeliveryMessage(retryDelivery)
 		return fmt.Errorf("in-flight limit exceeded on retry")
 	}
 
@@ -1322,7 +1345,7 @@ func (d *Dispatcher) retryDelivery(active *ActiveDelivery) error {
 			if err := d.decInFlight(1); err != nil {
 				log.Printf("[DISPATCHER] in-flight underflow: %v", err)
 			}
-			deliveryMessagePool.Put(retryDelivery)
+			putDeliveryMessage(retryDelivery)
 			return fmt.Errorf("dispatcher closing")
 		}
 	}
@@ -1331,7 +1354,7 @@ func (d *Dispatcher) retryDelivery(active *ActiveDelivery) error {
 		if err := d.decInFlight(1); err != nil {
 			log.Printf("[DISPATCHER] in-flight underflow: %v", err)
 		}
-		deliveryMessagePool.Put(retryDelivery)
+		putDeliveryMessage(retryDelivery)
 		return fmt.Errorf("resend failed: %w", err)
 	}
 

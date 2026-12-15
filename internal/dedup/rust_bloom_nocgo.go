@@ -33,3 +33,6 @@ func (bf *RustBloomFilter) Reset() {}
 
 // MemoryUsageBytes always returns 0 on the nocgo stub.
 func (bf *RustBloomFilter) MemoryUsageBytes() uint64 { return 0 }
+
+// Close is a no-op on the nocgo stub.
+func (bf *RustBloomFilter) Close() {}

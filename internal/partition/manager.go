@@ -560,6 +560,18 @@ func (pm *PartitionManager) createPartitionLocked(partitionID int32, topic strin
 	if err := partition.applyRecoverySnapshot(); err != nil {
 		return fmt.Errorf("recover snapshot state: %w", err)
 	}
+	if partition.replicated {
+		// Reconcile the persisted epoch with the highest term already durable
+		// in the WAL so a crash between snapshot WAL install and PersistEpoch
+		// cannot regress the fence and let a deposed leader truncate the log.
+		if last := wal.GetLastOffset(); last >= wal.GetFirstOffset() {
+			if term, termErr := wal.GetTermForOffset(last); termErr == nil && term > partition.Epoch() {
+				if err = partition.PersistEpoch(term); err != nil {
+					return fmt.Errorf("reconcile partition epoch with WAL term %d: %w", term, err)
+				}
+			}
+		}
+	}
 	if eventIndex != nil && !partition.replicated {
 		// A lost periodic-fsync tail can reuse offsets after restart. Persist
 		// a new term before assigning handles, even for the same message ID.
@@ -968,6 +980,9 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 		for {
 			select {
 			case <-ticker.C:
+				if pm.backpressureMgr != nil {
+					pm.backpressureMgr.PaceRuntime()
+				}
 				partition.runCompaction()
 			case <-partition.deliveryQuit:
 				return
@@ -1148,6 +1163,14 @@ func closePartition(partition *Partition) error {
 	return nil
 }
 
+// HoldStores pins the partition's durable stores open until ReleaseStores so
+// replication handlers and snapshot installs cannot race partition shutdown or
+// ReleasePartition. Callers must acquire HoldStores before ReplicateMu.
+func (p *Partition) HoldStores() bool { return p.holdStores() }
+
+// ReleaseStores releases a hold acquired via HoldStores.
+func (p *Partition) ReleaseStores() { p.releaseStores() }
+
 // holdStores keeps the partition's stores open until releaseStores. It reports
 // false, holding nothing, if they are already closed.
 func (p *Partition) holdStores() bool {
@@ -1204,8 +1227,8 @@ func (pm *PartitionManager) ReleasePartition(partitionID int32) error {
 	pm.releasing[partitionID] = true
 	pm.mu.Unlock()
 
-	empty := partition.Wal != nil && partition.Wal.GetLastOffset() < 0
 	err := pm.stopPartition(partition)
+	empty := partition.Wal != nil && partition.Wal.GetLastOffset() < 0
 	if err == nil && empty {
 		err = os.RemoveAll(partition.DataDir)
 	}

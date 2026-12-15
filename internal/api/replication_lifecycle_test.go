@@ -187,6 +187,9 @@ func lifecycleSource(t *testing.T) (*replicaLog, string) {
 	if _, err := source.sendLifecycle(partition.LifecycleFormat, 1, cancelBatch(t, 1)); err != nil {
 		t.Fatal(err)
 	}
+	if err := source.pm.PromoteToLeader(0, 2); err != nil {
+		t.Fatal(err)
+	}
 	return source, serveReplicationService(t, source.h)
 }
 

@@ -85,15 +85,21 @@ const (
 	transferRetryDelay = time.Minute
 )
 
-// committed returns the Raft-committed assignment of a partition.
-func (m *Manager) committed(partitionID int32) (PartitionInfo, bool) {
+// committedRaw returns the Raft-committed assignment entry even when its
+// LeaderID is vacant (Step 1 of an election).
+func (m *Manager) committedRaw(partitionID int32) (PartitionInfo, bool) {
 	m.mu.RLock()
 	store := m.assignments
 	m.mu.RUnlock()
 	if store == nil {
 		return PartitionInfo{}, false
 	}
-	info, ok := store.Partition(partitionID)
+	return store.Partition(partitionID)
+}
+
+// committed returns the Raft-committed assignment of a partition.
+func (m *Manager) committed(partitionID int32) (PartitionInfo, bool) {
+	info, ok := m.committedRaw(partitionID)
 	if !ok || info.LeaderID == "" {
 		return PartitionInfo{}, false
 	}
@@ -619,6 +625,12 @@ func (m *Manager) reconcileLocalLeadership() {
 			leader, epoch, followers, transferTo = committed.LeaderID, committed.Epoch, committed.Replicas, committed.TransferTo
 		} else if committedOnly {
 			m.forgetTakeUp(partitionID)
+			// If Raft committed a vacant assignment (Step 1 of an election),
+			// demote any local leader immediately so it stops delivering,
+			// exporting, compacting, or relocating under the old epoch.
+			if raw, hasEntry := m.committedRaw(partitionID); hasEntry && raw.LeaderID == "" {
+				_ = pa.DemoteFromLeader(partitionID)
+			}
 			continue // nothing committed for it yet: the ring alone makes no leader
 		}
 
@@ -1341,6 +1353,11 @@ func (m *Manager) advanceTransfers() {
 		done.Replicas, done.ISR = ring[partitionID].Replicas, ring[partitionID].ISR
 		if len(m.unsupportedNodes(done.Replicas, info.Requires)) > 0 {
 			done.Replicas, done.ISR = withNode(info.Replicas, target), withNode(info.ISR, target)
+		}
+		if m.tracksRetiring(true) {
+			done.Retiring = retiringAfter(info, done.Replicas)
+		} else {
+			done.Retiring = nil
 		}
 		done.State, done.TransferTo, done.TransferStartedMs = PartitionStateOnline, "", 0
 		done.Elected = nil // the target was shown to hold the leader's log, not elected

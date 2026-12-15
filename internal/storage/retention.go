@@ -62,28 +62,30 @@ func (w *WAL) Prune(ctx context.Context, opts PruneOptions, eligible func(*types
 	deleted := 0
 	now := time.Now().UnixMilli()
 	for _, seg := range candidates {
-		selected := opts.AllCompleted || (opts.Filename != "" && seg.filename == opts.Filename) ||
-			(opts.BeforeOffset > 0 && seg.lastOffset < opts.BeforeOffset) || opts.BeforeTimestamp > 0 ||
-			(opts.MaxBytes > 0 && total > opts.MaxBytes)
 		removed := false
-		if seg != active && selected {
-			ok, err := seg.allEventsMatch(ctx, func(event *types.Event) bool {
-				event.PartitionId = w.partitionID // partition identity is implicit in the WAL directory
-				// The caller is asked first, so that it learns which entry
-				// is in the way even when the log would keep it regardless.
-				return eligible(event) && ((opts.Terminal != nil && opts.Terminal(event)) || (event.ScheduleTs <= now && (opts.BeforeTimestamp <= 0 || event.ScheduleTs < opts.BeforeTimestamp)))
-			})
-			if err != nil {
-				return deleted, fmt.Errorf("verify retention of %s: %w", seg.filename, err)
-			}
-			if ok {
-				size := seg.GetSize()
-				if removed, err = w.unlinkSegment(seg); err != nil {
-					return deleted, err
+		if seg != active {
+			selected := opts.AllCompleted || (opts.Filename != "" && seg.filename == opts.Filename) ||
+				(opts.BeforeOffset > 0 && seg.GetLastOffset() < opts.BeforeOffset) || opts.BeforeTimestamp > 0 ||
+				(opts.MaxBytes > 0 && total > opts.MaxBytes)
+			if selected {
+				ok, err := seg.allEventsMatch(ctx, func(event *types.Event) bool {
+					event.PartitionId = w.partitionID // partition identity is implicit in the WAL directory
+					// The caller is asked first, so that it learns which entry
+					// is in the way even when the log would keep it regardless.
+					return eligible(event) && ((opts.Terminal != nil && opts.Terminal(event)) || (event.ScheduleTs <= now && (opts.BeforeTimestamp <= 0 || event.ScheduleTs < opts.BeforeTimestamp)))
+				})
+				if err != nil {
+					return deleted, fmt.Errorf("verify retention of %s: %w", seg.filename, err)
 				}
-				if removed {
-					total -= size
-					deleted++
+				if ok {
+					size := seg.GetSize()
+					if removed, err = w.unlinkSegment(seg); err != nil {
+						return deleted, err
+					}
+					if removed {
+						total -= size
+						deleted++
+					}
 				}
 			}
 		}
@@ -169,7 +171,7 @@ func (w *WAL) ResetTo(offset int64) error {
 	w.resetTermsLocked()
 	active, err := NewSegmentWithSize(w.dataDir, offset, true, w.cipher, w.config.SegmentSizeBytes)
 	if err != nil {
-		return fmt.Errorf("create segment at offset %d: %w", offset, err)
+		return w.fail(fmt.Errorf("create segment at offset %d: %w", offset, err))
 	}
 	w.segments = append(w.segments, active)
 	w.activeSegment = active
@@ -185,12 +187,16 @@ func (w *WAL) ResetTo(offset int64) error {
 // allEventsMatch verifies CRCs, contiguous offsets and the complete logical
 // segment, rather than treating a damaged record as the end of a valid prefix.
 func (s *Segment) allEventsMatch(ctx context.Context, eligible func(*types.Event) bool) (bool, error) {
+	if s.buffered.Load() {
+		_ = s.WriteOut()
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
 		return false, fmt.Errorf("segment closed")
 	}
-	if s.lastOffset < s.firstOffset {
+	lastOffset := s.lastOffset.Load()
+	if lastOffset < s.firstOffset {
 		return false, nil
 	}
 	var lengthBytes [4]byte
@@ -231,8 +237,8 @@ func (s *Segment) allEventsMatch(ctx context.Context, eligible func(*types.Event
 		next++
 		pos += length
 	}
-	if next != s.lastOffset+1 {
-		return false, fmt.Errorf("incomplete segment: next %d last %d", next, s.lastOffset)
+	if next != lastOffset+1 {
+		return false, fmt.Errorf("incomplete segment: next %d last %d", next, lastOffset)
 	}
 	return true, nil
 }

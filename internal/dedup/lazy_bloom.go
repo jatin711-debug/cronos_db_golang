@@ -74,3 +74,11 @@ func (b *lazyBloom) MemoryUsageBytes() uint64 {
 	}
 	return 0
 }
+
+func (b *lazyBloom) Close() {
+	b.allocMu.Lock()
+	defer b.allocMu.Unlock()
+	if f := b.filter.Swap(nil); f != nil {
+		f.Close()
+	}
+}

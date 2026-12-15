@@ -68,6 +68,9 @@ func TestTermStartSnapshotChecksCapabilityAndPreservesModeOnRestart(t *testing.T
 	if resp, err := source.sendTerm(termStartBatch()); err != nil || !resp.GetSuccess() {
 		t.Fatalf("append: %v %v", resp, err)
 	}
+	if err := source.pm.PromoteToLeader(0, 2); err != nil {
+		t.Fatal(err)
+	}
 	stream := &mockReplicationSnapshotStream{ctx: context.Background()}
 	err := source.h.Snapshot(&types.ReplicationSnapshotRequest{PartitionId: 0, SupportsDeadLetters: true}, stream)
 	wantCode(t, err, codes.FailedPrecondition, "legacy snapshot receiver")
