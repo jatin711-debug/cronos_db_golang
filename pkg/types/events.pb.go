@@ -2485,8 +2485,12 @@ type ReplicationProgressRequest struct {
 	// A bounded journal page, durably installed before consumer progress.
 	DeadLetters          []*DeadLetterRecord `protobuf:"bytes,7,rep,name=dead_letters,json=deadLetters,proto3" json:"dead_letters,omitempty"`
 	RequireDeadLetterAck bool                `protobuf:"varint,8,opt,name=require_dead_letter_ack,json=requireDeadLetterAck,proto3" json:"require_dead_letter_ack,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// When true, the leader has confirmed every expected replica durably holds
+	// its dead-letter journal through its last compaction; the follower may
+	// compact its own DLQ journal after applying any preceding records.
+	CompactDeadLetters bool `protobuf:"varint,9,opt,name=compact_dead_letters,json=compactDeadLetters,proto3" json:"compact_dead_letters,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ReplicationProgressRequest) Reset() {
@@ -2571,6 +2575,13 @@ func (x *ReplicationProgressRequest) GetDeadLetters() []*DeadLetterRecord {
 func (x *ReplicationProgressRequest) GetRequireDeadLetterAck() bool {
 	if x != nil {
 		return x.RequireDeadLetterAck
+	}
+	return false
+}
+
+func (x *ReplicationProgressRequest) GetCompactDeadLetters() bool {
+	if x != nil {
+		return x.CompactDeadLetters
 	}
 	return false
 }
@@ -5528,7 +5539,7 @@ const file_proto_events_proto_rawDesc = "" +
 	"\bgroup_id\x18\x01 \x01(\tR\agroupId\x12\x14\n" +
 	"\x05topic\x18\x02 \x01(\tR\x05topic\x12)\n" +
 	"\x10committed_offset\x18\x03 \x01(\x03R\x0fcommittedOffset\x12+\n" +
-	"\x11completed_offsets\x18\x04 \x03(\x03R\x10completedOffsets\"\x84\x03\n" +
+	"\x11completed_offsets\x18\x04 \x03(\x03R\x10completedOffsets\"\xb6\x03\n" +
 	"\x1aReplicationProgressRequest\x12!\n" +
 	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x03R\x04term\x12\x1b\n" +
@@ -5537,7 +5548,8 @@ const file_proto_events_proto_rawDesc = "" +
 	"\x16has_change_feed_offset\x18\x05 \x01(\bR\x13hasChangeFeedOffset\x12,\n" +
 	"\x12change_feed_offset\x18\x06 \x01(\x03R\x10changeFeedOffset\x12>\n" +
 	"\fdead_letters\x18\a \x03(\v2\x1b.cronos_db.DeadLetterRecordR\vdeadLetters\x125\n" +
-	"\x17require_dead_letter_ack\x18\b \x01(\bR\x14requireDeadLetterAck\"\x7f\n" +
+	"\x17require_dead_letter_ack\x18\b \x01(\bR\x14requireDeadLetterAck\x120\n" +
+	"\x14compact_dead_letters\x18\t \x01(\bR\x12compactDeadLetters\"\x7f\n" +
 	"\x1bReplicationProgressResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x120\n" +

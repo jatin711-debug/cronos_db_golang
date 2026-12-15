@@ -477,6 +477,10 @@ message ReplicationProgressRequest {
   // A bounded journal page, durably installed before consumer progress.
   repeated DeadLetterRecord dead_letters = 7;
   bool require_dead_letter_ack = 8;
+  // When true, the leader has confirmed every expected replica durably holds
+  // its dead-letter journal through its last compaction; the follower may
+  // compact its own DLQ journal after applying any preceding records.
+  bool compact_dead_letters = 9;
 }
 
 message ReplicationProgressResponse {

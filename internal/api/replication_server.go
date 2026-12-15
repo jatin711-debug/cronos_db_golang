@@ -458,22 +458,28 @@ func (h *ReplicationServiceHandler) SyncConsumerProgress(ctx context.Context, re
 	}
 
 	p.ReplicateMu.Lock()
-	defer p.ReplicateMu.Unlock()
 	if err := h.acceptLeader(p, req.GetTerm(), req.GetLeaderId()); err != nil {
+		p.ReplicateMu.Unlock()
 		return &types.ReplicationProgressResponse{Error: err.Error()}, nil
 	}
 	if p.ConsumerGroup == nil {
+		p.ReplicateMu.Unlock()
 		return &types.ReplicationProgressResponse{Error: "consumer state not initialized"}, nil
 	}
-	if req.GetRequireDeadLetterAck() || len(req.GetDeadLetters()) > 0 {
+	if req.GetRequireDeadLetterAck() || len(req.GetDeadLetters()) > 0 || req.GetCompactDeadLetters() {
 		if p.DLQ == nil {
+			p.ReplicateMu.Unlock()
 			return &types.ReplicationProgressResponse{Error: "dead-letter queue not initialized"}, nil
 		}
-		if err := p.DLQ.ApplyReplica(req.GetPartitionId(), req.GetDeadLetters()); err != nil {
-			return &types.ReplicationProgressResponse{Error: err.Error()}, nil
+		if len(req.GetDeadLetters()) > 0 {
+			if err := p.DLQ.ApplyReplica(req.GetPartitionId(), req.GetDeadLetters()); err != nil {
+				p.ReplicateMu.Unlock()
+				return &types.ReplicationProgressResponse{Error: err.Error()}, nil
+			}
 		}
 	}
 	if err := p.ConsumerGroup.ApplyReplicatedProgress(req.GetPartitionId(), p.Wal.GetNextOffset(), req.GetGroups()); err != nil {
+		p.ReplicateMu.Unlock()
 		return &types.ReplicationProgressResponse{Error: err.Error()}, nil
 	}
 	// Dead letters are shipped in a request of their own, which carries no
@@ -483,6 +489,20 @@ func (h *ReplicationServiceHandler) SyncConsumerProgress(ctx context.Context, re
 	// dead-letter request that names a position, says where the feed is.
 	if !req.GetRequireDeadLetterAck() || req.GetHasChangeFeedOffset() {
 		p.NoteLeaderFeedPosition(req.GetChangeFeedOffset(), req.GetHasChangeFeedOffset())
+	}
+	var compactVersion uint64
+	compactDLQ := req.GetCompactDeadLetters() && p.DLQ != nil && p.DLQ.NeedsCompaction()
+	if compactDLQ {
+		compactVersion = p.DLQ.Version()
+	}
+	p.ReplicateMu.Unlock()
+
+	if compactDLQ {
+		if err := p.CompactFollowerDLQ(compactVersion); err != nil {
+			slog.Warn("Follower DLQ compaction failed",
+				"partition", req.GetPartitionId(),
+				"error", err)
+		}
 	}
 	return &types.ReplicationProgressResponse{Success: true, DeadLettersDurable: req.GetRequireDeadLetterAck()}, nil
 }

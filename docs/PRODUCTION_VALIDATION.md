@@ -635,8 +635,11 @@ scheduling lateness, recovery time and acceptable duplicate delivery before test
    Preserve failures and diagnose intermittent results. Publish the tested digest.
 
 Automatic snapshot selection for large replication lag and DLQ journal compaction
-remain separate engineering work. Bound supported refill/backlog sizes and alert on
-pinned retention/disk pressure until those paths have measured operating limits.
+(including leader-authorized follower compaction) are implemented and covered by
+unit and acceptance tests, but still require measured operating limits under
+target-environment soak and recovery drills. Bound supported refill/backlog sizes
+and alert on pinned retention/disk pressure until those paths have measured
+operating limits.
 
 ## Dashboard and feature journey, 2026-11-05
 

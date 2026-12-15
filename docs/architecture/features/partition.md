@@ -6,7 +6,10 @@ The partition module is the core execution unit that groups WAL, scheduler, dedu
 
 ## Key Files
 
-- [internal/partition/manager.go](../../../internal/partition/manager.go) — partition lifecycle, leader promotion/demotion, `SyncPartitionFromLeader` (bulk install trigger).
+- [internal/partition/manager.go](../../../internal/partition/manager.go) — partition lifecycle, creation/routing, admission control, and release/shutdown.
+- [internal/partition/leadership.go](../../../internal/partition/leadership.go) — leader promotion/demotion, epoch fencing, follower wiring, replica position queries, and `SyncPartitionFromLeader` (bulk install trigger).
+- [internal/partition/replay.go](../../../internal/partition/replay.go) — WAL dedup recovery (`recoverDedupFromWAL`), timer replay (`replayWALTimers`), and periodic compaction dispatch.
+- [internal/partition/status.go](../../../internal/partition/status.go) — manager stats, replica offset/ISR inspection, leader reports, and partition load status.
 - [internal/partition/split.go](../../../internal/partition/split.go) — online partition split. **Experimental**: `PartitionService` refuses a split unless the node runs with `--dev --experimental-features`.
 - [internal/partition/retention.go](../../../internal/partition/retention.go) — `PruneWAL` (compaction, retention and operator pruning; leader-only and log-start-only in a cluster) and `FollowLogStart` on followers.
 - [internal/partition/disk_pressure.go](../../../internal/partition/disk_pressure.go) — disk-pressure monitoring, emergency compaction callback.
@@ -61,7 +64,7 @@ The partition module is the core execution unit that groups WAL, scheduler, dedu
 ## Debug Pointers
 
 - Missing partition errors: [internal/partition/manager.go](../../../internal/partition/manager.go)
-- Ownership transitions: [internal/partition/manager.go](../../../internal/partition/manager.go)
+- Ownership transitions: [internal/partition/leadership.go](../../../internal/partition/leadership.go)
 - Split behavior (experimental): [internal/partition/split.go](../../../internal/partition/split.go)
 
 ## Related Diagrams

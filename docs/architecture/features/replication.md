@@ -28,7 +28,7 @@ exist:
 - [internal/api/replication_server.go](../../../internal/api/replication_server.go) — `ReplicationServiceHandler.Append`, `.Sync`, `.Snapshot`, `.Position` (where a replica's log ends; fences for elections), `.LeaderReport` (in-sync replicas and offsets of the partitions a node leads; the source of the admin topology), `.SyncConsumerProgress` (consumer progress and change-feed position from the leader).
 - [internal/api/internal_grpc_server.go](../../../internal/api/internal_grpc_server.go) — `InternalGRPCServer`, registers `ReplicationServiceServer` and `RaftServiceServer` on a separate gRPC listener (default `:7947`).
 - [internal/api/crossregion_server.go](../../../internal/api/crossregion_server.go) — `CrossRegionServiceServer` handler.
-- [internal/partition/manager.go](../../../internal/partition/manager.go) — `PartitionManager.SyncPartitionFromLeader` (the trigger path for bulk snapshot install during node join).
+- [internal/partition/leadership.go](../../../internal/partition/leadership.go) — `PartitionManager.SyncPartitionFromLeader` (the trigger path for bulk snapshot install during node join).
 - [internal/cluster/manager.go](../../../internal/cluster/manager.go) — `Manager.JoinCluster` (calls `SyncPartitionFromLeader` for every partition the joining node owns; the cluster router also calls it during partition moves, `internal/cluster/router.go`).
 
 ## Main Flow (intra-cluster)
@@ -145,7 +145,7 @@ dead-letter-page path described above. See
 
 The full install is wrapped in a 10-minute `context` by
 `PartitionManager.SyncPartitionFromLeader`
-(`internal/partition/manager.go`), which is itself invoked from
+(`internal/partition/leadership.go`), which is itself invoked from
 `Manager.JoinCluster` (`internal/cluster/manager.go`) for each
 partition the joining node owns and holds nothing of, once it has read the
 cluster state (`copiesAtJoin`), by a follower that is far behind

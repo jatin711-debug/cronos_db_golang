@@ -62,8 +62,8 @@ func (p *Partition) PruneWAL(ctx context.Context, opts storage.PruneOptions) (in
 	if p.Replicated() && !p.IsLeader() {
 		return deleted, nil
 	}
+	leader := p.replQuorum.Load()
 	if p.expectedFollowers > 0 && version != 0 {
-		leader := p.replQuorum.Load()
 		if leader == nil || !leader.DeadLettersReplicatedBy(version, p.expectedFollowers) {
 			return deleted, nil
 		}
@@ -72,8 +72,38 @@ func (p *Partition) PruneWAL(ctx context.Context, opts storage.PruneOptions) (in
 		// WAL pruning already completed; do not abort multi-partition compaction
 		// or compliance retention sweeps over a DLQ compaction/cleanup error.
 		log.Printf("[Partition %d] DLQ compaction failed: %v", p.ID, err)
+	} else if leader != nil && p.expectedFollowers > 0 && version != 0 && p.DLQ.Version() == version {
+		leader.MarkDeadLettersCompacted(version)
 	}
 	return deleted, nil
+}
+
+// CompactFollowerDLQ compacts a follower's DLQ journal after the leader has
+// confirmed every expected replica holds the tombstones through its compaction
+// point. Callers must not hold ReplicateMu so incoming WAL appends stay
+// unblocked during the rewrite.
+func (p *Partition) CompactFollowerDLQ(version uint64) error {
+	if !p.holdStores() {
+		return nil
+	}
+	defer p.releaseStores()
+	if p.IsLeader() || p.DLQ == nil || !p.DLQ.NeedsCompaction() {
+		return nil
+	}
+	return p.DLQ.CompactIfCurrent(version)
+}
+
+func (p *Partition) retryFollowerDLQCleanup() {
+	if !p.holdStores() {
+		return
+	}
+	defer p.releaseStores()
+	if p.DLQ == nil {
+		return
+	}
+	if err := p.DLQ.RetryCleanup(); err != nil {
+		log.Printf("[Partition %d] Follower DLQ cleanup failed: %v", p.ID, err)
+	}
 }
 
 func (p *Partition) pruneLog(ctx context.Context, opts storage.PruneOptions) (int, error) {

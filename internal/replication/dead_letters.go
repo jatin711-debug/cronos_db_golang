@@ -16,6 +16,20 @@ func (l *Leader) SetDeadLetterSource(version func() uint64, page func(types.Dead
 	l.deadLetterVersion, l.deadLetterPage = version, page
 }
 
+// MarkDeadLettersCompacted records that the leader compacted its DLQ at
+// version after every expected follower durably acknowledged it. Followers
+// still at version may compact their own journals before receiving later pages.
+func (l *Leader) MarkDeadLettersCompacted(version uint64) {
+	if version == 0 {
+		return
+	}
+	l.mu.Lock()
+	if version > l.deadLetterCompactVersion {
+		l.deadLetterCompactVersion = version
+	}
+	l.mu.Unlock()
+}
+
 // DeadLettersReplicated deliberately requires every assigned follower. A
 // disconnected/old follower pins retention until it catches up or is removed.
 func (l *Leader) DeadLettersReplicated(version uint64) bool {
@@ -50,7 +64,7 @@ func (l *Leader) DeadLettersReplicatedBy(version uint64, expected int) bool {
 // ignoring the additive protocol fields from releasing the retention gate.
 func (l *Leader) shipDeadLetters(f *FollowerInfo) bool {
 	l.mu.RLock()
-	versionSource, source := l.deadLetterVersion, l.deadLetterPage
+	versionSource, source, compactVersion := l.deadLetterVersion, l.deadLetterPage, l.deadLetterCompactVersion
 	l.mu.RUnlock()
 	if source == nil {
 		return true
@@ -60,12 +74,49 @@ func (l *Leader) shipDeadLetters(f *FollowerInfo) bool {
 		return true
 	}
 	f.mu.Lock()
-	if f.deadLetterSent == version && time.Since(f.deadLetterSentAt) < progressResendInterval && !f.deadLetterActive {
+	needCompact := compactVersion > 0 &&
+		f.deadLetterSent == compactVersion &&
+		!f.deadLetterSentAt.IsZero() &&
+		f.deadLetterCompactSent < compactVersion &&
+		!f.deadLetterActive
+	if !needCompact && f.deadLetterSent == version && time.Since(f.deadLetterSentAt) < progressResendInterval && !f.deadLetterActive {
 		f.mu.Unlock()
 		return true
 	}
 	if f.client == nil || f.progressSending {
 		f.mu.Unlock()
+		return false
+	}
+	if needCompact {
+		client := f.client
+		target := compactVersion
+		f.progressSending = true
+		f.mu.Unlock()
+		l.runProgress(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), l.getReplicateTimeout())
+			resp, err := client.SyncConsumerProgress(ctx, &types.ReplicationProgressRequest{
+				PartitionId:          l.partitionID,
+				Term:                 atomic.LoadInt64(&l.epoch),
+				LeaderId:             l.nodeID,
+				RequireDeadLetterAck: true,
+				CompactDeadLetters:   true,
+			})
+			cancel()
+			if err == nil && (!resp.GetSuccess() || !resp.GetDeadLettersDurable()) {
+				err = fmt.Errorf("dead-letter compaction acknowledgement missing: %s", resp.GetError())
+			}
+			f.mu.Lock()
+			f.progressSending = false
+			if err == nil && f.client == client {
+				f.deadLetterCompactSent = target
+			}
+			firstFailure := err != nil && !f.progressFailing
+			f.progressFailing = err != nil
+			f.mu.Unlock()
+			if firstFailure {
+				log.Printf("[LEADER] Dead-letter compaction signal to %s failed: %v", f.ID, err)
+			}
+		})
 		return false
 	}
 	if !f.deadLetterActive {
