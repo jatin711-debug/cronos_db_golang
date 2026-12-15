@@ -65,6 +65,11 @@ type Sample struct {
 	// Outside is the part of Held that is not the Go runtime's: what linked
 	// libraries allocated. It is 0 where the system does not say.
 	Outside uint64
+	// Anon, File, and Shmem are the Linux /proc/self/status RSS components
+	// (RssAnon, RssFile, RssShmem), all 0 where the system does not report them.
+	Anon  uint64
+	File  uint64
+	Shmem uint64
 }
 
 // Used returns the memory this process holds and cannot hand back, in bytes.
@@ -97,23 +102,32 @@ func Measure() Sample {
 
 	runtime := mapped - min(released, mapped)
 	held, outside := runtime, uint64(0)
-	if anonymous, ok := anonymousResident(); ok {
-		held, outside = anonymous, anonymous-min(runtime, anonymous)
+	anon, file, shmem, hasAnon := residentBreakdown()
+	if hasAnon {
+		held, outside = anon, anon-min(runtime, anon)
 	}
-	return Sample{Held: held - min(kept, held), Outside: outside}
+	return Sample{
+		Held:    held - min(kept, held),
+		Outside: outside,
+		Anon:    anon,
+		File:    file,
+		Shmem:   shmem,
+	}
 }
 
 // anonymousResident reads RssAnon from /proc/self/status.
 func anonymousResident() (uint64, bool) {
+	anon, _, _, ok := residentBreakdown()
+	return anon, ok
+}
+
+// residentBreakdown reads RssAnon, RssFile, and RssShmem from /proc/self/status.
+func residentBreakdown() (anon, file, shmem uint64, hasAnon bool) {
 	data, err := os.ReadFile(procStatus)
 	if err != nil {
-		return 0, false
+		return 0, 0, 0, false
 	}
-	for _, line := range bytes.Split(data, []byte{'\n'}) {
-		rest, found := bytes.CutPrefix(line, []byte("RssAnon:"))
-		if !found {
-			continue
-		}
+	parseKB := func(rest []byte) (uint64, bool) {
 		fields := strings.Fields(string(rest))
 		if len(fields) == 0 {
 			return 0, false
@@ -124,5 +138,20 @@ func anonymousResident() (uint64, bool) {
 		}
 		return kilobytes * 1024, true
 	}
-	return 0, false
+	for _, line := range bytes.Split(data, []byte{'\n'}) {
+		if rest, found := bytes.CutPrefix(line, []byte("RssAnon:")); found {
+			if v, ok := parseKB(rest); ok {
+				anon, hasAnon = v, true
+			}
+		} else if rest, found := bytes.CutPrefix(line, []byte("RssFile:")); found {
+			if v, ok := parseKB(rest); ok {
+				file = v
+			}
+		} else if rest, found := bytes.CutPrefix(line, []byte("RssShmem:")); found {
+			if v, ok := parseKB(rest); ok {
+				shmem = v
+			}
+		}
+	}
+	return anon, file, shmem, hasAnon
 }

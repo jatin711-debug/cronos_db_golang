@@ -109,6 +109,21 @@ var (
 	}, func() float64 { return float64(sysmem.Used()) })
 
 	_ = promauto.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "cronos_memory_outside_go_bytes",
+		Help: "Anonymous resident memory outside the Go runtime (cgo, Rust bloom filter, and C allocator arenas); 0 where the OS does not separate RssAnon",
+	}, func() float64 { return float64(sysmem.Measure().Outside) })
+
+	_ = promauto.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "cronos_process_rss_anon_bytes",
+		Help: "Process anonymous resident memory from /proc/self/status RssAnon; 0 where unavailable",
+	}, func() float64 { return float64(sysmem.Measure().Anon) })
+
+	_ = promauto.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "cronos_process_rss_file_bytes",
+		Help: "Process file-backed resident memory from /proc/self/status RssFile (e.g., mmap WAL segments and Pebble SSTables); 0 where unavailable",
+	}, func() float64 { return float64(sysmem.Measure().File) })
+
+	_ = promauto.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "cronos_memory_limit_bytes",
 		Help: "Memory the process may use: the container's limit, the configured one, or the machine's memory. Publishes are refused at --max-memory-percent of it",
 	}, func() float64 { return float64(memoryLimit.Load()) })

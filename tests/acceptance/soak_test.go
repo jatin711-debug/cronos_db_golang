@@ -57,6 +57,7 @@ import (
 //	CRONOS_SOAK_RECOVER_WITHIN   bound on recovery and reconciliation after a disruption (15m)
 //	CRONOS_SOAK_OUT              directory for the CSV and JSON reports
 //	CRONOS_SOAK_PPROF            set to serve each node's profiles on a loopback port
+//	CRONOS_SOAK_PPROF_EVERY      automatic heap/allocs/goroutine snapshot interval when pprof is enabled (30m; 0 disables)
 //	CRONOS_SOAK_ONLY             run only these disruptions (numbers 1-7, comma-separated),
 //	                             one after another once the warm-up is over
 //	CRONOS_SOAK_WARMUP           length of the warm-up (a twelfth of the run, 10m to 1h)
@@ -105,6 +106,7 @@ type soakSettings struct {
 	sample        time.Duration
 	recoverWithin time.Duration
 	out           string
+	pprofEvery    time.Duration
 	// only holds the disruptions to run (1-7), all when empty; warmup and
 	// window override the derived lengths when set.
 	only           map[int]bool
@@ -160,6 +162,7 @@ func loadSoakSettings(t *testing.T) soakSettings {
 		sample:        envDuration(t, "CRONOS_SOAK_SAMPLE", time.Minute),
 		recoverWithin: envDuration(t, "CRONOS_SOAK_RECOVER_WITHIN", 15*time.Minute),
 		out:           os.Getenv("CRONOS_SOAK_OUT"),
+		pprofEvery:    envDuration(t, "CRONOS_SOAK_PPROF_EVERY", 30*time.Minute),
 	}
 	s.warmup = envDuration(t, "CRONOS_SOAK_WARMUP", 0)
 	s.window = envDuration(t, "CRONOS_SOAK_WINDOW", 0)
@@ -717,16 +720,18 @@ type disruptionRecord struct {
 
 // nodeSample is one sampling of one node.
 type nodeSample struct {
-	at                    time.Time
-	processStart          float64
-	rss, heap, held       float64
-	goroutines, handles   float64
-	dataBytes, dlqBytes   int64
-	allocBytes            int64 // blocks the data takes on disk, which can be more than its length
-	files                 int
-	segments, blockingAge float64
-	coldEntries, timers   float64
-	resident              bool // the node answered its metrics
+	at                           time.Time
+	processStart                 float64
+	rss, heap, held              float64
+	heapSys, heapReleased, goSys float64
+	rssAnon, rssFile, outsideGo  float64
+	goroutines, handles          float64
+	dataBytes, dlqBytes          int64
+	allocBytes                   int64 // blocks the data takes on disk, which can be more than its length
+	files                        int
+	segments, blockingAge        float64
+	coldEntries, timers          float64
+	resident                     bool // the node answered its metrics
 }
 
 type soak struct {
@@ -770,6 +775,7 @@ type soak struct {
 	samples   map[string][]nodeSample
 	nodeCSV   *os.File
 	workCSV   *os.File
+	profiler  *soakProfiler
 }
 
 func (s *soak) phase(now time.Time) string {
@@ -1137,7 +1143,7 @@ func diskUse(root string) (total, dlq int64, files int, alloc int64) {
 	return total, dlq, files, alloc
 }
 
-const soakNodeHeader = "time,elapsed_s,node,process_start,rss_mib,heap_inuse_mib,held_mib,goroutines,handles,data_mib,dlq_mib,files,wal_segments,retention_blocking_age_s,scheduler_cold_entries,scheduler_active_timers,data_alloc_mib\n"
+const soakNodeHeader = "time,elapsed_s,node,process_start,rss_mib,heap_inuse_mib,held_mib,goroutines,handles,data_mib,dlq_mib,files,wal_segments,retention_blocking_age_s,scheduler_cold_entries,scheduler_active_timers,data_alloc_mib,heap_sys_mib,heap_released_mib,go_sys_mib,rss_anon_mib,rss_file_mib,outside_go_mib\n"
 const soakWorkHeader = "time,elapsed_s,phase,target_rate,accepted,delivered_main,delivered_slow,exported,poison_delivered,main_lag,slow_lag,unexported,publish_n,publish_p50_ms,publish_p99_ms,publish_max_ms,lateness_n,lateness_p50_ms,lateness_p99_ms,lateness_max_ms,refused,failed_attempts,shortfall,cdc_refused,early,unknown,main_repeats,slow_repeats\n"
 
 func (s *soak) openReports() {
@@ -1187,6 +1193,12 @@ func (s *soak) sampleOnce(began time.Time) {
 				sm.rss = most["process_resident_memory_bytes"]
 				sm.heap = most["go_memstats_heap_inuse_bytes"]
 				sm.held = most["cronos_memory_held_bytes"]
+				sm.heapSys = most["go_memstats_heap_sys_bytes"]
+				sm.heapReleased = most["go_memstats_heap_released_bytes"]
+				sm.goSys = most["go_memstats_sys_bytes"]
+				sm.rssAnon = most["cronos_process_rss_anon_bytes"]
+				sm.rssFile = most["cronos_process_rss_file_bytes"]
+				sm.outsideGo = most["cronos_memory_outside_go_bytes"]
 				sm.goroutines = most["go_goroutines"]
 				sm.handles = max(most["process_open_fds"], most["process_open_handles"])
 				sm.segments = sum["cronos_wal_segment_count"]
@@ -1203,10 +1215,13 @@ func (s *soak) sampleOnce(began time.Time) {
 		s.samplesMu.Lock()
 		s.samples[n.id] = append(s.samples[n.id], sm)
 		s.samplesMu.Unlock()
-		_, _ = fmt.Fprintf(s.nodeCSV, "%s,%.0f,%s,%.0f,%.1f,%.1f,%.1f,%.0f,%.0f,%.1f,%.2f,%d,%.0f,%.0f,%.0f,%.0f,%.1f\n",
+		_, _ = fmt.Fprintf(s.nodeCSV, "%s,%.0f,%s,%.0f,%.1f,%.1f,%.1f,%.0f,%.0f,%.1f,%.2f,%d,%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n",
 			stamp, elapsed, n.id, sm.processStart, mib(sm.rss), mib(sm.heap), mib(sm.held), sm.goroutines, sm.handles,
 			mib(float64(sm.dataBytes)), mib(float64(sm.dlqBytes)), sm.files, sm.segments, sm.blockingAge, sm.coldEntries, sm.timers,
-			mib(float64(sm.allocBytes)))
+			mib(float64(sm.allocBytes)), mib(sm.heapSys), mib(sm.heapReleased), mib(sm.goSys), mib(sm.rssAnon), mib(sm.rssFile), mib(sm.outsideGo))
+		if s.profiler != nil && sm.resident {
+			s.profiler.maybeCapture(n.id, now, elapsed, sm.rss)
+		}
 	}
 	g := s.l.gap(now.Add(-5*time.Second).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), true)
 	pub, late := s.publishLatency.takeInterval(), s.l.lateness.takeInterval()
@@ -1363,7 +1378,13 @@ func clampDuration(d, lo, hi time.Duration) time.Duration { return min(max(d, lo
 func TestSoak(t *testing.T) {
 	cfg := loadSoakSettings(t)
 	if rc := loadRemote(t); rc != nil {
-		runSoak(t, cfg, newRemoteCluster(t, rc), rc)
+		pprofAddrs := make(map[string]string)
+		for _, rn := range rc.Nodes {
+			if rn.Pprof != "" {
+				pprofAddrs[rn.ID] = rn.Pprof
+			}
+		}
+		runSoak(t, cfg, newRemoteCluster(t, rc), rc, pprofAddrs)
 		return
 	}
 
@@ -1389,21 +1410,22 @@ func TestSoak(t *testing.T) {
 	}
 	c.extraArgs = append(c.extraArgs, "--encryption-key-file="+keyFile)
 	c.lowPriority = true
+	var pprofAddr map[string]string
 	if os.Getenv("CRONOS_SOAK_PPROF") != "" {
 		ports := freePorts(t, len(c.nodes))
-		pprofAddr := make(map[string]string, len(c.nodes))
+		pprofAddr = make(map[string]string, len(c.nodes))
 		for i, n := range c.nodes {
 			pprofAddr[n.id] = fmt.Sprintf("127.0.0.1:%d", ports[i])
 			t.Logf("%s serves profiles at http://%s/debug/pprof/", n.id, pprofAddr[n.id])
 		}
 		c.nodeArgs = func(n *node) []string { return []string{"--pprof-addr=" + pprofAddr[n.id]} }
 	}
-	runSoak(t, cfg, c, nil)
+	runSoak(t, cfg, c, nil, pprofAddr)
 }
 
 // runSoak runs the soak on c: local processes, or with rc the nodes of a
 // remote cluster (see remote_test.go).
-func runSoak(t *testing.T, cfg soakSettings, c *cluster, rc *remoteConfig) {
+func runSoak(t *testing.T, cfg soakSettings, c *cluster, rc *remoteConfig, pprofAddrs map[string]string) {
 	s := &soak{t: t, cfg: cfg, c: c, publishLatency: newPhaseHist(), samples: make(map[string][]nodeSample)}
 	s.phaseName.Store("seed")
 	s.l = newSoakLedger(s.phase)
@@ -1421,6 +1443,9 @@ func runSoak(t *testing.T, cfg soakSettings, c *cluster, rc *remoteConfig) {
 		s.l.run, cfg.duration, cfg.rate, cfg.burstRate, cfg.burstFor, cfg.burstEvery, cfg.seed, cfg.nodeMemory>>20, cfg.nodeProcs, cfg.segmentBytes>>20)
 	c.startAll()
 	s.openReports()
+	if len(pprofAddrs) > 0 && cfg.pprofEvery > 0 {
+		s.profiler = newSoakProfiler(t, filepath.Join(s.out, "profiles"), pprofAddrs, cfg.pprofEvery, 1.2*float64(cfg.nodeMemory))
+	}
 	s.observer = c.dial()
 	var err error
 	if s.producer, err = c.dial().NewProducer(client.DefaultProducerConfig()); err != nil {
@@ -1759,21 +1784,31 @@ func (s *soak) report(early, unknown int) {
 	s.samplesMu.Lock()
 	for id, list := range s.samples {
 		var peakRSS, peakHeap, peakHeld, peakGoroutines float64
+		var peakRSSAnon, peakRSSFile, peakOutsideGo float64
 		var peakData, peakDLQ, lastData, peakAlloc int64
 		for _, sm := range list {
 			peakRSS, peakHeap, peakHeld = max(peakRSS, sm.rss), max(peakHeap, sm.heap), max(peakHeld, sm.held)
+			peakRSSAnon, peakRSSFile, peakOutsideGo = max(peakRSSAnon, sm.rssAnon), max(peakRSSFile, sm.rssFile), max(peakOutsideGo, sm.outsideGo)
 			peakGoroutines = max(peakGoroutines, sm.goroutines)
 			peakData, peakDLQ = max(peakData, sm.dataBytes), max(peakDLQ, sm.dlqBytes)
 			lastData = sm.dataBytes
 			peakAlloc = max(peakAlloc, sm.allocBytes)
 		}
 		rssSlope, rssSpan := growth(list, func(sm nodeSample) float64 { return sm.rss / (1 << 20) })
+		rssAnonSlope, _ := growth(list, func(sm nodeSample) float64 { return sm.rssAnon / (1 << 20) })
+		rssFileSlope, _ := growth(list, func(sm nodeSample) float64 { return sm.rssFile / (1 << 20) })
+		heapSlope, _ := growth(list, func(sm nodeSample) float64 { return sm.heap / (1 << 20) })
+		outsideGoSlope, _ := growth(list, func(sm nodeSample) float64 { return sm.outsideGo / (1 << 20) })
 		goSlope, _ := growth(list, func(sm nodeSample) float64 { return sm.goroutines })
 		nodes[id] = map[string]any{
 			"peak_rss_mib": peakRSS / (1 << 20), "peak_heap_inuse_mib": peakHeap / (1 << 20), "peak_held_mib": peakHeld / (1 << 20),
+			"peak_rss_anon_mib": peakRSSAnon / (1 << 20), "peak_rss_file_mib": peakRSSFile / (1 << 20), "peak_outside_go_mib": peakOutsideGo / (1 << 20),
 			"peak_goroutines": peakGoroutines, "peak_data_mib": peakData >> 20, "final_data_mib": lastData >> 20, "peak_dlq_kib": peakDLQ >> 10,
 			"peak_data_alloc_mib":    peakAlloc >> 20,
-			"rss_slope_mib_per_hour": rssSlope, "rss_slope_span_hours": rssSpan.Hours(), "goroutine_slope_per_hour": goSlope,
+			"rss_slope_mib_per_hour": rssSlope, "rss_slope_span_hours": rssSpan.Hours(),
+			"rss_anon_slope_mib_per_hour": rssAnonSlope, "rss_file_slope_mib_per_hour": rssFileSlope,
+			"heap_inuse_slope_mib_per_hour": heapSlope, "outside_go_slope_mib_per_hour": outsideGoSlope,
+			"goroutine_slope_per_hour": goSlope,
 		}
 		// A lifetime of four hours or more whose memory climbs by more than
 		// 16 MiB an hour is growth this soak cannot explain.
