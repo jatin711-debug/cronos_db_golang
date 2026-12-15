@@ -319,6 +319,10 @@ func (f *Follower) InstallSnapshot(ctx context.Context, leaderAddr string, parti
 		_ = os.RemoveAll(stagingDir)
 		return fmt.Errorf("snapshot source %s is at epoch %d, behind epoch %d this replica has accepted", leaderAddr, trailer.GetEpoch(), acceptedEpoch)
 	}
+	if acceptedEpoch > 0 && trailer.GetEpoch() == acceptedEpoch && f.wal.GetLastOffset() > trailer.GetLastOffset() {
+		_ = os.RemoveAll(stagingDir)
+		return fmt.Errorf("snapshot source %s at epoch %d ends at offset %d, behind local offset %d", leaderAddr, trailer.GetEpoch(), trailer.GetLastOffset(), f.wal.GetLastOffset())
+	}
 	if (recoveryFormat > 0 && trailer.GetRecoveryFormat() != recoveryFormat) || (trailer.GetLifecycleFormat() > 0 && trailer.GetRecoveryFormat() != recoverystate.Format) {
 		return fmt.Errorf("snapshot source did not provide the required recovery generation")
 	}
@@ -377,6 +381,7 @@ func (f *Follower) InstallSnapshot(ctx context.Context, leaderAddr string, parti
 	if rebuildLifecycle != nil {
 		// The index describes the log that was replaced.
 		if err := rebuildLifecycle(); err != nil {
+			f.wal.Fail(err)
 			return fmt.Errorf("rebuild the lifecycle index from the installed snapshot: %w", err)
 		}
 	}

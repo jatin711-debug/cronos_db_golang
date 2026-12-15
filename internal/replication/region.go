@@ -47,6 +47,7 @@ type regionBatch struct {
 	regionID RegionID
 	endpoint string
 	events   []*types.Event
+	flushCh  chan struct{}
 	mu       sync.Mutex
 }
 
@@ -89,6 +90,7 @@ func (crr *CrossRegionReplicator) AddRegion(conn *RegionConnection) {
 		regionID: conn.RegionID,
 		endpoint: conn.Endpoint,
 		events:   make([]*types.Event, 0, crossRegionBatchSize),
+		flushCh:  make(chan struct{}, 1),
 	}
 	crr.batchMu.Unlock()
 
@@ -125,18 +127,31 @@ func (crr *CrossRegionReplicator) ReplicateAsync(event *types.Event) {
 		batch.mu.Unlock()
 
 		if shouldFlush {
-			go crr.flushRegion(regionID)
+			select {
+			case batch.flushCh <- struct{}{}:
+			default:
+			}
 		}
 	}
 }
 
 // flushLoop runs a background timer that periodically flushes the batch.
 func (crr *CrossRegionReplicator) flushLoop(regionID RegionID) {
+	crr.batchMu.Lock()
+	batch := crr.batches[regionID]
+	crr.batchMu.Unlock()
+	var flushCh <-chan struct{}
+	if batch != nil {
+		flushCh = batch.flushCh
+	}
+
 	ticker := time.NewTicker(crossRegionFlushInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
+		case <-flushCh:
+			crr.flushRegion(regionID)
 		case <-ticker.C:
 			crr.flushRegion(regionID)
 		case <-crr.quit:

@@ -187,8 +187,15 @@ func (pm *PartitionManager) SyncPartitionFromLeader(partitionID int32, leaderAdd
 	// Perform bulk snapshot install.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+	if !partition.holdStores() {
+		return fmt.Errorf("partition %d is closing", partitionID)
+	}
+	defer partition.releaseStores()
 	partition.ReplicateMu.Lock()
 	defer partition.ReplicateMu.Unlock()
+	if partition.IsLeader() {
+		return fmt.Errorf("partition %d is led by this node; refusing snapshot install", partitionID)
+	}
 	// The follower refuses a source that is behind the epoch accepted here.
 	partition.Follower.SetLeader(fmt.Sprintf("leader-%d", partitionID), leaderAddr, partition.Epoch())
 	if err := partition.Follower.InstallSnapshot(ctx, leaderAddr, partitionID, 0); err != nil {
@@ -261,7 +268,7 @@ func (pm *PartitionManager) PromoteToLeader(partitionID int32, epoch int64) erro
 		// apart — the split-brain guard is defeated.
 		partition.ReplLeader.SetEpoch(epoch)
 		if err := partition.ensureTermStart(epoch); err != nil {
-			partition.leader.Store(false)
+			pm.demoteLocked(partition)
 			return err
 		}
 		return nil

@@ -917,7 +917,13 @@ func (l *Leader) appendToFollower(f *FollowerInfo, events []*types.Event, checks
 		f.mu.Unlock()
 		return fmt.Errorf("replication connection to follower %s changed during append", f.ID)
 	}
-	f.HighWatermark = min(resp.GetLastOffset(), matched)
+	if len(events) == 0 && matched < 0 {
+		// An empty probe from a leader whose log grew past the follower does
+		// not match prev, but must not clobber already-acknowledged progress to -1.
+		f.HighWatermark = min(f.HighWatermark, resp.GetLastOffset())
+	} else {
+		f.HighWatermark = min(resp.GetLastOffset(), matched)
+	}
 	f.NextOffset = next
 	f.InSync = matched >= 0 || bothEmpty
 	f.Connected = true

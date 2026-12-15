@@ -172,10 +172,11 @@ func (w *WAL) noteFileEndsLocked() ([]CheckpointFile, int64, error) {
 	var files []CheckpointFile
 	last := int64(-1)
 	for _, seg := range w.segments {
-		files = append(files, CheckpointFile{Filename: seg.filename, FirstOffset: seg.firstOffset, LastOffset: seg.lastOffset, Size: seg.sizeBytes})
+		segLast := seg.lastOffset.Load()
+		files = append(files, CheckpointFile{Filename: seg.filename, FirstOffset: seg.firstOffset, LastOffset: segLast, Size: seg.sizeBytes})
 		info, err := os.Stat(filepath.Join(w.dataDir, "index", seg.indexFilename))
 		if err == nil {
-			files = append(files, CheckpointFile{Filename: seg.indexFilename, FirstOffset: seg.firstOffset, LastOffset: seg.lastOffset, Size: info.Size(), IsIndex: true})
+			files = append(files, CheckpointFile{Filename: seg.indexFilename, FirstOffset: seg.firstOffset, LastOffset: segLast, Size: info.Size(), IsIndex: true})
 		} else if !os.IsNotExist(err) {
 			return nil, 0, err
 		}
@@ -295,14 +296,17 @@ func (w *WAL) InstallCheckpoint(staging string, expectedLast int64) (result erro
 		if result != nil {
 			closeSegments()
 			if err := RecoverSnapshot(w.dataDir); err != nil {
-				result = fmt.Errorf("%w; rollback failed: %v", result, err)
+				result = w.fail(fmt.Errorf("%w; rollback failed: %v", result, err))
 				return
 			}
 			if err := w.loadSegments(); err != nil {
-				result = fmt.Errorf("%w; reload old WAL: %v", result, err)
+				result = w.fail(fmt.Errorf("%w; reload old WAL: %v", result, err))
 				return
 			}
-			_ = w.openActiveSegment()
+			if err := w.openActiveSegment(); err != nil {
+				result = w.fail(fmt.Errorf("%w; reopen old active segment: %v", result, err))
+				return
+			}
 		}
 		w.appendSeq.Store(w.nextOffset.Load())
 	}()
@@ -325,6 +329,11 @@ func (w *WAL) InstallCheckpoint(staging string, expectedLast int64) (result erro
 	}
 	if err := w.openActiveSegment(); err != nil {
 		return err
+	}
+	for _, dir := range []string{"segments", "index"} {
+		if err := SyncDirectory(filepath.Join(w.dataDir, dir)); err != nil {
+			return err
+		}
 	}
 	if err := SyncDirectory(w.dataDir); err != nil {
 		return err

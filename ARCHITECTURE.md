@@ -1435,7 +1435,7 @@ Trigger policy:
 |------|---------|------|
 | `InstallSnapshot` | New node joins and owns partitions it does not yet have data for; a partition moves to it; a handoff target whose log differs from the stopped leader's | `PartitionManager.SyncPartitionFromLeader` (10-minute context), called from `internal/cluster/manager.go`, `router.go` and `leadership.go` |
 | `catchUpFollower` over `Append` | Connected follower reports lag during normal `Replicate` | `Leader.catchUpFollower` |
-| Automatic lag-driven `InstallSnapshot` | **Not implemented.** No mid-flight lag monitor calls InstallSnapshot; `--snapshot-catchup-threshold` is not read. | See [Known Limitations](#known-limitations) |
+| Automatic lag-driven `InstallSnapshot` | Follower append handler or 30s fallback check sees lag >= `--snapshot-catchup-threshold` (default `10000`) and >= half the leader's log (rate-limited to one copy per partition per 5m) | `ReplicationServiceHandler.Append`, `Manager.requestSnapshot`, `Manager.catchUpFromSnapshots` (`internal/cluster/snapshot_catchup.go`) |
 
 ### Replication mTLS
 
@@ -1496,11 +1496,12 @@ Without the flag, nodes use insecure credentials. That is allowed only with
   an old copy's completion cannot complete the successor.
 - **Durability on followers**: in `batch` and `every_event` fsync modes a
   follower syncs a replicated batch before it answers `Append`.
-- **Trigger gap**: `--snapshot-catchup-threshold` is a **dead config key** —
-  parsed but never read; `SyncPartitionFromLeader` installs a snapshot
-  unconditionally when it is called. There is still **no mid-flight** lag watcher that
-  automatically switches a connected follower from incremental catch-up to
-  `InstallSnapshot`. See [Known Limitations](#known-limitations).
+- **Lag-driven snapshot catch-up (since v0.14.0)**: when a follower lags by at
+  least `--snapshot-catchup-threshold` entries (default `10000`, `0` disables)
+  and at least half of the leader's retained log, `ReplicationServiceHandler.Append`
+  (and the 30s fallback loop `Manager.catchUpFromSnapshots`) triggers
+  `SyncPartitionFromLeader` under `ReplicateMu` (at most once per 5 minutes per
+  partition, counted by `cronos_replication_snapshot_catchups_total{outcome}`).
 
 ### Raft FSM - Metadata State Machine
 
@@ -1935,37 +1936,18 @@ The list of what has not been shown yet is kept in
 behind it in [docs/PRODUCTION_AUDIT_2026-09-27.md](docs/PRODUCTION_AUDIT_2026-09-27.md).
 Where this section and those two differ, they are right.
 
-### 1. Automatic mid-flight lag-driven snapshot install
+### 1. Admin `TriggerRebalance` is unsupported
 
 | | |
 |--|--|
-| **What works today** | Bulk `ReplicationService.Snapshot` / `Follower.InstallSnapshot` is fully implemented (size and CRC of every file, staging with resume, journaled swap through `WAL.InstallCheckpoint`). Join and ownership transfer call `PartitionManager.SyncPartitionFromLeader`, which installs a snapshot unconditionally. (`--snapshot-catchup-threshold`, default `10000`, is a dead config key — parsed, never read.) |
-| **What is deferred** | While a follower is already connected, large lag is healed only by `Leader.catchUpFollower`, which sends the missing range through `Append`. **No background loop** watches lag and auto-triggers InstallSnapshot mid-flight. |
-| **Why deferred** | Hot-path replication stays simple; full snapshot is expensive (IO + atomic swap) and is reserved for bootstrap/wipe/join. |
-| **Operator impact** | A follower that falls far behind after join may take longer to catch up via event-by-event replication. For wipe recovery, re-join or re-run state transfer. |
-| **Code** | `internal/partition/manager.go` (`SyncPartitionFromLeader`), `internal/replication/follower.go` (`InstallSnapshot`), `internal/replication/leader.go` (`catchUpFollower`) |
-| **Feature doc** | [docs/architecture/features/replication.md](docs/architecture/features/replication.md) |
-
-```mermaid
-flowchart LR
-    Join[Node join / ownership move] --> SyncPM[SyncPartitionFromLeader]
-    SyncPM --> Snap[InstallSnapshot bulk - unconditional]
-    Connected[Already connected follower lag] --> CatchUp[catchUpFollower through Append only]
-    CatchUp -.->|threshold flag is a dead key| Snap
-```
-
-### 2. Admin `TriggerRebalance` is unsupported
-
-| | |
-|--|--|
-| **What works today** | Cluster **automatically** rebalances on membership join/leave via router + Raft assignment apply + `reconcileLocalLeadership` (≈5s). Partition promote/demote and `SyncPartitionFromLeader` run from those paths. |
+| **What works today** | Cluster **automatically** rebalances on membership join/leave via router + Raft assignment apply + `reconcileLocalLeadership` (≈5s). Partition promote/demote and `SyncPartitionFromLeader` run from those paths, and lag-driven snapshot catch-up (`--snapshot-catchup-threshold`, default `10000`) automatically switches far-behind followers from incremental catch-up to `InstallSnapshot` (`internal/cluster/snapshot_catchup.go`, since v0.14.0). |
 | **What is deferred** | `AdminService.TriggerRebalance` does **not** invoke an on-demand rebalance engine. It is RBAC-gated and returns gRPC `Unimplemented` (it used to return `Success=true` with an explanatory error and do nothing, so automation that checked the success field must handle the error). The dashboard action is disabled. |
 | **Why deferred** | Avoid unsafe operator-forced thrash before a controlled “drain + move N partitions” API exists. |
 | **Operator impact** | Do not depend on the UI/CLI “Rebalance” button to reshuffle a healthy cluster. Add/remove nodes (or wait for membership events) to trigger placement changes. |
 | **Code** | `internal/api/admin_handler.go` (`TriggerRebalance`), `internal/cluster/manager.go` / `router.go` |
 | **Feature docs** | [cluster.md](docs/architecture/features/cluster.md), [dashboard.md](docs/architecture/features/dashboard.md), [api.md](docs/architecture/features/api.md) |
 
-### 3. Delivery redrive under backpressure
+### 2. Delivery redrive under backpressure
 
 | | |
 |--|--|
@@ -1979,13 +1961,16 @@ flowchart LR
 
 - Prefix pruning remains conservative. Optional lifecycle relocation can move
   never-due work within a byte budget, but unfinished due work and unresolved
-  mutations can still pin later segments. The dead-letter journal is not compacted.
+  mutations can still pin later segments. The dead-letter journal is compacted
+  on leaders once every expected replica has acknowledged the tombstones, and
+  leader-authorized compaction propagates to caught-up followers.
 - Lifecycle v1 excludes CDC, transactions, online splitting and cross-region
   replication. Mixed clusters keep the old-term limitation until every required
   replica and voter is capable; format activation does not support downgrade.
-- The v0.11.0 image is Linux amd64 and was published locally without signed
-  workflow provenance (`IMAGE_DIGEST` on the release identifies it). The
-  release gates of the [1.0 readiness review](docs/RELEASE_READINESS_1.0.0_2026-10-28.md)
+- Current releases (`v0.14.0`+) publish signed multi-arch (`linux/amd64` and
+  `linux/arm64`) container images with SLSA provenance and SPDX SBOM via
+  `release.yml` (see [docs/PRODUCTION_RELEASE.md](docs/PRODUCTION_RELEASE.md)).
+  The release gates of the [1.0 readiness review](docs/RELEASE_READINESS_1.0.0_2026-10-28.md)
   are still open: a multi-host soak, recovery and upgrade drills, and machine
   or power-loss testing. Deployment-specific capacity is unproven, and no new
   capacity claim is made.

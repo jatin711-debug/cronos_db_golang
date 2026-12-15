@@ -43,20 +43,29 @@ const (
 	// unknown, and the largest a planned cache is.
 	DefaultCacheBytes = 256 << 20
 	minCacheBytes     = 8 << 20
+	// DefaultTableCacheSize is the shared SSTable reader cache capacity across
+	// all Pebble databases on a node.
+	DefaultTableCacheSize = 512
+	smallTableCacheSize   = 256
 	// minMemTable keeps memtables from being so small that the databases
 	// do little but flush them.
 	minMemTable = 1 << 20
 )
 
-// Budget is what a node's Pebble databases share: one block cache, and a
-// memtable size for each kind of database. A nil Budget, as tests use, leaves
-// each database Pebble's own cache and the default sizes.
+// Budget is what a node's Pebble databases share: one block cache, one table
+// cache, and a memtable size for each kind of database. A nil Budget, as tests
+// use, leaves each database Pebble's own caches and the default sizes.
 type Budget struct {
 	// Cache is the block cache every database shares; nil gives each its own.
 	Cache *pebble.Cache
 	// CacheBytes is the size to make Cache.
 	CacheBytes int64
-	memTable   [kinds]uint64
+	// TableCache is the SSTable reader cache every database shares; nil gives
+	// each database its own 1000-entry cache and release goroutines.
+	TableCache *pebble.TableCache
+	// TableCacheSize is the number of open SSTable readers to hold in TableCache.
+	TableCacheSize int
+	memTable       [kinds]uint64
 }
 
 // Plan sizes the Pebble databases of a node that may use limit bytes and holds
@@ -66,9 +75,16 @@ type Budget struct {
 // while they fill it the cache keeps fewer blocks rather than adding to them.
 // A limit of 0 means it is unknown, and gives the defaults.
 func Plan(limit uint64, partitions int) *Budget {
-	b := &Budget{CacheBytes: DefaultCacheBytes, memTable: defaults}
+	b := &Budget{
+		CacheBytes:     DefaultCacheBytes,
+		TableCacheSize: DefaultTableCacheSize,
+		memTable:       defaults,
+	}
 	if limit == 0 {
 		return b
+	}
+	if limit < 1<<30 {
+		b.TableCacheSize = smallTableCacheSize
 	}
 	b.CacheBytes = int64(min(max(limit/8, minCacheBytes), DefaultCacheBytes))
 	perPartition := limit / 8 / uint64(max(partitions, 1))
@@ -89,10 +105,13 @@ func (b *Budget) MemTableSize(k Kind) uint64 {
 	return b.memTable[k]
 }
 
-// Apply sets a kind of database's memtable size and the shared cache on opts.
+// Apply sets a kind of database's memtable size and shared caches on opts.
 func (b *Budget) Apply(k Kind, opts *pebble.Options) {
 	opts.MemTableSize = b.MemTableSize(k)
 	if b != nil && b.Cache != nil {
 		opts.Cache = b.Cache
+	}
+	if b != nil && b.TableCache != nil {
+		opts.TableCache = b.TableCache
 	}
 }

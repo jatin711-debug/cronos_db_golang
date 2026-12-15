@@ -101,9 +101,12 @@ func TestApply(t *testing.T) {
 	b := Plan(384<<20, 4)
 	b.Cache = pebble.NewCache(b.CacheBytes)
 	defer b.Cache.Unref()
+	b.TableCache = pebble.NewTableCache(b.Cache, 2, b.TableCacheSize)
+	defer b.TableCache.Unref()
 	opts = pebble.Options{}
 	b.Apply(Dedup, &opts)
-	if opts.MemTableSize != b.MemTableSize(Dedup) || opts.Cache != b.Cache {
-		t.Fatalf("memtable %d, cache %p; want %d, %p", opts.MemTableSize, opts.Cache, b.MemTableSize(Dedup), b.Cache)
+	if opts.MemTableSize != b.MemTableSize(Dedup) || opts.Cache != b.Cache || opts.TableCache != b.TableCache {
+		t.Fatalf("memtable %d, cache %p, tableCache %p; want %d, %p, %p",
+			opts.MemTableSize, opts.Cache, opts.TableCache, b.MemTableSize(Dedup), b.Cache, b.TableCache)
 	}
 }

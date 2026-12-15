@@ -376,6 +376,8 @@ func (idx *Index) rewriteLocked() error {
 	oldFile := idx.file
 	if oldFile != nil {
 		_ = oldFile.Close()
+		idx.file = nil
+		idx.writer = nil
 	}
 
 	// Write all entries to a fresh temp file (O_TRUNC ensures no stale tail).
@@ -383,6 +385,12 @@ func (idx *Index) rewriteLocked() error {
 	if err != nil {
 		return fmt.Errorf("create temp index: %w", err)
 	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
 	var entryBytes [indexEntrySize]byte
 	for _, e := range idx.entries {
@@ -406,6 +414,7 @@ func (idx *Index) rewriteLocked() error {
 	if err := os.Rename(tmpPath, idx.filePath); err != nil {
 		return fmt.Errorf("rename temp index: %w", err)
 	}
+	cleanupTmp = false
 
 	// Reopen the (now replaced) index file with the same flags as NewIndex.
 	newFile, err := os.OpenFile(idx.filePath, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0644)
@@ -446,12 +455,15 @@ func (idx *Index) Close() error {
 	defer idx.mu.Unlock()
 
 	if idx.writer != nil {
-		idx.writer.Flush()
+		_ = idx.writer.Flush()
+		idx.writer = nil
 	}
 	if idx.file != nil {
 		// Sync before close to ensure all data is persisted
-		idx.file.Sync()
-		return idx.file.Close()
+		_ = idx.file.Sync()
+		err := idx.file.Close()
+		idx.file = nil
+		return err
 	}
 	return nil
 }

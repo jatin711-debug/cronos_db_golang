@@ -25,12 +25,14 @@ void bloom_reset(void* ptr);
 import "C"
 import (
 	"runtime"
+	"sync"
 	"unsafe"
 )
 
 // RustBloomFilter is a cgo wrapper around the Rust cronos_dedup bloom filter.
 // Keys are not retained by Rust; only bits are updated during Add/check.
 type RustBloomFilter struct {
+	mu  sync.RWMutex
 	ptr unsafe.Pointer // opaque handle owned by the Rust library
 }
 
@@ -48,16 +50,33 @@ func NewRustBloomFilter(expectedItems uint64, fpr float64) *RustBloomFilter {
 	}
 	bf := &RustBloomFilter{ptr: ptr}
 
-	// Ensure memory is freed when Go object is GC'd
+	// Ensure memory is freed when Go object is GC'd if Close was not called.
 	runtime.SetFinalizer(bf, func(f *RustBloomFilter) {
-		C.bloom_free(f.ptr)
+		f.Close()
 	})
 
 	return bf
 }
 
+// Close deterministically frees the native Rust bloom allocation.
+func (bf *RustBloomFilter) Close() {
+	bf.mu.Lock()
+	ptr := bf.ptr
+	bf.ptr = nil
+	bf.mu.Unlock()
+	if ptr != nil {
+		runtime.SetFinalizer(bf, nil)
+		C.bloom_free(ptr)
+	}
+}
+
 // Add inserts key into the native bloom filter without copying the string.
 func (bf *RustBloomFilter) Add(key string) {
+	bf.mu.RLock()
+	defer bf.mu.RUnlock()
+	if bf.ptr == nil {
+		return
+	}
 	// Unsafe string data access (no copy).
 	// Key is not stored by Rust, only read, so this is safe for duration of call.
 	p := unsafe.StringData(key)
@@ -71,6 +90,11 @@ func (bf *RustBloomFilter) Add(key string) {
 
 // MayContain reports whether key might be present in the native bloom filter.
 func (bf *RustBloomFilter) MayContain(key string) bool {
+	bf.mu.RLock()
+	defer bf.mu.RUnlock()
+	if bf.ptr == nil {
+		return false
+	}
 	p := unsafe.StringData(key)
 	if p == nil {
 		p = &emptyKeySentinel
@@ -86,6 +110,11 @@ func (bf *RustBloomFilter) MayContainBatch(keys []string) []bool {
 	n := len(keys)
 	if n == 0 {
 		return nil
+	}
+	bf.mu.RLock()
+	defer bf.mu.RUnlock()
+	if bf.ptr == nil {
+		return make([]bool, n)
 	}
 
 	// CGo's pointer-passing rules forbid passing a Go pointer to memory that
@@ -151,6 +180,11 @@ func (bf *RustBloomFilter) MayContainBatch(keys []string) []bool {
 
 // Count returns the approximate number of items added to the native filter.
 func (bf *RustBloomFilter) Count() uint64 {
+	bf.mu.RLock()
+	defer bf.mu.RUnlock()
+	if bf.ptr == nil {
+		return 0
+	}
 	result := uint64(C.bloom_count(bf.ptr))
 	runtime.KeepAlive(bf)
 	return result
@@ -158,12 +192,22 @@ func (bf *RustBloomFilter) Count() uint64 {
 
 // Reset clears the native bloom filter.
 func (bf *RustBloomFilter) Reset() {
+	bf.mu.RLock()
+	defer bf.mu.RUnlock()
+	if bf.ptr == nil {
+		return
+	}
 	C.bloom_reset(bf.ptr)
 	runtime.KeepAlive(bf)
 }
 
 // MemoryUsageBytes returns the native filter's approximate memory footprint.
 func (bf *RustBloomFilter) MemoryUsageBytes() uint64 {
+	bf.mu.RLock()
+	defer bf.mu.RUnlock()
+	if bf.ptr == nil {
+		return 0
+	}
 	result := uint64(C.bloom_memory_usage(bf.ptr))
 	runtime.KeepAlive(bf)
 	return result

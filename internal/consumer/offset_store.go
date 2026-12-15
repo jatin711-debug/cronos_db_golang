@@ -354,13 +354,14 @@ func (s *OffsetStore) flushPendingLocked() error {
 		_ = batch.Delete(s.groupMetaKey(id), pebble.NoSync)
 	}
 
-	if err := batch.Commit(pebble.NoSync); err != nil {
+	// Sync commit writes pending offsets to Pebble's WAL and fsyncs without
+	// forcing an L0 SSTable flush/memtable rotation every 200ms. Pebble flushes
+	// memtables naturally when they fill, avoiding thousands of tiny L0 files
+	// and C-arena churn per hour while preserving the 200ms durability boundary.
+	if err := batch.Commit(pebble.Sync); err != nil {
 		return fmt.Errorf("commit pending offset state: %w", err)
 	}
-
-	// Explicit flush moves data from Pebble's memtable/WAL to L0 and fsyncs.
-	// The 200ms flush loop above is the durability boundary, not each commit.
-	return s.db.Flush()
+	return nil
 }
 
 func (s *OffsetStore) syncProgress() error {
@@ -426,6 +427,7 @@ func (s *OffsetStore) evictCommitIDsIfNeededLocked() {
 		return
 	}
 	oldest := s.commitQueue[0]
+	s.commitQueue[0] = ""
 	s.commitQueue = s.commitQueue[1:]
 	delete(s.recentCommits, oldest)
 	// If the evicted ID was queued to be persisted but not flushed yet, drop it

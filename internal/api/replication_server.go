@@ -163,6 +163,11 @@ func (h *ReplicationServiceHandler) appendBatch(req *types.ReplicationAppendRequ
 		return nil, status.Error(codes.FailedPrecondition, "a partition in lifecycle mode accepts appends only through AppendLifecycle")
 	}
 
+	if !p.HoldStores() {
+		return nil, status.Errorf(codes.Unavailable, "partition %d is closing", req.GetPartitionId())
+	}
+	defer p.ReleaseStores()
+
 	p.ReplicateMu.Lock()
 	defer p.ReplicateMu.Unlock()
 	if p.TermStartEnabled() && !termAppend {
@@ -457,29 +462,38 @@ func (h *ReplicationServiceHandler) SyncConsumerProgress(ctx context.Context, re
 		return nil, status.Error(codes.FailedPrecondition, "standalone lifecycle partitions do not accept replicated progress")
 	}
 
+	if !p.HoldStores() {
+		return nil, status.Errorf(codes.Unavailable, "partition %d is closing", req.GetPartitionId())
+	}
+
 	p.ReplicateMu.Lock()
 	if err := h.acceptLeader(p, req.GetTerm(), req.GetLeaderId()); err != nil {
 		p.ReplicateMu.Unlock()
+		p.ReleaseStores()
 		return &types.ReplicationProgressResponse{Error: err.Error()}, nil
 	}
 	if p.ConsumerGroup == nil {
 		p.ReplicateMu.Unlock()
+		p.ReleaseStores()
 		return &types.ReplicationProgressResponse{Error: "consumer state not initialized"}, nil
 	}
 	if req.GetRequireDeadLetterAck() || len(req.GetDeadLetters()) > 0 || req.GetCompactDeadLetters() {
 		if p.DLQ == nil {
 			p.ReplicateMu.Unlock()
+			p.ReleaseStores()
 			return &types.ReplicationProgressResponse{Error: "dead-letter queue not initialized"}, nil
 		}
 		if len(req.GetDeadLetters()) > 0 {
 			if err := p.DLQ.ApplyReplica(req.GetPartitionId(), req.GetDeadLetters()); err != nil {
 				p.ReplicateMu.Unlock()
+				p.ReleaseStores()
 				return &types.ReplicationProgressResponse{Error: err.Error()}, nil
 			}
 		}
 	}
 	if err := p.ConsumerGroup.ApplyReplicatedProgress(req.GetPartitionId(), p.Wal.GetNextOffset(), req.GetGroups()); err != nil {
 		p.ReplicateMu.Unlock()
+		p.ReleaseStores()
 		return &types.ReplicationProgressResponse{Error: err.Error()}, nil
 	}
 	// Dead letters are shipped in a request of their own, which carries no
@@ -496,6 +510,7 @@ func (h *ReplicationServiceHandler) SyncConsumerProgress(ctx context.Context, re
 		compactVersion = p.DLQ.Version()
 	}
 	p.ReplicateMu.Unlock()
+	p.ReleaseStores()
 
 	if compactDLQ {
 		if err := p.CompactFollowerDLQ(compactVersion); err != nil {
@@ -615,6 +630,10 @@ func (h *ReplicationServiceHandler) Snapshot(req *types.ReplicationSnapshotReque
 	if err != nil || p == nil || p.Wal == nil {
 		return status.Errorf(codes.NotFound, "partition %d not found", req.GetPartitionId())
 	}
+	if !p.HoldStores() {
+		return status.Errorf(codes.Unavailable, "partition %d is closing", req.GetPartitionId())
+	}
+	defer p.ReleaseStores()
 	// A format switch and its first append cannot race the snapshot cut and
 	// leave a control record in files advertised as a legacy snapshot.
 	p.ReplicateMu.Lock()
@@ -624,6 +643,10 @@ func (h *ReplicationServiceHandler) Snapshot(req *types.ReplicationSnapshotReque
 			p.ReplicateMu.Unlock()
 		}
 	}()
+	// Snapshot serves a consistent physical checkpoint under HoldStores +
+	// ReplicateMu from both leaders and followers (used by physical log
+	// verification on every replica). Epoch and rewind safety are enforced by
+	// cutEpoch + receiver fencing in SyncPartitionFromLeader / InstallSnapshot.
 	termFormat := uint32(0)
 	if p.TermStartEnabled() {
 		termFormat = logcontrol.TermStartFormat
@@ -685,7 +708,7 @@ func (h *ReplicationServiceHandler) Snapshot(req *types.ReplicationSnapshotReque
 			if err != nil {
 				return status.Errorf(codes.Internal, "dead-letter checkpoint: %v", err)
 			}
-			if err := stream.Send(&types.ReplicationSnapshotChunk{Payload: &types.ReplicationSnapshotChunk_DeadLetters{DeadLetters: &types.ReplicationSnapshotDeadLetters{Records: records, Epoch: p.Epoch()}}}); err != nil {
+			if err := stream.Send(&types.ReplicationSnapshotChunk{Payload: &types.ReplicationSnapshotChunk_DeadLetters{DeadLetters: &types.ReplicationSnapshotDeadLetters{Records: records, Epoch: cutEpoch}}}); err != nil {
 				return err
 			}
 			if done {

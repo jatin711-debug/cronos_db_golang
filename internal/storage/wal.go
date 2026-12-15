@@ -350,9 +350,17 @@ func (w *WAL) loadSegments() error {
 	if err := w.judgeInvalidTails(); err != nil {
 		return err
 	}
-	for _, segment := range w.segments {
+	for i, segment := range w.segments {
 		w.nextOffset.Store(segment.GetLastOffset() + 1)
 		w.highWatermark = segment.GetLastOffset()
+		// Only the final segment can accept appends; deactivate historical
+		// segments immediately so reopened/snapshot-installed plaintext logs
+		// do not keep MAP_SHARED mmaps and active write state pinned in RSS.
+		if i < len(w.segments)-1 {
+			if err := segment.Deactivate(); err != nil {
+				return fmt.Errorf("deactivate historical segment %s: %w", segment.GetFilename(), err)
+			}
+		}
 	}
 
 	if len(w.segments) > 0 {
@@ -1543,7 +1551,7 @@ func (w *WAL) CompactByOffset(upToOffset int64) (int, error) {
 	kept := make([]*Segment, 0, len(w.segments))
 	deletedCount := 0
 
-	for _, segment := range w.segments {
+	for i, segment := range w.segments {
 		// Never delete the active segment
 		if segment == w.activeSegment {
 			kept = append(kept, segment)
@@ -1553,6 +1561,7 @@ func (w *WAL) CompactByOffset(upToOffset int64) (int, error) {
 		// Check if segment should be deleted (all offsets before upToOffset)
 		if segment.GetLastOffset() < upToOffset && segment.GetLastOffset() > 0 {
 			if err := segment.Delete(); err != nil {
+				w.segments = append(kept, w.segments[i:]...)
 				return deletedCount, fmt.Errorf("failed to delete segment %s: %w", segment.GetFilename(), err)
 			}
 			deletedCount++
@@ -1611,12 +1620,12 @@ func (w *WAL) TruncateToOffset(offset int64) (int, error) {
 		case first >= offset:
 			// Entire segment is at/after offset — delete it (even if it is active).
 			if err := segment.Delete(); err != nil {
-				return removed, fmt.Errorf("delete segment %s during truncate: %w", segment.GetFilename(), err)
+				return removed, w.fail(fmt.Errorf("delete segment %s during truncate: %w", segment.GetFilename(), err))
 			}
 		case last >= offset:
 			// Straddles offset — truncate to keep through offset-1, keep read-only.
 			if _, err := segment.TruncateAfterOffset(offset - 1); err != nil {
-				return removed, fmt.Errorf("truncate segment %s to offset %d: %w", segment.GetFilename(), offset, err)
+				return removed, w.fail(fmt.Errorf("truncate segment %s to offset %d: %w", segment.GetFilename(), offset, err))
 			}
 			// Ensure it is not treated as active (its write path may still be live if
 			// it was the active segment before truncation).
@@ -1641,10 +1650,9 @@ func (w *WAL) TruncateToOffset(offset int64) (int, error) {
 	}
 	newActive, err := newSegmentWithBoundary(w.dataDir, offset, true, w.cipher, w.config.SegmentSizeBytes, boundary)
 	if err != nil {
-		if errors.Is(err, errBoundaryPublication) {
-			return removed, w.fail(err)
-		}
-		return removed, fmt.Errorf("create new active segment at offset %d: %w", offset, err)
+		w.segments = kept
+		w.activeSegment = nil
+		return removed, w.fail(fmt.Errorf("create new active segment at offset %d: %w", offset, err))
 	}
 	kept = append(kept, newActive)
 	w.segments = kept
@@ -1676,7 +1684,7 @@ func (w *WAL) CompactByTimestamp(upToTS int64) (int, error) {
 	kept := make([]*Segment, 0, len(w.segments))
 	deletedCount := 0
 
-	for _, segment := range w.segments {
+	for i, segment := range w.segments {
 		// Never delete the active segment
 		if segment == w.activeSegment {
 			kept = append(kept, segment)
@@ -1686,6 +1694,7 @@ func (w *WAL) CompactByTimestamp(upToTS int64) (int, error) {
 		// Check if segment should be deleted (all timestamps before upToTS)
 		if segment.GetLastTS() < upToTS && segment.GetLastTS() > 0 {
 			if err := segment.Delete(); err != nil {
+				w.segments = append(kept, w.segments[i:]...)
 				return deletedCount, fmt.Errorf("failed to delete segment %s: %w", segment.GetFilename(), err)
 			}
 			deletedCount++
@@ -1829,13 +1838,19 @@ func (w *WAL) ReloadSegments() error {
 
 	// Reload from disk
 	if err := w.loadSegments(); err != nil {
-		return fmt.Errorf("reload segments: %w", err)
+		for _, seg := range w.segments {
+			_ = seg.Close()
+		}
+		w.segments = nil
+		w.activeSegment = nil
+		return w.fail(fmt.Errorf("reload segments: %w", err))
 	}
 
 	// Open or create active segment
 	if err := w.openActiveSegment(); err != nil {
-		return fmt.Errorf("reload open active segment: %w", err)
+		return w.fail(fmt.Errorf("reload open active segment: %w", err))
 	}
+	w.appendSeq.Store(w.nextOffset.Load())
 
 	return errors.Join(closeErrs...)
 }
@@ -1888,7 +1903,7 @@ func (w *WAL) compactByOffsetUnsafe(upToOffset int64) (int, error) {
 	kept := make([]*Segment, 0, len(w.segments))
 	deletedCount := 0
 
-	for _, segment := range w.segments {
+	for i, segment := range w.segments {
 		if segment == w.activeSegment {
 			kept = append(kept, segment)
 			continue
@@ -1896,6 +1911,7 @@ func (w *WAL) compactByOffsetUnsafe(upToOffset int64) (int, error) {
 
 		if segment.GetLastOffset() < upToOffset && segment.GetLastOffset() > 0 {
 			if err := segment.Delete(); err != nil {
+				w.segments = append(kept, w.segments[i:]...)
 				return deletedCount, fmt.Errorf("failed to delete segment %s: %w", segment.GetFilename(), err)
 			}
 			deletedCount++
