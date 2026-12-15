@@ -2,25 +2,18 @@ package delivery
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"hash/crc32"
-	"io"
-	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
 
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 )
 
 // Version changes only after a journal record is durable. It is local to this
 // queue instance; leaders reset follower cursors when they start or reconnect.
-func (d *DeadLetterQueue) Version() uint64 { d.mu.RLock(); defer d.mu.RUnlock(); return d.version }
+func (d *DeadLetterQueue) Version() uint64 { return d.version.Load() }
 
-// ExportPage walks the durable journal, including entries evicted from the UI
-// cache and removal tombstones. One oversized record may exceed the page budget.
+// ExportPage walks the durable journal, including live entries evicted from
+// the cache and all tombstones. A page may be empty before done is true.
 func (d *DeadLetterQueue) ExportPage(cursor types.DeadLetterCursor) ([]*types.DeadLetterRecord, types.DeadLetterCursor, bool, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -37,6 +30,12 @@ func (d *DeadLetterQueue) ExportPage(cursor types.DeadLetterCursor) ([]*types.De
 		var e DLQEntry
 		if err := json.Unmarshal(data, &e); err != nil {
 			return nil, cursor, false, err
+		}
+		// A replica may already have compacted both records. Replaying the
+		// original payload before a later page with its tombstone would
+		// resurrect it if the transfer stopped between the two pages.
+		if !e.Tombstone && d.isRemoved(&e) {
+			continue
 		}
 		out = append(out, &types.DeadLetterRecord{Event: e.Event, DeliveryId: e.DeliveryID, Attempts: e.Attempts, LastError: e.LastError, FailedAt: e.FailedAt, Subscriber: e.Subscriber, PartitionId: e.PartitionID, Tombstone: e.Tombstone})
 	}
@@ -87,10 +86,13 @@ func (d *DeadLetterQueue) remember(e *DLQEntry, key [32]byte) {
 		d.removed = make(map[string]bool)
 	}
 	if _, ok := d.seen[key]; ok {
+		// Only replay can encounter two copies on disk. A retried append
+		// is filtered before the write and needs no cleanup.
+		d.duplicates = true
 		return
 	}
 	d.seen[key] = struct{}{}
-	d.version++
+	d.version.Add(1)
 	if e.Tombstone {
 		key := e.DeliveryID
 		if e.Event != nil {
@@ -105,7 +107,7 @@ func (d *DeadLetterQueue) remember(e *DLQEntry, key [32]byte) {
 		}
 		clear(d.entries[len(kept):])
 		d.entries = kept
-	} else if !d.removed[e.DeliveryID] && !d.removed[deadLetterIdentity(e)] {
+	} else if !d.isRemoved(e) {
 		if len(d.entries) >= d.maxSize {
 			d.entries[0] = nil
 			d.entries = d.entries[1:]
@@ -117,66 +119,21 @@ func (d *DeadLetterQueue) remember(e *DLQEntry, key [32]byte) {
 func (sw *DLQSegmentWriter) readPage(cursor types.DeadLetterCursor) ([][]byte, types.DeadLetterCursor, bool, error) {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
-	files, err := os.ReadDir(sw.dataDir)
+	var records [][]byte
+	size := 0
+	next, done, err := sw.walk(cursor, nil, func(data []byte) (bool, error) {
+		records = append(records, data)
+		size += len(data)
+		return size >= 512<<10 || len(records) >= 256, nil
+	})
 	if err != nil {
 		return nil, cursor, false, err
 	}
-	var records [][]byte
-	size := 0
-	for _, file := range files {
-		if file.IsDir() || !strings.HasSuffix(file.Name(), ".dlq") {
-			continue
-		}
-		seq, err := strconv.ParseInt(strings.TrimSuffix(file.Name(), ".dlq"), 10, 64)
-		if err != nil || seq < cursor.Segment {
-			continue
-		}
-		pos := int64(dlqHeaderSize)
-		if seq == cursor.Segment {
-			pos = max(pos, cursor.Position)
-		}
-		f, err := os.Open(filepath.Join(sw.dataDir, file.Name()))
-		if err != nil {
-			return nil, cursor, false, err
-		}
-		info, err := f.Stat()
-		if err != nil {
-			f.Close()
-			return nil, cursor, false, err
-		}
-		for pos < info.Size() {
-			var header [8]byte
-			if _, err := f.ReadAt(header[:], pos); err != nil {
-				f.Close()
-				return nil, cursor, false, err
-			}
-			n := int64(binary.BigEndian.Uint32(header[:4])) - 4
-			if n < 0 || n > 64<<20 || pos+8+n > info.Size() {
-				f.Close()
-				return nil, cursor, false, fmt.Errorf("invalid DLQ record at %s:%d", file.Name(), pos)
-			}
-			data := make([]byte, int(n))
-			if _, err := f.ReadAt(data, pos+8); err != nil && err != io.EOF {
-				f.Close()
-				return nil, cursor, false, err
-			}
-			if crc32.ChecksumIEEE(data) != binary.BigEndian.Uint32(header[4:]) {
-				f.Close()
-				return nil, cursor, false, fmt.Errorf("DLQ checksum mismatch")
-			}
-			records = append(records, data)
-			size += len(data)
-			pos += 8 + n
-			cursor = types.DeadLetterCursor{Segment: seq, Position: pos}
-			if size >= 512<<10 || len(records) >= 256 {
-				f.Close()
-				return records, cursor, false, nil
-			}
-		}
-		f.Close()
-		cursor = types.DeadLetterCursor{Segment: seq, Position: pos}
-	}
-	return records, cursor, true, nil
+	return records, next, done, nil
+}
+
+func (d *DeadLetterQueue) isRemoved(e *DLQEntry) bool {
+	return len(d.removed) != 0 && (d.removed[e.DeliveryID] || d.removed[deadLetterIdentity(e)])
 }
 
 // A batched delivery has several events sharing one delivery ID. New tombstones

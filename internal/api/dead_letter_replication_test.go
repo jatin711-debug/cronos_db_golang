@@ -2,14 +2,64 @@ package api
 
 import (
 	"context"
-	"github.com/jatin711-debug/cronos_db_golang/internal/replication"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jatin711-debug/cronos_db_golang/internal/delivery"
+	"github.com/jatin711-debug/cronos_db_golang/internal/replication"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 )
+
+// Promotion installs a leader before reconciliation attaches all of its
+// followers. A follower that was unreachable may still have the original.
+func TestDLQCompactionWaitsForEveryReplica(t *testing.T) {
+	a, b, c := newPrunableReplica(t, "node-a"), newPrunableReplica(t, "node-b"), newPrunableReplica(t, "node-c")
+	if err := a.pm.PromoteToLeader(0, 1); err != nil {
+		t.Fatal(err)
+	}
+	defer a.pm.DemoteFromLeader(0)
+	if err := a.p.DLQ.Add(orders("d", 1)[0], "failed", 3, "timeout", "sub"); err != nil {
+		t.Fatal(err)
+	}
+	original, _, _, err := a.p.DLQ.ExportPage(types.DeadLetterCursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.p.DLQ.ApplyReplica(0, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.p.DLQ.Remove("failed"); err != nil {
+		t.Fatal(err)
+	}
+	version := a.p.DLQ.Version()
+	a.prune()
+	if !a.p.DLQ.NeedsCompaction() {
+		t.Fatal("leader dropped tombstones before any followers were attached")
+	}
+	for _, follower := range []struct {
+		id   string
+		node *replicaLog
+	}{{"node-b", b}, {"node-c", c}} {
+		if err := a.pm.AddFollower(0, follower.id, follower.node.serveReplication()); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(15 * time.Second)
+		for !a.p.ReplLeader.DeadLettersReplicated(version) {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s to acknowledge version %d", follower.id, version)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		a.prune()
+		if got, want := a.p.DLQ.NeedsCompaction(), follower.node == b; got != want {
+			t.Fatalf("after %s acknowledged, needs compaction = %v, want %v", follower.id, got, want)
+		}
+	}
+	if got := c.p.DLQ.Get(); len(got) != 0 {
+		t.Fatalf("late follower did not learn the removal: %+v", got)
+	}
+}
 
 func TestDeadLettersSurviveLeaderLossAfterRetention(t *testing.T) {
 	a, b := newPrunableReplica(t, "node-a"), newPrunableReplica(t, "node-b")

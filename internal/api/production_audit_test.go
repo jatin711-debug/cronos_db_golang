@@ -2,11 +2,11 @@ package api
 
 import (
 	"context"
-	"github.com/jatin711-debug/cronos_db_golang/internal/partition"
-	"github.com/jatin711-debug/cronos_db_golang/internal/replication"
-	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 	"testing"
 	"time"
+
+	"github.com/jatin711-debug/cronos_db_golang/internal/partition"
+	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 )
 
 func auditManager(t *testing.T) *partition.PartitionManager {
@@ -48,11 +48,8 @@ func TestAuditZeroTermCannotBypassFence(t *testing.T) {
 	}
 }
 func TestAuditQuorumFailureRetryMustNotReportSuccess(t *testing.T) {
-	pm := auditManager(t)
-	p, _ := pm.GetInternalPartition(0)
-	p.ReplLeader = replication.NewLeader(0, 100, time.Second, p.Wal, 2, "audit", nil)
-	defer p.ReplLeader.Stop()
-	h := NewEventServiceHandler(pm, p.DedupStore, p.ConsumerGroup)
+	leader := newPublisher(t)
+	h, p := leader.h, leader.p
 	req := &types.PublishBatchRequest{Events: []*types.Event{{MessageId: "quorum-failure", Topic: "audit", Payload: []byte("payload"), ScheduleTs: time.Now().Add(time.Minute).UnixMilli()}}}
 	r, err := h.PublishBatch(context.Background(), req)
 	if err != nil || r.GetSuccess() {
@@ -61,6 +58,9 @@ func TestAuditQuorumFailureRetryMustNotReportSuccess(t *testing.T) {
 	r, err = h.PublishBatch(context.Background(), req)
 	if err == nil && r.GetSuccess() {
 		t.Fatalf("retry reports success without quorum or scheduling: published=%d duplicates=%d timers=%d", r.GetPublishedCount(), r.GetDuplicateCount(), p.Scheduler.GetTimingWheelDepth())
+	}
+	if n := p.Wal.GetNextOffset(); n != 1 || !p.HasUnaccepted() || leader.scheduled() != 0 {
+		t.Fatalf("wanted exactly one held entry, got next=%d held=%v timers=%d", n, p.HasUnaccepted(), leader.scheduled())
 	}
 }
 

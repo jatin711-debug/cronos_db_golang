@@ -412,10 +412,11 @@ func (h *AdminServiceHandler) replicationLag(ctx context.Context, pid int32, all
 		if err != nil {
 			return nil, fmt.Errorf("partition %d not found: %w", pid, err)
 		}
-		if p.ReplLeader == nil {
+		leader := p.ReplicationLeader()
+		if leader == nil {
 			return &types.ReplicationLagResponse{PartitionId: pid}, nil
 		}
-		return buildLagResponse(p.ID, p.ReplLeader), nil
+		return buildLagResponse(p.ID, leader), nil
 	}
 
 	// All-partition request: aggregate per-leader follower lists into a
@@ -423,10 +424,11 @@ func (h *AdminServiceHandler) replicationLag(ctx context.Context, pid int32, all
 	// is a single ReplicationLagResponse; we flatten across leaders.
 	resp := &types.ReplicationLagResponse{PartitionId: 0}
 	for _, p := range h.pm.ListPartitions() {
-		if p.ReplLeader == nil {
+		leader := p.ReplicationLeader()
+		if leader == nil {
 			continue
 		}
-		leaderLag := buildLagResponse(p.ID, p.ReplLeader)
+		leaderLag := buildLagResponse(p.ID, leader)
 		resp.LeaderHighWatermark += leaderLag.LeaderHighWatermark
 		resp.Followers = append(resp.Followers, leaderLag.Followers...)
 	}

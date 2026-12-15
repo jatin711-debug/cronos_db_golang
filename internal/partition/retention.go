@@ -42,6 +42,41 @@ import (
 // PruneWAL is the common safety boundary for background and operator pruning.
 // It returns how many segments were removed.
 func (p *Partition) PruneWAL(ctx context.Context, opts storage.PruneOptions) (int, error) {
+	if !p.holdStores() {
+		return 0, nil
+	}
+	defer p.releaseStores()
+	if p.ConsumerGroup == nil || p.Wal == nil {
+		return 0, nil
+	}
+	deleted, err := p.pruneLog(ctx, opts)
+	if err != nil || p.DLQ == nil || !p.DLQ.NeedsCompaction() {
+		return deleted, err
+	}
+	// The DLQ owns its journal lock. Do not hold ReplicateMu, pruneMu or
+	// lifecycleMu across a scan, rewrite, or sync of the journal.
+	if err := ctx.Err(); err != nil {
+		return deleted, err
+	}
+	version := p.DLQ.Version()
+	if p.Replicated() && !p.IsLeader() {
+		return deleted, nil
+	}
+	if p.expectedFollowers > 0 && version != 0 {
+		leader := p.replQuorum.Load()
+		if leader == nil || !leader.DeadLettersReplicatedBy(version, p.expectedFollowers) {
+			return deleted, nil
+		}
+	}
+	if err := p.DLQ.CompactIfCurrent(version); err != nil {
+		// WAL pruning already completed; do not abort multi-partition compaction
+		// or compliance retention sweeps over a DLQ compaction/cleanup error.
+		log.Printf("[Partition %d] DLQ compaction failed: %v", p.ID, err)
+	}
+	return deleted, nil
+}
+
+func (p *Partition) pruneLog(ctx context.Context, opts storage.PruneOptions) (int, error) {
 	// A replicated evacuation appends in the same order as publishes and
 	// mutations. Take the append lock before the retention and delivery gates.
 	if p.Replicated() {
@@ -50,9 +85,6 @@ func (p *Partition) PruneWAL(ctx context.Context, opts storage.PruneOptions) (in
 	}
 	p.pruneMu.Lock()
 	defer p.pruneMu.Unlock()
-	if p.ConsumerGroup == nil || p.Wal == nil {
-		return 0, nil
-	}
 	if p.eventIndex() != nil {
 		p.lifecycleMu.Lock()
 		defer p.lifecycleMu.Unlock()
@@ -111,7 +143,7 @@ func (p *Partition) PruneWAL(ctx context.Context, opts storage.PruneOptions) (in
 			switch {
 			case p.Wal.Failure() != nil:
 				reason = "log_failure"
-			case p.followed && !p.deadLettersSafeToPrune():
+			case p.expectedFollowers > 0 && !p.deadLettersSafeToPrune():
 				reason = "dead_letter_replication"
 			case (p.replicated || p.eventIndex() != nil) && event.Offset > accepted:
 				reason = "unaccepted"
@@ -160,11 +192,6 @@ func (p *Partition) PruneWAL(ctx context.Context, opts storage.PruneOptions) (in
 			err = startErr
 		}
 	}
-	if err == nil && p.DLQ != nil && p.DLQ.NeedsCompaction() && (!p.followed || p.deadLettersSafeToPrune()) {
-		if compactErr := p.DLQ.Compact(); compactErr != nil {
-			log.Printf("[Partition %d] DLQ compaction failed: %v", p.ID, compactErr)
-		}
-	}
 	if err == nil {
 		err = p.Wal.Failure()
 	}
@@ -189,11 +216,15 @@ func (p *Partition) closedBytesFrom(offset int64) int64 {
 }
 
 func (p *Partition) deadLettersSafeToPrune() bool {
-	if p.DLQ == nil || p.DLQ.Version() == 0 {
+	if p.DLQ == nil {
+		return true
+	}
+	version := p.DLQ.Version()
+	if version == 0 {
 		return true
 	}
 	leader := p.replQuorum.Load()
-	return leader != nil && leader.DeadLettersReplicated(p.DLQ.Version())
+	return leader != nil && leader.DeadLettersReplicated(version)
 }
 
 // FollowLogStart brings this replica's log in line with where its leader's
@@ -249,13 +280,13 @@ func (p *Partition) FollowLogStart(start int64) (followErr error) {
 // RemoveRetainedSegment lets the policy planner request deletion without ever
 // unlinking files behind a live WAL. Unloaded partitions are preserved.
 func (pm *PartitionManager) RemoveRetainedSegment(ctx context.Context, path string) (bool, error) {
-	pm.mu.RLock()
-	defer pm.mu.RUnlock()
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return false, err
 	}
-	for _, p := range pm.partitions {
+	// Promotion takes ReplicateMu before the manager lock. PruneWAL pins
+	// the stores itself so it can run without holding the manager lock.
+	for _, p := range pm.ListPartitions() {
 		candidate, err := filepath.Abs(filepath.Join(p.DataDir, "segments", filepath.Base(path)))
 		if err != nil {
 			return false, err

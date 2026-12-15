@@ -25,6 +25,31 @@ func newBudgetScheduler(t *testing.T, b *MemoryBudget, r budgetReader, id int32)
 	return s
 }
 
+func TestSchedulerFailedBatchReleasesBudgetForRetry(t *testing.T) {
+	b := NewMemoryBudget(1 << 20)
+	s := newBudgetScheduler(t, b, budgetReader{}, 0)
+	s.timingWheel.maxLevels = 1 // two levels span 36 seconds
+	now := time.Now().UnixMilli()
+	events := []*types.Event{
+		{Offset: 1, ScheduleTs: now - 1},
+		{Offset: 2, ScheduleTs: now + 10000},
+		{Offset: 3, ScheduleTs: now + 45000},
+	}
+	if err := s.ScheduleBatch(events); err == nil {
+		t.Fatal("expected the last event to exceed the wheel's range")
+	}
+	if st := s.GetStats(); st.ActiveTimers != 0 || st.ReadyEvents != 0 || b.Used() != 0 {
+		t.Fatalf("failed batch retained timers or payloads: %+v, bytes=%d", st, b.Used())
+	}
+	events[2].ScheduleTs = now + 20000
+	if err := s.ScheduleBatch(events); err != nil {
+		t.Fatal(err)
+	}
+	if st := s.GetStats(); st.ActiveTimers != 2 || st.ReadyEvents != 1 || b.Used() == 0 {
+		t.Fatalf("retry skipped an offset: %+v, bytes=%d", st, b.Used())
+	}
+}
+
 func TestSchedulerSharedBudgetConcurrentOverflowAndDrain(t *testing.T) {
 	b := NewMemoryBudget(32 << 10)
 	r := budgetReader{}

@@ -19,11 +19,21 @@ func (l *Leader) SetDeadLetterSource(version func() uint64, page func(types.Dead
 // DeadLettersReplicated deliberately requires every assigned follower. A
 // disconnected/old follower pins retention until it catches up or is removed.
 func (l *Leader) DeadLettersReplicated(version uint64) bool {
+	return l.DeadLettersReplicatedBy(version, 1)
+}
+
+// DeadLettersReplicatedBy additionally requires at least expected followers.
+// Immediately after promotion the set of connected replicas can be incomplete.
+// An empty set of acknowledgements must never authorize dropping tombstones.
+func (l *Leader) DeadLettersReplicatedBy(version uint64, expected int) bool {
 	if version == 0 {
 		return true
 	}
 	l.mu.RLock()
 	defer l.mu.RUnlock()
+	if len(l.followers) < expected {
+		return false
+	}
 	for _, f := range l.followers {
 		f.mu.Lock()
 		ready := f.client != nil && f.deadLetterSent >= version && !f.deadLetterSentAt.IsZero()
@@ -66,7 +76,7 @@ func (l *Leader) shipDeadLetters(f *FollowerInfo) bool {
 	cursor, roundVersion, client := f.deadLetterCursor, f.deadLetterRoundVersion, f.client
 	f.progressSending = true
 	f.mu.Unlock()
-	go func() {
+	l.runProgress(func() {
 		records, next, done, err := source(cursor)
 		if err == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), l.getReplicateTimeout())
@@ -93,7 +103,7 @@ func (l *Leader) shipDeadLetters(f *FollowerInfo) bool {
 		if firstFailure {
 			log.Printf("[LEADER] Dead-letter replication to %s failed: %v", f.ID, err)
 		}
-	}()
+	})
 	return false
 }
 

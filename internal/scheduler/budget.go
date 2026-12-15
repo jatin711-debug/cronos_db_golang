@@ -187,8 +187,11 @@ func (s *Scheduler) ScheduleBatch(events []*types.Event) error {
 		}
 	}
 	if err := s.scheduleBatchUnbudgeted(hot); err != nil {
-		// Keep reservations on partial scheduling failure; retry/reset releases
-		// them, and capacity must never be reused while a payload is retained.
+		// No hot timers were installed. Keeping these reservations would
+		// make a retry silently skip the corresponding log offsets.
+		for _, event := range hot {
+			s.releaseEvent(event.Offset)
+		}
 		return err
 	}
 	return nil

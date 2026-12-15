@@ -67,7 +67,9 @@ func (l *Leader) shipPagedConsumerProgress() {
 			since, carry := f.progressSent, f.progressCarry
 			f.progressSending = true
 			f.mu.Unlock()
-			go l.shipProgressDelta(f, client, deltaSource, since, carry, logEnd, feedOffset, feedKnown)
+			l.runProgress(func() {
+				l.shipProgressDelta(f, client, deltaSource, since, carry, logEnd, feedOffset, feedKnown)
+			})
 			continue
 		}
 		if !f.progressRoundActive {
@@ -82,7 +84,9 @@ func (l *Leader) shipPagedConsumerProgress() {
 		cursor, roundVersion := f.progressCursor, f.progressRoundVersion
 		f.progressSending = true
 		f.mu.Unlock()
-		go l.shipProgressRound(f, client, source, feedSource, cursor, roundVersion)
+		l.runProgress(func() {
+			l.shipProgressRound(f, client, source, feedSource, cursor, roundVersion)
+		})
 	}
 }
 

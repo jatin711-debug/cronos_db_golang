@@ -9,9 +9,129 @@ import (
 	"time"
 
 	"github.com/jatin711-debug/cronos_db_golang/internal/compliance"
+	"github.com/jatin711-debug/cronos_db_golang/internal/delivery"
 	"github.com/jatin711-debug/cronos_db_golang/internal/storage"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 )
+
+type compactionCipher struct {
+	delivery.EntryCipher
+	check func()
+}
+
+func (c compactionCipher) Decrypt(data []byte) ([]byte, error) {
+	c.check()
+	return c.EntryCipher.Decrypt(data)
+}
+
+func TestDLQCompactionReleasesPartitionLocks(t *testing.T) {
+	pm, p := lifecyclePartition(t, lifecycleConfig(t))
+	defer pm.Close()
+	p.replicated = true
+	p.leader.Store(true)
+	if err := p.DLQ.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cipher, err := storage.NewSegmentCipher(make([]byte, 32), p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := false
+	probe := compactionCipher{cipher, func() {
+		checked = true
+		for name, lock := range map[string]interface {
+			TryLock() bool
+			Unlock()
+		}{
+			"append": &p.ReplicateMu, "retention": &p.pruneMu, "lifecycle": &p.lifecycleMu, "manager": &pm.mu,
+		} {
+			if !lock.TryLock() {
+				t.Errorf("%s lock held during DLQ rewrite", name)
+			} else {
+				lock.Unlock()
+			}
+		}
+	}}
+	p.DLQ, err = delivery.NewEncryptedDeadLetterQueue(t.TempDir(), 5, probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.DLQ.Add(&types.Event{MessageId: "event"}, "d", 3, "error", "s"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.DLQ.Remove("d"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.RemoveRetainedSegment(t.Context(), filepath.Join(p.DataDir, "segments", "closed.wal")); err != nil {
+		t.Fatal(err)
+	}
+	if !checked || p.DLQ.NeedsCompaction() {
+		t.Fatal("retention did not finish the DLQ rewrite")
+	}
+}
+
+func TestWALRetentionSucceedsWhenDLQHasDamage(t *testing.T) {
+	pm := maintenanceManager(t, false)
+	p, _ := pm.GetInternalPartition(0)
+	if err := p.ConsumerGroup.CreateGroup("g", "a", []int32{0}); err != nil {
+		t.Fatal(err)
+	}
+	done := appendMaintenanceEvent(t, p, "done", "a", time.Now().Add(-time.Hour), 2048)
+	appendMaintenanceEvent(t, p, "tail", "a", time.Now().Add(time.Hour), 32)
+	if err := p.ConsumerGroup.CommitDelivery("g", 0, []*types.Event{done}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt the partition's DLQ file and reopen so damage is recorded alongside a removal.
+	if err := p.DLQ.Add(done, "damaged", 3, "boom", "sub"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.DLQ.Add(done, "removed", 3, "boom", "sub"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.DLQ.Remove("removed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.DLQ.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dlqDir := filepath.Join(p.DataDir, "dlq")
+	entries, err := os.ReadDir(dlqDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var segPath string
+	for _, entry := range entries {
+		if !entry.IsDir() && filepath.Ext(entry.Name()) == ".dlq" {
+			segPath = filepath.Join(dlqDir, entry.Name())
+			break
+		}
+	}
+	if segPath == "" {
+		t.Fatal("no dlq segment found")
+	}
+	raw, err := os.ReadFile(segPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[64+8] ^= 1
+	if err := os.WriteFile(segPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p.DLQ, err = delivery.NewDeadLetterQueue(p.DataDir, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	enforcer := compliance.NewManagedEnforcer(pm.config.DataDir, compliance.RetentionPolicy{MaxSizeBytes: 1}, pm.RemoveRetainedSegment)
+	stats, err := enforcer.RunWithStats(context.Background())
+	if err != nil {
+		t.Fatalf("WAL retention aborted due to damaged DLQ: %v", err)
+	}
+	if stats.SegmentsDeleted != 1 {
+		t.Fatalf("deleted %d segments, want 1", stats.SegmentsDeleted)
+	}
+}
 
 func maintenanceManager(t *testing.T, encrypted bool) *PartitionManager {
 	t.Helper()

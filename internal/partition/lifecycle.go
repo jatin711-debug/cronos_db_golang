@@ -22,7 +22,7 @@ func (p *Partition) LifecycleEnabled() bool { return p.eventIndex() != nil }
 
 // Replicated distinguishes cluster lifecycle partitions from standalone ones,
 // which must never accept replication traffic or election fences.
-func (p *Partition) Replicated() bool { return p.replicated || p.followed }
+func (p *Partition) Replicated() bool { return p.replicated || p.expectedFollowers > 0 }
 
 // eventIndex is the partition's lifecycle index, nil while the partition is
 // not in lifecycle mode.
@@ -47,12 +47,12 @@ func (p *Partition) lifecycleError() error {
 	if !p.LifecycleEnabled() {
 		return status.Error(codes.FailedPrecondition, "event-lifecycle is disabled")
 	}
-	if (p.replicated || p.followed) && (!p.IsLeader() || p.replQuorum.Load() == nil) {
+	if p.Replicated() && (!p.IsLeader() || p.replQuorum.Load() == nil) {
 		// Mutations of a replicated partition are made, and its state is
 		// read, on its leader, where they are replicated like publishes.
 		return status.Errorf(codes.Unavailable, "this node does not lead partition %d; retry against its leader", p.ID)
 	}
-	if (p.replicated || p.followed) && !p.TermStartEnabled() {
+	if p.Replicated() && !p.TermStartEnabled() {
 		return status.Error(codes.FailedPrecondition, "replicated lifecycle operations require the term-start commit protocol")
 	}
 	if err := p.Wal.Failure(); err != nil {
@@ -175,7 +175,7 @@ func (p *Partition) MutateEvent(ctx context.Context, req *types.EventMutationReq
 	if kind == lifecycle.Cancel && req.ScheduleTs != 0 {
 		return nil, status.Error(codes.InvalidArgument, "cancel schedule_ts must be zero")
 	}
-	replicated := p.replicated || p.followed
+	replicated := p.Replicated()
 	if replicated {
 		// A replicated leader appends and replicates in offset order under
 		// ReplicateMu, which is taken before lifecycleMu, as on followers.

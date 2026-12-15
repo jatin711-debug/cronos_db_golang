@@ -36,7 +36,7 @@ type TimingWheel struct {
 	// overflowRetry holds timers deferred for re-insertion when the expired
 	// channel is full; drained outside the wheel lock to avoid blocking publishers.
 	overflowRetry []*Timer
-	tickMs        int32 // duration of one tick at this level
+	tickMs        int64 // a single tick on an overflow level can span years
 	wheelSize     int32 // number of slots in this level
 	maxLevels     int32 // Maximum number of overflow wheel levels
 	currentLevel  int32 // Current level in the hierarchy (0 = root)
@@ -63,9 +63,16 @@ type Timer struct {
 }
 
 // NewTimingWheel creates a hierarchical timing wheel.
-// startTimeMs is the absolute wall-clock origin for tick 0 (root wheel only;
-// pass 0 for overflow wheels, which inherit origin from their parent).
+// startTimeMs is the absolute wall-clock origin for tick 0.
 func NewTimingWheel(tickMs int32, wheelSize int32, maxLevels int32, currentLevel int32, startTimeMs int64) *TimingWheel {
+	tw := newTimingWheel(int64(tickMs), wheelSize, maxLevels, currentLevel, startTimeMs)
+	// Only the root publishes expired timers. Overflow levels cascade into
+	// their parent and don't need their own 100K-entry channel.
+	tw.expired = make(chan []*Timer, 100000)
+	return tw
+}
+
+func newTimingWheel(tickMs int64, wheelSize, maxLevels, currentLevel int32, startTimeMs int64) *TimingWheel {
 	tw := &TimingWheel{
 		tickMs:       tickMs,
 		wheelSize:    wheelSize,
@@ -73,7 +80,6 @@ func NewTimingWheel(tickMs int32, wheelSize int32, maxLevels int32, currentLevel
 		startTimeMs:  startTimeMs,
 		wheel:        make([]*Timer, wheelSize), // Slice of list heads
 		timers:       make(map[int64]*Timer),
-		expired:      make(chan []*Timer, 100000), // 100K buffer for burst loads
 		quit:         make(chan struct{}),
 		maxLevels:    maxLevels,
 		currentLevel: currentLevel,
@@ -109,7 +115,7 @@ func (tw *TimingWheel) addTimerLocked(timer *Timer) error {
 	}
 
 	// Calculate current absolute time for this wheel
-	currentAbsoluteMs := tw.startTimeMs + tw.currentTick*int64(tw.tickMs)
+	currentAbsoluteMs := tw.startTimeMs + tw.currentTick*tw.tickMs
 
 	// Calculate delay in milliseconds from now
 	delayMs := timer.ExpirationMs - currentAbsoluteMs
@@ -118,7 +124,7 @@ func (tw *TimingWheel) addTimerLocked(timer *Timer) error {
 	}
 
 	// Convert delay to ticks for this wheel's tick interval
-	delayTicks := delayMs / int64(tw.tickMs)
+	delayTicks := delayMs / tw.tickMs
 
 	// Check if timer fits in current wheel
 	if delayTicks < int64(tw.wheelSize) {
@@ -150,10 +156,11 @@ func (tw *TimingWheel) addTimerLocked(timer *Timer) error {
 		// run ahead of this one: timers were handed down with more than a
 		// rotation still to go, wrapped around this wheel, and fired a whole
 		// rotation early.
-		overflowTickMs := tw.tickMs * tw.wheelSize
+		// delayTicks >= wheelSize, so this product fits in an int64.
+		overflowTickMs := tw.tickMs * int64(tw.wheelSize)
 		rotationStart := tw.currentTick - tw.currentTick%int64(tw.wheelSize)
-		overflowStartTime := tw.startTimeMs + rotationStart*int64(tw.tickMs)
-		tw.overflowWheel = NewTimingWheel(overflowTickMs, tw.wheelSize, tw.maxLevels, nextLevel, overflowStartTime)
+		overflowStartTime := tw.startTimeMs + rotationStart*tw.tickMs
+		tw.overflowWheel = newTimingWheel(overflowTickMs, tw.wheelSize, tw.maxLevels, nextLevel, overflowStartTime)
 		// Share pool with overflow wheel
 		tw.overflowWheel.timerPool = tw.timerPool
 		tw.overflowWheel.initialize()
@@ -353,7 +360,7 @@ func (tw *TimingWheel) cascadeFromOverflow() {
 	}
 
 	// Get current absolute time for this wheel
-	currentAbsoluteMs := tw.startTimeMs + tw.currentTick*int64(tw.tickMs)
+	currentAbsoluteMs := tw.startTimeMs + tw.currentTick*tw.tickMs
 
 	// Collect timers in slot-indexed buckets using pre-allocated cascade buffer.
 	// Reset all bucket slices (keeping underlying arrays for reuse).
@@ -371,7 +378,7 @@ func (tw *TimingWheel) cascadeFromOverflow() {
 		if delayMs < 0 {
 			delayMs = 0
 		}
-		delayTicks := delayMs / int64(tw.tickMs)
+		delayTicks := delayMs / tw.tickMs
 		targetSlot := int32((tw.currentTick + delayTicks) % int64(tw.wheelSize))
 
 		curr.SlotIndex = targetSlot
@@ -405,7 +412,6 @@ func (tw *TimingWheel) cascadeFromOverflow() {
 			}
 			// Connect first timer (tail of batch) to existing slot head
 			timers[0].next = head
-			timers[0].prev = nil
 			if head != nil {
 				head.prev = timers[0]
 			}
@@ -531,7 +537,7 @@ type SchedulerStats struct {
 	// CurrentTick is the root wheel's current tick counter.
 	CurrentTick int64
 	// TickMs is the root wheel tick interval in milliseconds.
-	TickMs int32
+	TickMs int64
 	// WheelSize is the number of slots in the root wheel.
 	WheelSize int32
 	// OverflowLevel is the depth of overflow wheels currently allocated.
@@ -577,13 +583,24 @@ func (tw *TimingWheel) GetTimerFast(offset int64, event *types.Event, nowMs int6
 	return timer
 }
 
-// AddTimers adds multiple timers to the wheel with a single lock acquisition.
+// AddTimers adds all timers or none. On error the caller still owns every
+// timer and can immediately return them to the pool.
 func (tw *TimingWheel) AddTimers(timers []*Timer) error {
 	tw.mu.Lock()
 	defer tw.mu.Unlock()
 
-	for _, timer := range timers {
+	for i, timer := range timers {
 		if err := tw.addTimerLocked(timer); err != nil {
+			for _, added := range timers[:i] {
+				for level := tw; level != nil; level = level.overflowWheel {
+					if level.timers[added.EventID] == added {
+						level.removeTimerFromList(added)
+						delete(level.timers, added.EventID)
+						added.SlotIndex = -1
+						break
+					}
+				}
+			}
 			return err
 		}
 	}

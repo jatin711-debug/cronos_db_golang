@@ -16,6 +16,73 @@ func makeLeaderForTest(minISR int, followers map[string]*FollowerInfo) *Leader {
 	return l
 }
 
+func TestLeaderStopRejectsNewWork(t *testing.T) {
+	l := NewLeader(0, 100, time.Hour, nil, 1, "node", nil)
+	defer l.Stop()
+	l.Start()
+	l.Stop()
+	if err := l.AddFollower("late", "127.0.0.1:1"); err == nil {
+		t.Error("a stopped leader accepted a new follower")
+	}
+	if err := l.Replicate(batchAt(0, 1)); err == nil {
+		t.Error("a stopped leader acknowledged a publish")
+	}
+	if n := l.GetStats().ConnectedFollowers; n != 0 {
+		t.Fatalf("stopped leader has %d connected followers", n)
+	}
+}
+
+func TestLeaderStopDrainsDeadLetterReader(t *testing.T) {
+	_, address := startGatedReplServer(t, true)
+	l := NewLeader(0, 100, time.Hour, nil, 2, "node", nil)
+	if err := l.AddFollower("f1", address); err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	l.SetDeadLetterSource(func() uint64 { return 1 }, func(cursor types.DeadLetterCursor) ([]*types.DeadLetterRecord, types.DeadLetterCursor, bool, error) {
+		close(started)
+		<-release
+		return nil, cursor, true, nil
+	})
+	l.shipDeadLetters(l.followers["f1"])
+	<-started
+	stopped := make(chan struct{})
+	go func() {
+		l.Stop()
+		close(stopped)
+	}()
+	<-l.quit
+	select {
+	case <-stopped:
+		t.Error("partition stores could close while a replica was reading them")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("leader did not finish shutting down after the reader exited")
+	}
+}
+
+func TestLeaderStatsDuringEpochChange(t *testing.T) {
+	l := NewLeader(0, 100, time.Hour, nil, 1, "node", nil)
+	defer l.Stop()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for epoch := int64(2); epoch <= 1000; epoch++ {
+			l.SetEpoch(epoch)
+		}
+	}()
+	for range 1000 {
+		if epoch := l.GetStats().Epoch; epoch < 1 || epoch > 1000 {
+			t.Fatalf("unexpected epoch %d", epoch)
+		}
+	}
+	<-done
+}
+
 func TestReplicate_MinISR_InsufficientFollowers(t *testing.T) {
 	// minISR=2, 1 follower configured but not connected/in-sync.
 	followers := map[string]*FollowerInfo{
