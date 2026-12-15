@@ -1,5 +1,31 @@
 # Production release requirements
 
+**v0.15.0 delivers full Draft-07 / Draft 2020-12 JSON Schema validation,
+follower DLQ compaction propagation, long-run RSS/off-heap memory hardening,
+and WAL/snapshot durability and fencing fixes**: consumer offset stores use
+`pebble.Sync` without forced 200ms L0 SSTable flushes; all Pebble stores share
+one bounded `TableCache`; dedup pruning uses bounded batches and Rust bloom
+filters free deterministically on close; historical WAL segments deactivate on
+reopen; encrypted/buffered WAL reads flush visibility automatically and
+truncation resets file/writer offsets; leadership handoffs preserve dropped
+former leaders on `Retiring` and Step-1 vacant Raft assignments demote local
+leaders immediately; snapshot installs refuse to overwrite active leaders or
+rewind same-epoch followers; and soak runs expose RSS breakdowns and automated
+pprof capture. See the [v0.15.0 notes](RELEASE_V0.15.0.md).
+The release gates (a 24-hour soak, a soak on separate hosts, power-loss
+testing on real disks, production-sized drills) are still open.
+
+## v0.15.0 release
+
+The [v0.15.0 notes](RELEASE_V0.15.0.md) describe the changes and the tests
+that checked them. The chart and default image tag are `0.15.0`. The release
+workflow builds, scans and tests the images and publishes them to
+`ghcr.io/jatin711-debug/cronos-db` with attested provenance, an SBOM and a
+cosign signature; the same index is copied to `johnny711dock/cronos-db`.
+Publication status, checksums and the exact deployment digest are on the
+[release page](https://github.com/jatin711-debug/cronos_db_golang/releases/tag/v0.15.0).
+This release makes no new capacity claim.
+
 **v0.14.3 hardens DLQ compaction, publishing, scheduling, replication shutdown,
 and security**: DLQ compaction now writes crash-safe checksummed version-2
 snapshot segments outside `ReplicateMu` and retention locks after all expected

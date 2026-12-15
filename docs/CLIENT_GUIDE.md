@@ -14,7 +14,7 @@ For source builds, see [Contributing](../CONTRIBUTING.md#setup-environment).
 Use Go 1.26.12 or later:
 
 ```bash
-go get github.com/jatin711-debug/cronos_db_golang@v0.14.3
+go get github.com/jatin711-debug/cronos_db_golang@v0.15.0
 ```
 
 Import `github.com/jatin711-debug/cronos_db_golang/pkg/client`. The
