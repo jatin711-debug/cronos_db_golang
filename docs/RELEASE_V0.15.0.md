@@ -40,6 +40,15 @@ compatible; see [Compatibility](#compatibility) below.
   whose rules were only partially checked before v0.15.0 will now reject
   non-conforming payloads at publish time; external `$ref` URLs are rejected
   at schema registration time.
+- **A stored JSON schema that the full validator cannot compile no longer
+  stops the node.** Before v0.15.0 any JSON object was accepted as a
+  definition, so a schema file may hold an ECMAScript lookahead `pattern`
+  (RE2 cannot parse it), an external `$ref` or an empty `enum`. Such a version
+  loads with the pre-v0.15.0 checks (`type`, `properties`, `required`,
+  `items`) and the node logs `stored JSON schema does not compile under full
+  JSON Schema validation` with the topic, version and file. Correct the
+  definition, or add a version that compiles, to get full validation. Check
+  your logs for this warning after upgrading.
 - **Followers compact their dead-letter journals** when instructed by the
   leader via the new optional `compact_dead_letters` field on
   `ReplicationProgressRequest`, keeping follower DLQ disk usage bounded
@@ -83,11 +92,15 @@ compatible; see [Compatibility](#compatibility) below.
     tick so quiet followers re-pace `GOMEMLIMIT`.
 
 - **Soak RSS observability and follower DLQ compaction.**
-  - Exposed process RSS breakdown metrics (Go heap, Pebble cache/table cache,
-    mmap, cgo/other) and automated pprof heap/goroutine/allocs capture during
-    soak runs.
+  - Added Linux RSS breakdown gauges `cronos_process_rss_anon_bytes`,
+    `cronos_process_rss_file_bytes` and `cronos_memory_outside_go_bytes`
+    (anonymous memory outside the Go runtime: cgo, the Rust bloom filter and
+    C allocator arenas; 0 where the OS does not report `RssAnon`). Soak runs
+    record heap, Go runtime and RSS breakdown columns in `nodes.csv` and
+    capture `heap.pb.gz`, `allocs.pb.gz` and `goroutine.txt` periodically
+    (`CRONOS_SOAK_PPROF_EVERY`, default 30m) and on RSS spikes.
   - Propagated leader DLQ compaction to followers via optional
-    `ReplicationProgressRequest.compact_dead_letters` (field 7) and
+    `ReplicationProgressRequest.compact_dead_letters` (field 9) and
     `Partition.CompactFollowerDLQ`, gated on version match and running outside
     `ReplicateMu`.
 
@@ -121,6 +134,10 @@ compatible; see [Compatibility](#compatibility) below.
     2020-12 core validator (`internal/schema/json_schema.go`) and updated
     schema compatibility checks for union `type` arrays and boolean
     subschemas.
+  - Stored JSON definitions that do not compile under the new validator load
+    with the v0.14.3 subset and a warning instead of failing startup
+    (`internal/schema/legacy_json_schema.go`); `Register` still compiles
+    strictly.
 
 - **Maintainability & documentation.**
   - Split `internal/partition/manager.go`, `internal/api/handlers.go`, and
@@ -132,34 +149,40 @@ compatible; see [Compatibility](#compatibility) below.
 
 - **On disk:** WAL, consumer progress, dedup, DLQ (version-2 snapshot header
   introduced in v0.14.3), and cluster metadata formats are unchanged.
-- **Wire:** Adds optional `bool compact_dead_letters = 7` on
+- **Wire:** Adds optional `bool compact_dead_letters = 9` on
   `ReplicationProgressRequest`. Older v0.14.3 followers ignore the unknown
   field and continue receiving progress and dead letters normally; older
   v0.14.3 leaders simply leave it false.
 - **Schemas:** Stricter JSON Schema enforcement applies to topics that have
   registered JSON schemas using Draft-07 / Draft 2020-12 keywords that were
-  previously ignored.
+  previously ignored. Stored schema files are read unchanged; a version the
+  full validator cannot compile keeps the pre-v0.15.0 checks instead of
+  failing startup (see above).
 - **Flags:** none removed or renamed.
 
 ## Verification
 
-- **PR #63 CI (`production-checks`, run 49653648348):** all 6 jobs passed —
-  `go` (Rust `cargo test --locked`, `go test -race` with `CGO_ENABLED=1`,
-  pure-Go `CGO_ENABLED=0`, 5-platform release cross-builds), `fault-campaign`,
-  `dashboard-and-chart`, `go-security` (`govulncheck` + `cargo audit`),
-  `production-chart-startup` (Trivy image scan, `TestNetworkPartitions`,
-  memory-limited restart, Kubernetes kind smoke test), and `GitGuardian`.
-- **Nightly CI (`nightly.yml`, run 49641719701 on `3c85794`, `baseline=v0.14.3`):**
-  all 5 active jobs passed — `upgrade` (rolling upgrade + rollback against
-  `v0.14.3` exercising `compact_dead_letters`), `power-loss` (LazyFS in
+- **CI on the release code (`production-checks`, PR #64 run 49669339008 on
+  `b4f9481`):** all 6 jobs passed — `go` (Rust `cargo test --locked`,
+  `go test -race` with `CGO_ENABLED=1`, pure-Go `CGO_ENABLED=0`, 5-platform
+  release cross-builds), `fault-campaign`, `dashboard-and-chart`,
+  `go-security` (`govulncheck` + `cargo audit`), `production-chart-startup`
+  (Trivy image scan, `TestNetworkPartitions`, memory-limited restart,
+  Kubernetes kind smoke test), and `GitGuardian`.
+- **Nightly CI on the release code (`nightly.yml`, run 49669334938 on
+  `b4f9481`, `baseline=v0.14.3`):** all 5 active jobs passed — `upgrade`
+  (rolling upgrade and rollback against `v0.14.3`), `power-loss` (LazyFS in
   `every_event` and `batch` modes), `remote-soak`, `processes`, and
-  `containers`.
-- **Local cross-platform runs on the final commit set:** Windows `amd64`
-  (`go1.26.12`, `CGO_ENABLED=0`) vet, builds, and all 10 modified package
-  suites passed; Linux WSL (`go1.26.12`) `cargo test --locked`, full
-  `CGO_ENABLED=1 go test -race -count=1 ./internal/... ./pkg/... ./cmd/...`
+  `containers`. An earlier nightly (run 49641719701 on `3c85794`) covered the
+  follower DLQ compaction change alone.
+- **Local runs:** Windows `amd64` (`go1.26.12`, `CGO_ENABLED=0`) vet, builds,
+  and the modified package suites passed; Linux WSL `cargo test --locked`,
+  full `CGO_ENABLED=1 go test -race -count=1 ./internal/... ./pkg/... ./cmd/...`
   (zero failures, zero data races), and `CGO_ENABLED=0` builds and tests
-  passed.
+  passed on the PR #63 code. The stored-schema startup fix was checked with a
+  reproduction (a v0.14.3 schema file with a lookahead `pattern` failed
+  startup before it) and `internal/schema` tests on Windows `amd64` and Linux
+  with `-race`.
 
 ## Known limits
 

@@ -72,24 +72,28 @@ two, in one data center, over SSH tunnels.
 
 ## v0.15.0 — 2026-12-15
 
-CI (`production-checks`) on PR #63 (run 49653648348) passed all 6 jobs: `go`
-(Rust `cargo test --locked`, `go test -race` with `CGO_ENABLED=1`, pure-Go
-`CGO_ENABLED=0`, 5-platform release cross-builds), `fault-campaign`,
-`dashboard-and-chart`, `go-security` (`govulncheck` + `cargo audit`),
-`production-chart-startup` (Trivy image scan, `TestNetworkPartitions`,
+CI (`production-checks`) on the release code (PR #64, run 49669339008 on
+`b4f9481`) passed all 6 jobs: `go` (Rust `cargo test --locked`,
+`go test -race` with `CGO_ENABLED=1`, pure-Go `CGO_ENABLED=0`, 5-platform
+release cross-builds), `fault-campaign`, `dashboard-and-chart`, `go-security`
+(`govulncheck` + `cargo audit`), `production-chart-startup` (Trivy image scan,
+`TestNetworkPartitions`,
 `TestRestartInContainersWithABacklogLargerThanTheirMemory`, and Kubernetes kind
 smoke test), and `GitGuardian`.
 
-Nightly CI (`nightly.yml`, run 49641719701 on `3c85794`, `baseline=v0.14.3`)
+Nightly CI (`nightly.yml`, run 49669334938 on `b4f9481`, `baseline=v0.14.3`)
 passed all 5 active jobs: `upgrade` (rolling upgrade and rollback against
-`v0.14.3` with `compact_dead_letters`), `power-loss` (LazyFS in `every_event`
-and `batch` modes), `remote-soak`, `processes`, and `containers`.
+`v0.14.3`), `power-loss` (LazyFS in `every_event` and `batch` modes),
+`remote-soak`, `processes`, and `containers`.
 
-Local Linux WSL (`go1.26.12`) runs on the final v0.15.0 code additionally
-passed `cargo test --locked`, the full `CGO_ENABLED=1 go test -race -count=1
+Local Linux WSL runs on the PR #63 code additionally passed
+`cargo test --locked`, the full `CGO_ENABLED=1 go test -race -count=1
 ./internal/... ./pkg/... ./cmd/...` suite with zero data races, and
 `CGO_ENABLED=0` builds and tests; Windows `amd64` runs passed vet, builds, and
-all 10 modified package suites.
+the modified package suites. Review of the release found that a schema file
+v0.14.3 accepted but full JSON Schema validation cannot compile (reproduced
+with a lookahead `pattern`) stopped the node at startup; `b4f9481` loads such
+a version with the v0.14.3 checks and a warning instead.
 
 This does not close the gates below: every run was on one host.
 
