@@ -283,9 +283,9 @@ func (s *Scheduler) scheduleBatchUnbudgeted(events []*types.Event) error {
 		wheelTimers = append(wheelTimers, timer)
 	}
 
-	if len(wheelTimers) > 0 {
-		if err := s.timingWheel.AddTimers(wheelTimers); err != nil {
-			// Put timers back to pool on error to avoid leak
+	// A cold-store error must leave no hot timers visible to the worker.
+	if len(coldEntries) > 0 {
+		if err := s.coldStore.StoreBatch(coldEntries); err != nil {
 			for _, t := range wheelTimers {
 				s.timingWheel.PutTimer(t)
 			}
@@ -293,8 +293,12 @@ func (s *Scheduler) scheduleBatchUnbudgeted(events []*types.Event) error {
 		}
 	}
 
-	if len(coldEntries) > 0 && s.coldStore != nil {
-		if err := s.coldStore.StoreBatch(coldEntries); err != nil {
+	if len(wheelTimers) > 0 {
+		if err := s.timingWheel.AddTimers(wheelTimers); err != nil {
+			// Put timers back to pool on error to avoid leak
+			for _, t := range wheelTimers {
+				s.timingWheel.PutTimer(t)
+			}
 			return err
 		}
 	}

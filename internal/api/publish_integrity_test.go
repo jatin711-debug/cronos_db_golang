@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jatin711-debug/cronos_db_golang/internal/dedup"
+	"github.com/jatin711-debug/cronos_db_golang/internal/logcontrol"
 	"github.com/jatin711-debug/cronos_db_golang/internal/partition"
 	"github.com/jatin711-debug/cronos_db_golang/internal/storage"
 	"github.com/jatin711-debug/cronos_db_golang/internal/tenant"
@@ -33,14 +35,121 @@ func publishOne(h *EventServiceHandler, e *types.Event, batch bool) (bool, strin
 	return err == nil && r.GetSuccess(), fmt.Sprintf("%v / %v", r, err)
 }
 
-// idIsFree reports whether nothing is recorded for messageID.
+// idIsFree checks the same topic-scoped key as the orders published here.
 func idIsFree(t *testing.T, p *partition.Partition, messageID string) bool {
 	t.Helper()
-	_, _, found, err := p.DedupStore.Outcome(messageID)
+	_, _, found, err := p.DedupStore.Outcome(dedup.Key("orders", messageID))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return !found
+}
+
+// A temporarily unavailable partition must not send a single publish to a
+// different log. The client will retry by the same key after recovery.
+func TestPublishFailureDoesNotChangePartition(t *testing.T) {
+	cfg := &types.Config{DataDir: t.TempDir(), PartitionCount: 2, TickMS: 10, WheelSize: 100,
+		SegmentSizeBytes: 1 << 20, IndexInterval: 1, FsyncMode: "batch", FlushIntervalMS: 100, DedupTTLHours: 24, BloomCapacity: 1000}
+	pm := partition.NewPartitionManager("node", cfg)
+	defer pm.Close()
+	topicID := pm.GetPartitionIDForTopic("orders")
+	if err := pm.CreatePartition(topicID, "orders"); err != nil {
+		t.Fatal(err)
+	}
+	topic, err := pm.GetInternalPartition(topicID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewEventServiceHandler(pm, topic.DedupStore, topic.ConsumerGroup)
+	key := "a"
+	if pm.GetPartitionIDForKey(key) == topicID {
+		key = "b"
+	}
+	target := pm.GetPartitionIDForKey(key)
+	if target == topicID {
+		t.Fatal("test needs a key routed to a different partition")
+	}
+	dir := filepath.Join(cfg.DataDir, "partitions", fmt.Sprint(target))
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, logcontrol.TermStartMarker)
+	if err := os.WriteFile(marker, []byte("unknown format"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	event := orders("routing", 1)[0]
+	event.Meta = map[string]string{"partition_key": key}
+	for _, batch := range []bool{false, true} {
+		if ok, desc := publishOne(h, event, batch); ok {
+			t.Errorf("batch=%t accepted on another partition: %s", batch, desc)
+		}
+	}
+	if topic.Wal.GetNextOffset() != 0 || !idIsFree(t, topic, event.MessageId) {
+		t.Fatal("a failed publish reached the topic partition")
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	result, err := h.Publish(t.Context(), &types.PublishRequest{Event: event})
+	if err != nil || !result.GetSuccess() || result.GetPartitionId() != target || result.GetOffset() != 0 {
+		t.Fatalf("retry after recovery: %v %v", result, err)
+	}
+}
+
+// The single and batch RPCs may retry each other. The first attempt owns
+// the payload, schedule, offset and quota, even when the retry changes them.
+func TestPublishRetryAcrossRPCs(t *testing.T) {
+	for _, batchFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("batchFirst=%t", batchFirst), func(t *testing.T) {
+			leader := newPublisher(t)
+			// Make the retry, rather than background catch-up, finish the entry.
+			leader.p.ReplicationLeader().SetQuorumObserver(nil)
+			follower := newReplicaLog(t, "node-b")
+			a := tenant.NewAccountant()
+			a.SetLimits("default", tenant.Limits{MaxInFlight: 1})
+			leader.h.SetTenantAccountant(a)
+			original := orders("retry", 1)[0]
+			if ok, desc := publishOne(leader.h, original, batchFirst); ok || !strings.Contains(desc, "replication") {
+				t.Fatalf("publish without quorum: %s", desc)
+			}
+			if leader.outcome(original.MessageId) != dedup.Appended || leader.scheduled() != 0 {
+				t.Fatal("failed publish should be held without scheduling")
+			}
+			if err := leader.pm.AddFollower(0, "node-b", follower.serveReplication()); err != nil {
+				t.Fatal(err)
+			}
+			retry := orders("retry", 1)[0]
+			retry.ScheduleTs = original.ScheduleTs + 30000
+			retry.Payload = []byte("changed on retry")
+			retry.Meta = map[string]string{"cronos.durable_ack": "true"}
+			if batchFirst {
+				r, err := leader.h.Publish(t.Context(), &types.PublishRequest{Event: retry})
+				if err != nil || !r.GetSuccess() || r.Offset != 0 || r.Term != original.Term || r.ScheduleTs != original.ScheduleTs {
+					t.Fatalf("single retry: %v %v", r, err)
+				}
+			} else {
+				r, err := leader.h.PublishBatch(t.Context(), &types.PublishBatchRequest{Events: []*types.Event{retry}, ReturnReferences: true})
+				if err != nil || !r.GetSuccess() || r.PublishedCount != 0 || r.DuplicateCount != 1 || len(r.References) != 1 {
+					t.Fatalf("batch retry: %v %v", r, err)
+				}
+				if ref := r.References[0]; ref.Offset != 0 || ref.Term != original.Term || ref.MessageId != original.MessageId {
+					t.Fatalf("wrong reference for original entry: %v", ref)
+				}
+			}
+			for _, node := range []*replicaLog{leader.replicaLog, follower} {
+				log := node.log()
+				if len(log) != 1 || string(log[0].Payload) != "payload" || log[0].ScheduleTs != original.ScheduleTs || log[0].Meta["tenant_id"] != "default" {
+					t.Fatalf("expected just the original log entry, got %v", log)
+				}
+			}
+			if leader.outcome(original.MessageId) != dedup.Accepted || leader.p.HasUnaccepted() || leader.scheduled() != 1 {
+				t.Fatal("retry failed to complete the original entry exactly once")
+			}
+			if n, bytes := a.GetUsage("default"); n != 1 || bytes != int64(len(original.Payload)) {
+				t.Fatalf("charged %d events / %d bytes", n, bytes)
+			}
+		})
+	}
 }
 
 // An event too large for a log record is refused before anything is claimed

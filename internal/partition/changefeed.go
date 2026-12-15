@@ -156,6 +156,7 @@ func (f *changeFeed) advance(offset int64) {
 // know which entries are not decided yet: everything a publish in flight has
 // appended, or may still append.
 func (p *Partition) BeginPublish() PublishToken {
+	p.publishers.Add(1)
 	p.publishing.Add(1)
 	f := p.feed
 	if f == nil {
@@ -180,6 +181,7 @@ func (p *Partition) EndPublish(token PublishToken) {
 		p.wakeFeed()
 	}
 	p.publishing.Add(-1)
+	p.publishers.Done()
 }
 
 // AcceptedThrough returns the offset up to which every log entry belongs to
@@ -245,7 +247,7 @@ func (p *Partition) DeliverableThrough() int64 {
 	}
 	if leader := p.replQuorum.Load(); leader != nil {
 		through = min(through, leader.ReplicatedThrough())
-	} else if p.followed {
+	} else if p.expectedFollowers > 0 {
 		return -1 // between leading and not, with no say on what is replicated
 	}
 	return max(through, -1)

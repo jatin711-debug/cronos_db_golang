@@ -25,7 +25,6 @@ import (
 	"github.com/jatin711-debug/cronos_db_golang/internal/partition"
 	"github.com/jatin711-debug/cronos_db_golang/internal/replay"
 	"github.com/jatin711-debug/cronos_db_golang/internal/schema"
-	"github.com/jatin711-debug/cronos_db_golang/internal/storage"
 	"github.com/jatin711-debug/cronos_db_golang/internal/tenant"
 	"github.com/jatin711-debug/cronos_db_golang/internal/tracing"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
@@ -35,16 +34,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
-
-// durableAckEnabled returns true if the event explicitly requests a durable fsync
-// before the publish response is returned. This lets clients opt into stronger
-// durability guarantees per event without changing the gRPC API.
-func durableAckEnabled(e *types.Event) bool {
-	if e == nil || e.Meta == nil {
-		return false
-	}
-	return e.Meta["cronos.durable_ack"] == "true"
-}
 
 // EventServiceHandler implements the client-facing EventService gRPC API
 // (publish, subscribe, ack, replay, and related operations).
@@ -151,17 +140,6 @@ func NewEventServiceHandler(
 	}
 }
 
-// dedupManagerForPartition returns only the dedup store owned by the target
-// partition. Falling back to partition 0 is unsafe: in lazy cluster mode it
-// can record a message ID in the wrong namespace before the real partition is
-// materialized, allowing a retry to be accepted by the correct store.
-func (h *EventServiceHandler) dedupManagerForPartition(partitionID int32) DedupManager {
-	if p, err := h.partitionManager.GetInternalPartition(partitionID); err == nil && p != nil && p.DedupStore != nil {
-		return p.DedupStore
-	}
-	return nil
-}
-
 // SetMaxScheduleAhead sets how far in the future an event may be scheduled
 // (0: no limit).
 func (h *EventServiceHandler) SetMaxScheduleAhead(limit time.Duration) {
@@ -173,12 +151,12 @@ func (h *EventServiceHandler) checkScheduleAhead(scheduleTs int64) error {
 	if h.maxScheduleAhead <= 0 {
 		return nil
 	}
-	ahead := time.Duration(scheduleTs-time.Now().UnixMilli()) * time.Millisecond
-	if ahead <= h.maxScheduleAhead {
+	// Converting an arbitrary Unix millisecond difference to nanoseconds
+	// can wrap into the past and bypass the limit.
+	if scheduleTs <= time.Now().UnixMilli()+h.maxScheduleAhead.Milliseconds() {
 		return nil
 	}
-	return fmt.Errorf("schedule_ts is %s ahead, more than this node takes (%s, --max-schedule-ahead)",
-		ahead.Round(time.Second), h.maxScheduleAhead)
+	return fmt.Errorf("schedule_ts exceeds this node's --max-schedule-ahead of %s", h.maxScheduleAhead)
 }
 
 // SetClusterRouter sets the cluster router for partition-aware request routing.
@@ -321,133 +299,6 @@ func (h *EventServiceHandler) ensureSubscriptionServed(p *partition.Partition) e
 
 // duplicateKind says how to answer a publish whose message ID is already
 // recorded for its partition.
-type duplicateKind int
-
-const (
-	// duplicateAccepted: the earlier publish completed.
-	duplicateAccepted duplicateKind = iota
-	// duplicateInProgress: another publish holds the ID and has not finished.
-	duplicateInProgress
-	// duplicateAppended: the earlier publish left its event in the log without
-	// being accepted, so this one finishes it.
-	duplicateAppended
-	// duplicateReleased: the earlier event is no longer in the log. Its record
-	// was dropped and this publish now holds the ID as a new one.
-	duplicateReleased
-)
-
-// classifyDuplicate looks up what became of the earlier publish of event's
-// message ID on its topic. For duplicateAppended it returns that publish's
-// event as read from the log.
-func classifyDuplicate(p *partition.Partition, event *types.Event) (duplicateKind, *types.Event, error) {
-	key := dedup.EventKey(event)
-	outcome, offset, found, err := p.DedupStore.Outcome(key)
-	if err != nil || !found {
-		// Not found: the holder released the ID between the claim attempt and
-		// this lookup. The caller's retry will claim it.
-		return duplicateInProgress, nil, err
-	}
-	switch outcome {
-	case dedup.Accepted:
-		return duplicateAccepted, nil, nil
-	case dedup.Claimed:
-		return duplicateInProgress, nil, nil
-	}
-
-	logged, inLog, err := p.LoggedEvent(event.GetTopic(), event.GetMessageId(), offset)
-	if err != nil {
-		return duplicateInProgress, nil, err
-	}
-	if inLog {
-		return duplicateAppended, logged, nil
-	}
-	// The log does not hold the earlier event any more, for instance because a
-	// newer leader replaced this node's unreplicated tail. That publish cannot
-	// complete, so its record must not keep refusing the ID.
-	released, err := p.DedupStore.ReleaseIf(key, dedup.AppendedAt(offset))
-	if err != nil || !released {
-		return duplicateInProgress, nil, err
-	}
-	taken, err := p.DedupStore.IsDuplicate(key, dedup.ClaimedOffset)
-	if err != nil || taken {
-		return duplicateInProgress, nil, err
-	}
-	return duplicateReleased, nil, nil
-}
-
-// finishPriorPublishes completes earlier publishes whose events, logged, are
-// already in the partition's log. Nothing is appended: the log is replicated
-// as far as the last of them, which covers the others because followers hold a
-// prefix of it, and the partition then schedules and accepts them.
-func (h *EventServiceHandler) finishPriorPublishes(p *partition.Partition, logged []*types.Event, durable bool) error {
-	// A log that failed cannot say whether those events are durable.
-	if err := p.Wal.Failure(); err != nil {
-		return err
-	}
-	last := logged[0]
-	for _, event := range logged[1:] {
-		if event.Offset > last.Offset {
-			last = event
-		}
-	}
-	if h.partitionManager.ReplicationRequired() || p.ReplLeader != nil {
-		p.ReplicateMu.Lock()
-		repl := p.ReplLeader
-		var err error
-		if repl == nil {
-			err = fmt.Errorf("replication leader for partition %d is not ready", p.ID)
-		} else if err = repl.Replicate([]*types.Event{last}); err != nil {
-			err = fmt.Errorf("replication: %w", err)
-		}
-		p.ReplicateMu.Unlock()
-		if err != nil {
-			return err
-		}
-	}
-	if durable {
-		if err := p.Wal.Flush(); err != nil {
-			return fmt.Errorf("durable fsync: %w", err)
-		}
-	}
-	return p.AcceptAppended(logged)
-}
-
-// publishTenant returns the tenant a publish is charged to: the subject of its
-// token, or "default" without one.
-func publishTenant(ctx context.Context) tenant.ID {
-	if claims, ok := auth.ClaimsFromContext(ctx); ok {
-		return tenant.ID(claims.Subject)
-	}
-	return tenant.ID("default")
-}
-
-// checkEventSize checks that event fits in a log record as it will be stored:
-// with tenant quotas configured, a publish tags its events with their tenant.
-func (h *EventServiceHandler) checkEventSize(ctx context.Context, event *types.Event) error {
-	size := storage.EventRecordSize(event)
-	if h.tenantAccountant != nil && h.tenantAccountant.HasConfiguredLimits() {
-		id := string(publishTenant(ctx))
-		if old, ok := event.Meta["tenant_id"]; ok {
-			size += len(id) - len(old)
-		} else {
-			size += 2 + len("tenant_id") + 2 + len(id)
-		}
-	}
-	return storage.CheckRecordSize(size)
-}
-
-// acceptEarlierPublishes is called by a publish that has just been replicated
-// as required, with the offset of its first event. Whatever the partition
-// holds below that offset is therefore replicated too.
-func acceptEarlierPublishes(p *partition.Partition, firstOffset int64) {
-	if !p.HasUnaccepted() {
-		return
-	}
-	if err := p.AcceptThrough(firstOffset - 1); err != nil {
-		slog.Warn("accepting earlier publishes failed", "partition", p.ID, "through", firstOffset-1, "error", err)
-	}
-}
-
 // Publish handles a single-event publish request: validate, authorize, dedup,
 // append to the partition WAL, and optionally wait for durable ack.
 func (h *EventServiceHandler) Publish(ctx context.Context, req *types.PublishRequest) (*types.PublishResponse, error) {
@@ -464,64 +315,8 @@ func (h *EventServiceHandler) Publish(ctx context.Context, req *types.PublishReq
 		return nil, status.Error(codes.InvalidArgument, "cronos.internal.* metadata is reserved")
 	}
 
-	// Validate event
-	if event.GetMessageId() == "" {
-		return &types.PublishResponse{
-			ErrorCode: int32(codes.InvalidArgument),
-			Success:   false,
-			Error:     "message_id is required",
-		}, nil
-	}
-	if len(event.GetMessageId()) > 128 {
-		return &types.PublishResponse{
-			ErrorCode: int32(codes.InvalidArgument),
-			Success:   false,
-			Error:     "message_id exceeds 128 characters",
-		}, nil
-	}
-	if len(event.Topic) > 255 {
-		return &types.PublishResponse{
-			ErrorCode: int32(codes.InvalidArgument),
-			Success:   false,
-			Error:     "topic exceeds 255 characters",
-		}, nil
-	}
-	if len(event.Payload) > 4*1024*1024 {
-		return &types.PublishResponse{
-			ErrorCode: int32(codes.InvalidArgument),
-			Success:   false,
-			Error:     "payload exceeds 4MB limit",
-		}, nil
-	}
-
-	if event.GetScheduleTs() <= 0 {
-		return &types.PublishResponse{
-			ErrorCode: int32(codes.InvalidArgument),
-			Success:   false,
-			Error:     "schedule_ts is required",
-		}, nil
-	}
-	if err := h.checkScheduleAhead(event.GetScheduleTs()); err != nil {
-		return &types.PublishResponse{
-			ErrorCode: int32(codes.InvalidArgument),
-			Success:   false,
-			Error:     err.Error(),
-		}, nil
-	}
-
-	if len(event.Payload) == 0 {
-		return &types.PublishResponse{
-			ErrorCode: int32(codes.InvalidArgument),
-			Success:   false,
-			Error:     "payload is required",
-		}, nil
-	}
-	if err := h.checkEventSize(ctx, event); err != nil {
-		return &types.PublishResponse{
-			ErrorCode: int32(codes.InvalidArgument),
-			Success:   false,
-			Error:     err.Error(),
-		}, nil
+	if err := h.validatePublishEvent(ctx, event); err != nil {
+		return &types.PublishResponse{ErrorCode: int32(codes.InvalidArgument), Error: err.Error()}, nil
 	}
 
 	// Topic-level authorization
@@ -540,10 +335,7 @@ func (h *EventServiceHandler) Publish(ctx context.Context, req *types.PublishReq
 		}
 	}
 
-	partitionKey := event.GetMessageId() // Default to message_id for distribution
-	if pk, ok := event.Meta["partition_key"]; ok && pk != "" {
-		partitionKey = pk
-	}
+	partitionKey := partitionKeyOf(event)
 	partitionID := h.partitionManager.GetPartitionIDForKey(partitionKey)
 	if err := h.ensureClusterPartitionWritable(partitionID); err != nil {
 		return nil, err
@@ -561,31 +353,16 @@ func (h *EventServiceHandler) Publish(ctx context.Context, req *types.PublishReq
 			"partition %d is at capacity; retry with backoff", partitionID)
 	}
 
-	partitionInternal, err := h.partitionManager.GetOrCreateInternalPartition(partitionID, partitionKey)
+	// A retry must find the same partition and its dedup store. Opening
+	// another partition on an error would break key ordering as well.
+	partitionInternal, token, err := h.partitionManager.AcquirePublish(partitionID, partitionKey)
 	if err != nil {
-		// Fallback to topic-based partitioning
-		topicPartitionID := h.partitionManager.GetPartitionIDForTopic(event.Topic)
-		if ownerErr := h.ensureClusterPartitionWritable(topicPartitionID); ownerErr != nil {
-			return nil, ownerErr
-		}
-
-		// Check admission on fallback partition too
-		if !h.partitionManager.CanAccept(topicPartitionID) {
-			metrics.IncAdmissionRejected()
-			return nil, status.Errorf(codes.ResourceExhausted,
-				"partition %d is at capacity; retry with backoff", topicPartitionID)
-		}
-
-		partitionInternal, err = h.partitionManager.GetOrCreateInternalPartition(topicPartitionID, event.Topic)
-		if err != nil {
-			return &types.PublishResponse{
-				ErrorCode: int32(codes.Internal),
-				Success:   false,
-				Error:     fmt.Sprintf("get partition: %v", err),
-			}, nil
-		}
-		partitionID = topicPartitionID
+		return &types.PublishResponse{
+			ErrorCode: int32(codes.Internal),
+			Error:     fmt.Sprintf("get partition %d: %v", partitionID, err),
+		}, nil
 	}
+	defer partitionInternal.EndPublish(token)
 
 	if !partitionInternal.IsKeyInBounds(partitionKey) {
 		return &types.PublishResponse{
@@ -595,7 +372,6 @@ func (h *EventServiceHandler) Publish(ctx context.Context, req *types.PublishReq
 		}, nil
 	}
 
-	defer partitionInternal.EndPublish(partitionInternal.BeginPublish())
 	if err := h.ensurePublishAllowed(partitionID); err != nil {
 		return nil, err
 	}
@@ -603,16 +379,13 @@ func (h *EventServiceHandler) Publish(ctx context.Context, req *types.PublishReq
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
 
-	// Check if duplicate (unless explicitly allowed). dedupMgr is kept in scope so
-	// the claim can be rolled back if the durable WAL append below fails.
-	var dedupMgr DedupManager
 	if !req.AllowDuplicate {
-		dedupMgr = h.dedupManagerForPartition(partitionID)
+		dedupMgr := partitionInternal.DedupStore
 		if dedupMgr == nil {
 			return nil, status.Error(codes.Unavailable, "dedup manager not initialized on this node")
 		}
 
-		isDuplicate, err := dedupMgr.IsDuplicate(dedup.EventKey(event), -1) // offset will be assigned
+		isDuplicate, err := dedupMgr.IsDuplicate(dedup.EventKey(event), dedup.ClaimedOffset)
 		if err != nil {
 			return &types.PublishResponse{
 				ErrorCode: int32(codes.Internal),
@@ -664,168 +437,37 @@ func (h *EventServiceHandler) Publish(ctx context.Context, req *types.PublishReq
 		}
 	}
 
+	events := []*types.Event{event}
 	var reservation *tenant.PublishReservation
-	// Tenant quota check. It comes after the duplicate check, so that a retry
-	// of an accepted publish is not charged again, and a refusal gives back the
-	// message ID this publish claimed: nothing was appended.
+	// A retry of an accepted or appended event is never charged twice.
 	if h.tenantAccountant != nil && h.tenantAccountant.HasConfiguredLimits() {
 		tenantID := publishTenant(ctx)
 		var allowed bool
 		reservation, allowed = h.tenantAccountant.ReservePublishBatchWithReceipt(tenantID, 1, int64(len(event.Payload)))
 		if !allowed {
-			if dedupMgr != nil {
-				if rbErr := dedupMgr.RollbackBatch([]string{dedup.EventKey(event)}); rbErr != nil {
-					slog.Warn("dedup rollback after quota refusal failed",
-						"messageId", event.GetMessageId(), "error", rbErr)
-				}
-			}
-			return nil, status.Errorf(codes.ResourceExhausted, "tenant quota exceeded")
+			rollbackPublish(partitionInternal, events, !req.AllowDuplicate, nil)
+			return nil, status.Error(codes.ResourceExhausted, "tenant quota exceeded")
 		}
-		if event.Meta == nil {
-			event.Meta = make(map[string]string)
-		}
-		event.Meta["tenant_id"] = string(tenantID)
+		tagPublishTenant(event, tenantID)
 	}
 
-	// Append to WAL (sync behavior depends on fsync mode; durable_ack forces an
-	// fsync). rollbackDedup undoes the dedup claim when the event never reached
-	// the log, so a client retry of this message ID is not dropped as a
-	// duplicate. A failure once the event is in the log, the append's own
-	// included (storage.EventsAppended), leaves the event there; the partition
-	// then holds it unaccepted, and a retry finishes this publish instead of
-	// appending the event again.
-	rollbackDedup := func() {
-		reservation.Refund(1, int64(len(event.Payload)))
-		if dedupMgr == nil {
-			return
+	if err := h.publishNew(partitionInternal, events, !req.AllowDuplicate, reservation); err != nil {
+		code := codes.Internal
+		switch {
+		case errors.Is(err, errRecordPublish):
+			return nil, status.Error(codes.Internal, err.Error())
+		case errors.Is(err, errReplicationUnavailable):
+			code = codes.Unavailable
 		}
-		if rbErr := dedupMgr.RollbackBatch([]string{dedup.EventKey(event)}); rbErr != nil {
-			slog.Warn("dedup rollback after WAL append failure failed",
-				"messageId", event.GetMessageId(), "error", rbErr)
-		}
+		return &types.PublishResponse{ErrorCode: int32(code), Error: err.Error()}, nil
 	}
-
-	// On a replication leader, the append and the queueing of its sends to the
-	// followers must happen in strict offset order; ReplicateMu serializes
-	// them. The waits, for this node's disk and for the followers'
-	// acknowledgements, happen after it is released, and at the same time.
-	// RF=1 / non-leader partitions keep the fast path with no extra locking.
-	//
-	// The append used to wait for its sync inside the lock. A partition then
-	// took one publish per sync, however many were waiting, though the log
-	// can cover all of them with one; and the followers were sent an event
-	// only once the leader's disk had finished with it, so a publish paid for
-	// the two disks one after the other.
-	if h.partitionManager.ReplicationRequired() || partitionInternal.ReplLeader != nil {
-		partitionInternal.ReplicateMu.Lock()
-		repl := partitionInternal.ReplLeader
-		if repl == nil {
-			partitionInternal.ReplicateMu.Unlock()
-			rollbackDedup()
-			return &types.PublishResponse{
-				ErrorCode: int32(codes.Unavailable),
-				Success:   false,
-				Error:     fmt.Sprintf("replication leader for partition %d is not ready", partitionID),
-			}, nil
-		}
-		durable, err := partitionInternal.Wal.AppendEventDeferred(event)
-		if err != nil {
-			if storage.EventsAppended(err) {
-				partitionInternal.HoldUnaccepted([]*types.Event{event}, dedupMgr != nil)
-			} else {
-				rollbackDedup()
-			}
-			partitionInternal.ReplicateMu.Unlock()
-			return &types.PublishResponse{
-				ErrorCode: int32(codes.Internal),
-				Success:   false,
-				Error:     fmt.Sprintf("append to WAL: %v", err),
-			}, nil
-		}
-		// The sends are queued in log order under ReplicateMu; the waits are
-		// not, so the next publish appends meanwhile.
-		pending, replErr := repl.StartReplication([]*types.Event{event})
-		partitionInternal.ReplicateMu.Unlock()
-		// The event is in the log either way; it is accepted only if it is
-		// durable here and on the required replicas.
-		if err := durable.Wait(); err != nil {
-			partitionInternal.HoldUnaccepted([]*types.Event{event}, dedupMgr != nil)
-			return &types.PublishResponse{
-				ErrorCode: int32(codes.Internal),
-				Success:   false,
-				Error:     fmt.Sprintf("append to WAL: %v", err),
-			}, nil
-		}
-		if replErr == nil {
-			replErr = pending.Wait()
-		}
-		if replErr != nil {
-			// In the local log but not on the required in-sync replicas.
-			partitionInternal.HoldUnaccepted([]*types.Event{event}, dedupMgr != nil)
-			return &types.PublishResponse{
-				ErrorCode: int32(codes.Internal),
-				Success:   false,
-				Error:     fmt.Sprintf("replication: %v", replErr),
-			}, nil
-		}
-	} else if err := partitionInternal.Wal.AppendEvent(event); err != nil {
-		if storage.EventsAppended(err) {
-			partitionInternal.HoldUnaccepted([]*types.Event{event}, dedupMgr != nil)
-		} else {
-			rollbackDedup()
-		}
-		return &types.PublishResponse{
-			ErrorCode: int32(codes.Internal),
-			Success:   false,
-			Error:     fmt.Sprintf("append to WAL: %v", err),
-		}, nil
-	}
-	if durableAckEnabled(event) {
-		if err := partitionInternal.Wal.Flush(); err != nil {
-			partitionInternal.HoldUnaccepted([]*types.Event{event}, dedupMgr != nil)
-			return &types.PublishResponse{
-				ErrorCode: int32(codes.Internal),
-				Success:   false,
-				Error:     fmt.Sprintf("durable fsync: %v", err),
-			}, nil
-		}
-	}
-	acceptEarlierPublishes(partitionInternal, event.Offset)
-
-	// Schedule the event in timing wheel
-	if err := partitionInternal.Scheduler.Schedule(event); err != nil {
-		partitionInternal.HoldUnaccepted([]*types.Event{event}, dedupMgr != nil)
-		return &types.PublishResponse{
-			ErrorCode: int32(codes.Internal),
-			Success:   false,
-			Error:     fmt.Sprintf("schedule event: %v", err),
-		}, nil
-	}
-
-	if !req.AllowDuplicate {
-		if err := partitionInternal.DedupStore.Put(dedup.EventKey(event), event.Offset, event.CreatedTs); err != nil {
-			return nil, status.Errorf(codes.Internal, "record publish completion: %v", err)
-		}
-	}
-	metrics.AddEventsAccepted(partitionInternal.ID, 1)
 	return &types.PublishResponse{
 		Success:     true,
-		Error:       "",
 		Offset:      event.Offset,
 		PartitionId: partitionInternal.ID,
 		ScheduleTs:  event.GetScheduleTs(),
 		Term:        event.Term,
 	}, nil
-}
-
-// anyDurableAck returns true if any event in the batch requests a durable fsync.
-func anyDurableAck(events []*types.Event) bool {
-	for _, e := range events {
-		if durableAckEnabled(e) {
-			return true
-		}
-	}
-	return false
 }
 
 // partitionEventsPool recycles the map[int32][]*types.Event used to group events
@@ -885,14 +527,6 @@ func (h *EventServiceHandler) PublishBatch(ctx context.Context, req *types.Publi
 		resultMu.Unlock()
 	}
 
-	partitionKeyOf := func(event *types.Event) string {
-		key := event.GetMessageId()
-		if pk, ok := event.Meta["partition_key"]; ok && pk != "" {
-			key = pk
-		}
-		return key
-	}
-
 	// Group events by partition for batch WAL writes. Reuse a pooled map to
 	// avoid one allocation per request.
 	partitionEvents := acquirePartitionEventsMap()
@@ -916,21 +550,7 @@ func (h *EventServiceHandler) PublishBatch(ctx context.Context, req *types.Publi
 			setError(1, "cronos.internal.* metadata is reserved")
 			continue
 		}
-		if event == nil || event.GetMessageId() == "" || len(event.GetMessageId()) > 128 ||
-			event.GetScheduleTs() <= 0 || len(event.Payload) == 0 || len(event.Payload) > 4*1024*1024 || len(event.Topic) > 255 {
-			if event == nil {
-				setError(1, "validation failed: event is nil")
-			} else {
-				setError(1, fmt.Sprintf("validation failed: msgId=%q, scheduleTs=%d, payloadLen=%d",
-					event.GetMessageId(), event.GetScheduleTs(), len(event.Payload)))
-			}
-			continue
-		}
-		if err := h.checkEventSize(ctx, event); err != nil {
-			setError(1, fmt.Sprintf("validation failed: msgId=%q: %v", event.GetMessageId(), err))
-			continue
-		}
-		if err := h.checkScheduleAhead(event.GetScheduleTs()); err != nil {
+		if err := h.validatePublishEvent(ctx, event); err != nil {
 			setError(1, fmt.Sprintf("validation failed: msgId=%q: %v", event.GetMessageId(), err))
 			continue
 		}
@@ -971,12 +591,13 @@ func (h *EventServiceHandler) PublishBatch(ctx context.Context, req *types.Publi
 			continue
 		}
 
-		partitionInternal, err := h.partitionManager.GetOrCreateInternalPartition(pid, partitionKeyOf(events[0]))
+		partitionInternal, token, err := h.partitionManager.AcquirePublish(pid, partitionKeyOf(events[0]))
 		if err != nil {
 			setError(int32(len(events)), fmt.Sprintf("get internal partition %d: %v", pid, err))
 			delete(partitionEvents, pid)
 			continue
 		}
+		defer partitionInternal.EndPublish(token)
 		if err := partitionInternal.Wal.Failure(); err != nil {
 			setError(int32(len(events)), err.Error())
 			delete(partitionEvents, pid)
@@ -1021,7 +642,7 @@ func (h *EventServiceHandler) PublishBatch(ctx context.Context, req *types.Publi
 			offsets := make([]int64, len(evts))
 			for i, e := range evts {
 				messageIDs[i] = dedup.EventKey(e)
-				offsets[i] = -1
+				offsets[i] = dedup.ClaimedOffset
 			}
 			dedupMgr := partitionInternals[pid].DedupStore
 			if dedupMgr == nil {
@@ -1092,24 +713,13 @@ func (h *EventServiceHandler) PublishBatch(ctx context.Context, req *types.Publi
 		if !allowed {
 			setError(int32(eventCount), "tenant quota exceeded")
 			for pid, events := range partitionEvents {
-				if !req.AllowDuplicate {
-					ids := make([]string, len(events))
-					for i, event := range events {
-						ids[i] = dedup.EventKey(event)
-					}
-					if err := partitionInternals[pid].DedupStore.RollbackBatch(ids); err != nil {
-						slog.Warn("dedup rollback after batch quota refusal failed", "partition", pid, "error", err)
-					}
-				}
+				rollbackPublish(partitionInternals[pid], events, !req.AllowDuplicate, nil)
 				delete(partitionEvents, pid)
 			}
 		} else {
 			for _, events := range partitionEvents {
 				for _, event := range events {
-					if event.Meta == nil {
-						event.Meta = make(map[string]string, 1)
-					}
-					event.Meta["tenant_id"] = string(tenantID)
+					tagPublishTenant(event, tenantID)
 				}
 			}
 		}
@@ -1126,7 +736,6 @@ func (h *EventServiceHandler) PublishBatch(ctx context.Context, req *types.Publi
 		go func(pid int32, logged []*types.Event) {
 			defer wg.Done()
 			partitionInternal := partitionInternals[pid]
-			defer partitionInternal.EndPublish(partitionInternal.BeginPublish())
 			err := h.ensurePublishAllowed(pid)
 			if err == nil {
 				err = h.finishPriorPublishes(partitionInternal, logged, durableRetry)
@@ -1149,144 +758,21 @@ func (h *EventServiceHandler) PublishBatch(ctx context.Context, req *types.Publi
 			defer wg.Done()
 
 			partitionInternal := partitionInternals[pid]
-			if partitionInternal == nil {
-				setError(int32(len(evts)), fmt.Sprintf("partition %d was not materialized", pid))
-				return
-			}
-			defer partitionInternal.EndPublish(partitionInternal.BeginPublish())
-
-			// rollbackDedup undoes the dedup claims for this batch when it never
-			// reached the log, so client retries are not dropped as spurious
-			// duplicates. Only meaningful when dedup actually claimed them
-			// (i.e. !req.AllowDuplicate). Once the batch is in the log a failure,
-			// the append's own included (storage.EventsAppended), leaves it held
-			// by the partition instead, for a retry to finish.
-			rollbackDedup := func() {
-				if batchReservation != nil {
-					var bytes int64
-					for _, e := range evts {
-						bytes += int64(len(e.Payload))
-					}
-					batchReservation.Refund(int64(len(evts)), bytes)
-				}
-				if req.AllowDuplicate || partitionInternal.DedupStore == nil {
-					return
-				}
-				ids := make([]string, len(evts))
-				for i, e := range evts {
-					ids[i] = dedup.EventKey(e)
-				}
-				if rbErr := partitionInternal.DedupStore.RollbackBatch(ids); rbErr != nil {
-					slog.Warn("dedup rollback after WAL append failure failed",
-						"partition", pid, "count", len(ids), "error", rbErr)
-				}
-			}
-
-			// Announced above; this is the check a leadership handoff relies on.
+			// The publish was registered before dedup. Check again after
+			// admission in case leadership is moving.
 			if err := h.ensurePublishAllowed(pid); err != nil {
-				rollbackDedup()
+				rollbackPublish(partitionInternal, evts, !req.AllowDuplicate, batchReservation)
 				setError(int32(len(evts)), err.Error())
 				return
 			}
-
-			// Batch append to WAL (single syscall for all events). When this
-			// partition is a replication leader, the append and the queueing of
-			// its sends to the followers must happen in strict offset order —
-			// each follower takes contiguous offsets. ReplicateMu serializes the
-			// two for replicated partitions only, and the waits, for this
-			// node's disk and for the followers' acknowledgements, happen after
-			// it is released and at the same time (see Publish); RF=1 /
-			// non-leader partitions (ReplLeader == nil) keep the fully
-			// pipelined fast path with no extra locking.
-			if h.partitionManager.ReplicationRequired() || partitionInternal.ReplLeader != nil {
-				partitionInternal.ReplicateMu.Lock()
-				repl := partitionInternal.ReplLeader
-				if repl == nil {
-					partitionInternal.ReplicateMu.Unlock()
-					rollbackDedup()
-					setError(int32(len(evts)), fmt.Sprintf("replication leader for partition %d is not ready", pid))
-					return
-				}
-				durable, err := partitionInternal.Wal.AppendBatchDeferred(evts)
-				if err != nil {
-					if storage.EventsAppended(err) {
-						partitionInternal.HoldUnaccepted(evts, !req.AllowDuplicate)
-					} else {
-						rollbackDedup()
-					}
-					partitionInternal.ReplicateMu.Unlock()
-					setError(int32(len(evts)), fmt.Sprintf("WAL append for partition %d: %v", pid, err))
-					return
-				}
-				// Sends are queued in log order under ReplicateMu; the waits
-				// are not, so the next publish appends meanwhile.
-				pending, replErr := repl.StartReplication(evts)
-				partitionInternal.ReplicateMu.Unlock()
-				// The batch is in the log either way; it is accepted only if it
-				// is durable here and on the required replicas.
-				if err := durable.Wait(); err != nil {
-					partitionInternal.HoldUnaccepted(evts, !req.AllowDuplicate)
-					setError(int32(len(evts)), fmt.Sprintf("WAL append for partition %d: %v", pid, err))
-					return
-				}
-				if replErr == nil {
-					replErr = pending.Wait()
-				}
-				if replErr != nil {
-					// The batch is in the local WAL but did not reach the required
-					// in-sync replicas. It stays held, unscheduled, until it has;
-					// the client's retry finishes this publish.
-					partitionInternal.HoldUnaccepted(evts, !req.AllowDuplicate)
-					setError(int32(len(evts)), fmt.Sprintf("replication for partition %d: %v", pid, replErr))
-					return
-				}
-			} else if err := partitionInternal.Wal.AppendBatch(evts); err != nil {
-				if storage.EventsAppended(err) {
-					partitionInternal.HoldUnaccepted(evts, !req.AllowDuplicate)
-				} else {
-					rollbackDedup()
-				}
-				setError(int32(len(evts)), fmt.Sprintf("WAL append for partition %d: %v", pid, err))
+			if err := h.publishNew(partitionInternal, evts, !req.AllowDuplicate, batchReservation); err != nil {
+				setError(int32(len(evts)), fmt.Sprintf("partition %d: %v", pid, err))
 				return
 			}
 
-			// Force fsync if any event in the batch requested durable acknowledgement.
-			if anyDurableAck(evts) {
-				if err := partitionInternal.Wal.Flush(); err != nil {
-					partitionInternal.HoldUnaccepted(evts, !req.AllowDuplicate)
-					setError(int32(len(evts)), fmt.Sprintf("durable fsync for partition %d: %v", pid, err))
-					return
-				}
-			}
-			acceptEarlierPublishes(partitionInternal, evts[0].Offset)
-
-			// Batch schedule all events (single lock acquisition)
-			if err := partitionInternal.Scheduler.ScheduleBatch(evts); err != nil {
-				// The events are in the WAL, but the publish is not complete until
-				// they are scheduled. Hold them so a retry schedules them, and
-				// surface the failure instead of silently reporting success.
-				slog.Warn("batch schedule partially failed", "partition", pid, "count", len(evts), "error", err)
-				partitionInternal.HoldUnaccepted(evts, !req.AllowDuplicate)
-				setError(int32(len(evts)), fmt.Sprintf("schedule batch for partition %d: %v", pid, err))
-				return
-			}
-
-			if !req.AllowDuplicate {
-				ids := make([]string, len(evts))
-				offsets := make([]int64, len(evts))
-				createdTS := make([]int64, len(evts))
-				for i, event := range evts {
-					ids[i], offsets[i], createdTS[i] = dedup.EventKey(event), event.Offset, event.CreatedTs
-				}
-				if err := partitionInternal.DedupStore.PutBatch(ids, offsets, createdTS); err != nil {
-					setError(int32(len(evts)), fmt.Sprintf("record publish completion: %v", err))
-					return
-				}
-			}
 			// Update stats
 			localPublished := int32(len(evts))
 			atomic.AddInt32(&publishedCount, localPublished)
-			metrics.AddEventsAccepted(partitionInternal.ID, len(evts))
 
 			resultMu.Lock()
 			for _, event := range evts {

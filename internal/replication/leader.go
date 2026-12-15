@@ -53,7 +53,9 @@ type Leader struct {
 	replicateTimeout  time.Duration
 	minInSyncReplicas int // minimum ISR size (including leader) required to ack a write
 	quit              chan struct{}
+	startOnce         sync.Once
 	quitOnce          sync.Once
+	workers           sync.WaitGroup // sends and maintenance that may read partition stores
 	wal               *storage.WAL
 	tlsConfig         *MTLSConfig // optional mTLS for replication connections
 
@@ -266,6 +268,10 @@ func (l *Leader) dialCredentials() (credentials.TransportCredentials, error) {
 // the follower's cluster gRPC address (where ReplicationService is served).
 func (l *Leader) AddFollower(id, address string) error {
 	l.mu.Lock()
+	if l.stopped() {
+		l.mu.Unlock()
+		return errLeaderStopped
+	}
 	if existing, ok := l.followers[id]; ok {
 		// Update the address if it changed; otherwise idempotent no-op so the
 		// cluster reconcile loop can call this repeatedly.
@@ -320,13 +326,16 @@ func (l *Leader) connectFollower(id, address string) {
 
 	l.mu.RLock()
 	f, ok := l.followers[id]
-	l.mu.RUnlock()
-	if !ok {
+	if !ok || l.stopped() || f.Address != address {
+		l.mu.RUnlock()
 		_ = conn.Close()
 		return
 	}
 
+	// A concurrent Stop or RemoveFollower must see this connection before
+	// closing the follower. Otherwise a late dial can reopen a stopped node.
 	f.mu.Lock()
+	l.mu.RUnlock()
 	if f.conn != nil {
 		_ = f.conn.Close()
 	}
@@ -411,6 +420,9 @@ type PendingReplication struct {
 // one publish per partition at a time, each paying its own fsync, the
 // network and a follower's fsync in turn.
 func (l *Leader) StartReplication(events []*types.Event) (*PendingReplication, error) {
+	if l.stopped() {
+		return nil, errLeaderStopped
+	}
 	if len(events) == 0 {
 		return &PendingReplication{settled: true}, nil
 	}
@@ -529,7 +541,7 @@ func (l *Leader) termStartAfter(last int64) (*types.Event, error) {
 // already has maxPendingSendsPerFollower batches outstanding; that follower is
 // caught up from the WAL by a later send or by the maintenance loop.
 func (l *Leader) queueSend(f *FollowerInfo, events []*types.Event, checksum uint32, results chan<- error) bool {
-	queued := l.queueFollowerWork(f, results, func() error {
+	return l.queueFollowerWork(f, events, results, func() error {
 		batch, batchChecksum := l.takeQueued(f, events, checksum)
 		if batch == nil {
 			return nil // an earlier send carried it
@@ -540,12 +552,6 @@ func (l *Leader) queueSend(f *FollowerInfo, events []*types.Event, checksum uint
 		}
 		return err
 	})
-	if queued {
-		f.mu.Lock()
-		f.queued = append(f.queued, events)
-		f.mu.Unlock()
-	}
-	return queued
 }
 
 // takeQueued returns what a send to a follower carries: its own batch and the
@@ -572,6 +578,7 @@ func (l *Leader) takeQueued(f *FollowerInfo, own []*types.Event, checksum uint32
 	// Everything before this batch has been sent: sends run in queue order.
 	for i, batch := range f.queued {
 		if &batch[0] == &own[0] {
+			clear(f.queued[:i+1])
 			f.queued = f.queued[i+1:]
 			break
 		}
@@ -624,8 +631,14 @@ func (l *Leader) logSendFailure(f *FollowerInfo, what string, err error) {
 }
 
 // queueFollowerWork runs work after everything already queued for the
-// follower, so its appends stay in offset order. results may be nil.
-func (l *Leader) queueFollowerWork(f *FollowerInfo, results chan<- error, work func() error) bool {
+// follower, so its appends stay in offset order. Maintenance passes nil
+// for both events and results.
+func (l *Leader) queueFollowerWork(f *FollowerInfo, events []*types.Event, results chan<- error, work func() error) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.stopped() {
+		return false
+	}
 	f.mu.Lock()
 	if f.pendingSends >= maxPendingSendsPerFollower {
 		f.InSync = false
@@ -633,12 +646,17 @@ func (l *Leader) queueFollowerWork(f *FollowerInfo, results chan<- error, work f
 		return false
 	}
 	f.pendingSends++
+	// Publish the batch before its goroutine can call takeQueued. Otherwise
+	// a fast send can finish first and leave its payload stuck in the queue.
+	if len(events) > 0 {
+		f.queued = append(f.queued, events)
+	}
 	prev := f.sendTail
 	done := make(chan struct{})
 	f.sendTail = done
 	f.mu.Unlock()
 
-	go func() {
+	l.workers.Go(func() {
 		if prev != nil {
 			<-prev
 		}
@@ -650,7 +668,7 @@ func (l *Leader) queueFollowerWork(f *FollowerInfo, results chan<- error, work f
 		if results != nil {
 			results <- err
 		}
-	}()
+	})
 	return true
 }
 
@@ -892,6 +910,10 @@ func (l *Leader) appendToFollower(f *FollowerInfo, events []*types.Event, checks
 	bothEmpty := matched < 0 && resp.GetLastOffset() < 0 && l.wal != nil && l.wal.GetLastOffset() < 0
 
 	f.mu.Lock()
+	if f.client != client {
+		f.mu.Unlock()
+		return fmt.Errorf("replication connection to follower %s changed during append", f.ID)
+	}
 	f.HighWatermark = min(resp.GetLastOffset(), matched)
 	f.NextOffset = next
 	f.InSync = matched >= 0 || bothEmpty
@@ -1245,7 +1267,27 @@ func (l *Leader) GetFollowerOffsets() map[string]int64 {
 
 // Start begins the leader maintenance loop (reconnecting dead follower clients).
 func (l *Leader) Start() {
-	utils.GoSafe("leader-replication", l.maintenanceLoop)
+	l.startOnce.Do(func() {
+		l.mu.RLock()
+		defer l.mu.RUnlock()
+		if !l.stopped() {
+			l.workers.Add(1)
+			utils.GoSafe("leader-replication", func() {
+				defer l.workers.Done()
+				l.maintenanceLoop()
+			})
+		}
+	})
+}
+
+// runProgress registers a reader before starting it. Stop closes the gate
+// under mu before waiting, so no new reader can start after the last exits.
+func (l *Leader) runProgress(send func()) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if !l.stopped() {
+		l.workers.Go(send)
+	}
 }
 
 func (l *Leader) maintenanceLoop() {
@@ -1309,7 +1351,7 @@ func (l *Leader) probeNewFollowers() {
 		if !unknown {
 			continue
 		}
-		l.queueFollowerWork(f, nil, func() error {
+		l.queueFollowerWork(f, nil, nil, func() error {
 			err := l.appendToFollower(f, nil, 0)
 			if err != nil {
 				l.logSendFailure(f, "Probe of", err)
@@ -1343,7 +1385,7 @@ func (l *Leader) catchUpIdleFollowers() {
 		if !behind {
 			continue
 		}
-		l.queueFollowerWork(f, nil, func() error {
+		l.queueFollowerWork(f, nil, nil, func() error {
 			f.mu.Lock()
 			next := f.NextOffset
 			f.mu.Unlock()
@@ -1387,7 +1429,7 @@ func (l *Leader) announceLogStart() {
 		if !due {
 			continue
 		}
-		l.queueFollowerWork(f, nil, func() error {
+		l.queueFollowerWork(f, nil, nil, func() error {
 			err := l.appendToFollower(f, nil, 0)
 			if err != nil {
 				l.logSendFailure(f, "Log start for", err)
@@ -1481,7 +1523,7 @@ func (l *Leader) shipConsumerProgress() {
 		f.progressSending = true
 		f.mu.Unlock()
 
-		go func(f *FollowerInfo) {
+		l.runProgress(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), l.getReplicateTimeout())
 			resp, err := client.SyncConsumerProgress(ctx, &types.ReplicationProgressRequest{
 				PartitionId:         l.partitionID,
@@ -1507,7 +1549,7 @@ func (l *Leader) shipConsumerProgress() {
 			if firstFailure {
 				log.Printf("[LEADER] Consumer progress to follower %s failed (partition %d), retrying: %v", f.ID, l.partitionID, err)
 			}
-		}(f)
+		})
 	}
 }
 
@@ -1553,23 +1595,35 @@ func dialReplica(addr string, tlsConfig *MTLSConfig) (*grpc.ClientConn, error) {
 	return conn, nil
 }
 
-// Stop stops the leader and closes all follower connections. Safe to call
-// multiple times.
-func (l *Leader) Stop() {
-	l.quitOnce.Do(func() { close(l.quit) })
+var errLeaderStopped = errors.New("replication leader stopped; retry against the partition leader")
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, f := range l.followers {
-		f.mu.Lock()
-		if f.conn != nil {
-			_ = f.conn.Close()
-			f.conn = nil
-			f.client = nil
-		}
-		f.Connected = false
-		f.mu.Unlock()
+func (l *Leader) stopped() bool {
+	select {
+	case <-l.quit:
+		return true
+	default:
+		return false
 	}
+}
+
+// Stop interrupts follower RPCs and waits until no maintenance task or send
+// can still read the partition stores. Safe to call multiple times.
+func (l *Leader) Stop() {
+	l.quitOnce.Do(func() {
+		l.mu.Lock()
+		close(l.quit)
+		for _, f := range l.followers {
+			f.mu.Lock()
+			if f.conn != nil {
+				_ = f.conn.Close()
+			}
+			f.conn, f.client = nil, nil
+			f.Connected, f.InSync = false, false
+			f.mu.Unlock()
+		}
+		l.mu.Unlock()
+		l.workers.Wait()
+	})
 }
 
 // GetStats returns leader statistics.
@@ -1581,7 +1635,7 @@ func (l *Leader) GetStats() *LeaderStats {
 		ConnectedFollowers: l.countConnectedFollowers(),
 		InSyncFollowers:    l.countInSyncFollowers(),
 		HighWatermark:      l.getHighWatermarkLocked(),
-		Epoch:              l.epoch,
+		Epoch:              l.GetEpoch(),
 	}
 }
 

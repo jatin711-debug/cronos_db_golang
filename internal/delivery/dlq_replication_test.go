@@ -79,6 +79,46 @@ func TestDeadLetterPagesIncludeEvictedEntriesAndDurableRemovals(t *testing.T) {
 	}
 }
 
+// A newly elected leader may still have the original payload and a later
+// tombstone, while the former leader has compacted both away. Interrupting
+// replication after any page must not put the removed payload back.
+func TestDeadLetterInterruptedTransferAfterCompaction(t *testing.T) {
+	source := openCompactionQueue(t, t.TempDir(), 5)
+	dir := t.TempDir()
+	target := openCompactionQueue(t, dir, 5)
+	event := makeDLQEvent(3, "removed", "orders")
+	event.Payload = make([]byte, 512<<10) // the tombstone is on another page
+	for _, q := range []*DeadLetterQueue{source, target} {
+		if err := q.Add(event, "delivery", 3, "failed", "sub"); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Remove("delivery"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := target.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	records, cursor, done, err := source.ExportPage(types.DeadLetterCursor{})
+	if err != nil || done || cursor.Position == 0 {
+		t.Fatalf("expected a partial transfer: cursor=%+v done=%v err=%v", cursor, done, err)
+	}
+	if err := target.ApplyReplica(0, records); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	target = openCompactionQueue(t, dir, 5)
+	if target.Count() != 0 {
+		t.Fatal("a page from the uncompacted replica resurrected a removed delivery")
+	}
+	records, _, done, err = source.ExportPage(cursor)
+	if err != nil || !done || len(records) != 1 || !records[0].Tombstone {
+		t.Fatalf("remaining page lost the removal: count=%d done=%v err=%v", len(records), done, err)
+	}
+}
+
 func TestDeadLetterFailedWriteIsNotVisible(t *testing.T) {
 	d, err := NewDeadLetterQueue(t.TempDir(), 2)
 	if err != nil {

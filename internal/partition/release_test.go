@@ -14,6 +14,66 @@ func loaded(pm *PartitionManager, id int32) bool {
 	return !errors.Is(err, types.ErrPartitionNotFound)
 }
 
+func TestPartitionCloseDrainsRegisteredPublishes(t *testing.T) {
+	pm := NewPartitionManager("node-1", unacceptedTestConfig(t))
+	defer pm.Close()
+	p, token, err := pm.AcquirePublish(0, "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- pm.StopPartition(0) }()
+	func() {
+		defer p.EndPublish(token)
+		waitUntil(t, "stopping admissions", func() bool {
+			pm.mu.RLock()
+			defer pm.mu.RUnlock()
+			return p.stopping
+		})
+		if another, err := pm.RegisterPublish(p); err == nil {
+			p.EndPublish(another)
+			t.Error("new registration during shutdown")
+		}
+		select {
+		case <-stopped:
+			t.Fatal("closed the partition underneath a registered publish")
+		default:
+		}
+		if err := p.Wal.AppendEvent(&types.Event{MessageId: "in-flight", Topic: "orders", Payload: []byte("p"), ScheduleTs: 1}); err != nil {
+			t.Fatalf("admitted publish could not finish: %v", err)
+		}
+	}()
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if err := pm.PromoteToLeader(0, 2); err == nil {
+		t.Fatal("closed partition was promoted")
+	}
+}
+
+func TestPartitionCloseStopsReplicationLeader(t *testing.T) {
+	pm := NewPartitionManager("node-1", replicatedTestConfig(t))
+	defer pm.Close()
+	if err := pm.CreatePartition(0, "orders"); err != nil {
+		t.Fatal(err)
+	}
+	if err := pm.PromoteToLeader(0, 1); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := pm.GetInternalPartition(0)
+	leader := p.ReplicationLeader()
+	defer leader.Stop()
+	if err := pm.AddFollower(0, "node-2", "127.0.0.1:1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := pm.StopPartition(0); err != nil {
+		t.Fatal(err)
+	}
+	if p.ReplicationLeader() != nil || leader.GetStats().ConnectedFollowers != 0 {
+		t.Fatal("closed partition retained its replication leader or connections")
+	}
+}
+
 // A node that no longer holds a partition unloads it. Data is deleted only
 // when there is none to lose; a partition with events keeps its files and
 // comes back intact when it is assigned to the node again.

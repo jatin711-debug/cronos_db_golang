@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
@@ -60,10 +61,11 @@ type DeadLetterQueue struct {
 	// cipher encrypts entries when the node encrypts at rest; nil otherwise.
 	cipher EntryCipher
 	// damage is what could not be read when the queue was opened.
-	damage  DLQDamage
-	version uint64
-	seen    map[[32]byte]struct{}
-	removed map[string]bool
+	damage     DLQDamage
+	version    atomic.Uint64 // replication reads this without waiting for compaction
+	duplicates bool          // duplicate records found on disk during recovery
+	seen       map[[32]byte]struct{}
+	removed    map[string]bool
 
 	// Background retry worker
 	retryQuit chan struct{}
@@ -273,7 +275,7 @@ func (d *DeadLetterQueue) Clear() error {
 			if err := json.Unmarshal(data, &e); err != nil {
 				return err
 			}
-			if !e.Tombstone && !d.removed[e.DeliveryID] && !d.removed[deadLetterIdentity(&e)] {
+			if !e.Tombstone && !d.isRemoved(&e) {
 				if err := d.writeTombstone(&e); err != nil {
 					return err
 				}
@@ -293,37 +295,31 @@ func (d *DeadLetterQueue) load() error {
 	if d.writer == nil {
 		return nil
 	}
-	records, damage, err := d.writer.Scan()
-	if err != nil {
-		return fmt.Errorf("scan dlq segments: %w", err)
-	}
-	d.damage = damage
-
-	// A record that passed its checksum and still cannot be decrypted means
-	// the key is wrong, which is a reason to stop. One that decrypts and is
-	// not an entry is counted with the corrupt ones.
-	decoded := make([]*DLQEntry, 0, len(records))
-	for _, record := range records {
+	// Replay as we read. The payloads of evicted entries need not remain
+	// in memory until the whole journal has been read.
+	var malformed int
+	damage, err := d.writer.scan(func(record []byte) error {
 		data, err := d.unseal(record)
 		if err != nil {
 			return err
 		}
 		entry := new(DLQEntry)
 		if err := json.Unmarshal(data, entry); err != nil {
-			d.damage.CorruptRecords++
-			continue
+			malformed++
+			return nil
 		}
-		decoded = append(decoded, entry)
-	}
-
-	for _, e := range decoded {
-		data, err := json.Marshal(e)
+		canon, err := json.Marshal(entry)
 		if err != nil {
 			return err
 		}
-		d.remember(e, sha256.Sum256(data))
+		d.remember(entry, sha256.Sum256(canon))
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("scan dlq segments: %w", err)
 	}
-
+	damage.CorruptRecords += malformed
+	d.damage = damage
 	return nil
 }
 
@@ -357,7 +353,8 @@ func (d *DeadLetterQueue) StartRetryWorker(interval time.Duration) {
 		d.mu.Unlock()
 		return // Already running
 	}
-	d.retryQuit = make(chan struct{})
+	quit := make(chan struct{})
+	d.retryQuit = quit
 	d.mu.Unlock()
 
 	utils.GoSafe("dlq-retry-worker", func() {
@@ -368,7 +365,7 @@ func (d *DeadLetterQueue) StartRetryWorker(interval time.Duration) {
 			select {
 			case <-ticker.C:
 				d.retryAll()
-			case <-d.retryQuit:
+			case <-quit:
 				return
 			}
 		}
@@ -401,45 +398,64 @@ func (d *DeadLetterQueue) retryAll() {
 	}
 }
 
-// NeedsCompaction reports whether the DLQ journal or tracking maps hold
-// tombstones or removed entries that Compact can reclaim.
+// NeedsCompaction reports reclaimable records or unfinished file cleanup.
+// Neither evictions from the bounded cache nor rotation makes records garbage.
+// A damaged journal is left untouched so its evidence stays on disk, so only
+// pending cleanup of already-superseded files remains actionable.
 func (d *DeadLetterQueue) NeedsCompaction() bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	if len(d.removed) > 0 {
-		return true
+	if d.writer == nil {
+		return false
 	}
-	if d.writer != nil && d.writer.GetSegmentCount() > 1 {
-		return true
+	if d.damage.CorruptRecords != 0 || d.damage.UnreadableBytes != 0 {
+		return len(d.removed) == 0 && !d.duplicates && d.writer.hasObsolete()
 	}
-	return len(d.seen) > len(d.entries)
+	return len(d.removed) != 0 || d.duplicates || d.writer.hasObsolete()
 }
 
-// Compact rewrites the DLQ journal to drop tombstones, removed entries, and
-// duplicate records, and rebuilds the in-memory tracking maps from only the
-// surviving live records. Callers in replicated mode should only invoke Compact
-// once all followers have acknowledged the current DLQ version.
+// Compact reclaims tombstones and duplicate records. Replicated partitions
+// use CompactIfCurrent with the version acknowledged by their followers.
 func (d *DeadLetterQueue) Compact() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	return d.compactLocked()
+}
+
+// CompactIfCurrent skips the pass if records arrived after the replication
+// check. In particular a new tombstone must survive until it too is durable
+// on every follower.
+func (d *DeadLetterQueue) CompactIfCurrent(version uint64) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.Version() != version {
+		return nil
+	}
+	return d.compactLocked()
+}
+
+func (d *DeadLetterQueue) compactLocked() error {
 	if d.writer == nil {
 		return nil
 	}
+	if len(d.removed) == 0 && !d.duplicates {
+		return d.writer.retryCleanup()
+	}
+	if d.damage.CorruptRecords != 0 || d.damage.UnreadableBytes != 0 {
+		return fmt.Errorf("refusing to compact damaged dlq journal in %s", d.dataDir)
+	}
 
 	keptSeen := make(map[[32]byte]struct{}, len(d.entries))
-	err := d.writer.compactChecked(func(raw []byte) (bool, error) {
+	committed, err := d.writer.compactChecked(func(raw []byte) (bool, error) {
 		data, err := d.unseal(raw)
 		if err != nil {
 			return false, err
 		}
 		var e DLQEntry
 		if err := json.Unmarshal(data, &e); err != nil {
-			return false, nil
+			return false, err
 		}
-		if e.Tombstone {
-			return false, nil
-		}
-		if d.removed[e.DeliveryID] || d.removed[deadLetterIdentity(&e)] {
+		if e.Tombstone || d.isRemoved(&e) {
 			return false, nil
 		}
 		canon, err := json.Marshal(&e)
@@ -453,12 +469,14 @@ func (d *DeadLetterQueue) Compact() error {
 		keptSeen[key] = struct{}{}
 		return true, nil
 	})
-	if err != nil {
-		return err
+	// A failed unlink must be reported, but a successful rename already
+	// replaced the journal. Match the state recovery will see.
+	if committed {
+		d.seen = keptSeen
+		d.removed = make(map[string]bool)
+		d.duplicates = false
 	}
-	d.seen = keptSeen
-	d.removed = make(map[string]bool)
-	return nil
+	return err
 }
 
 // Close closes the DLQ and releases file handles.

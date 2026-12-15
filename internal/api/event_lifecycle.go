@@ -59,7 +59,11 @@ func (h *EventServiceHandler) mutateEvent(ctx context.Context, req *types.EventM
 	}
 	// A mutation appends like a publish: a leadership handoff waits for it,
 	// and the writable check below comes after it is announced.
-	defer p.EndPublish(p.BeginPublish())
+	token, err := h.partitionManager.RegisterPublish(p)
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+	defer p.EndPublish(token)
 	if err = h.partitionManager.DiskAdmission(); err != nil {
 		return nil, status.Error(codes.ResourceExhausted, err.Error())
 	}

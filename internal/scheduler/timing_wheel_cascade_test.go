@@ -1,11 +1,74 @@
 package scheduler
 
 import (
+	"math"
 	"math/rand"
 	"testing"
 
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 )
+
+func TestTimingWheelFarFutureDoesNotWrap(t *testing.T) {
+	const start = 1_700_000_000_000
+	tw := NewTimingWheel(10, 100, 10, 0, start)
+	defer tw.Close()
+	for id, ts := range []int64{start + 10, start + 365*24*60*60*1000, math.MaxInt64} {
+		if err := tw.AddTimer(NewTimer(int64(id), &types.Event{ScheduleTs: ts})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := firedAt(tw, 3, 200); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("unexpected expirations: %v", got)
+	}
+	for _, id := range []int64{1, 2} {
+		if err := tw.RemoveTimer(id); err != nil {
+			t.Fatalf("lost timer %d: %v", id, err)
+		}
+	}
+}
+
+// When a batch fails, the scheduler returns every supplied timer to its pool.
+// None of those pointers may remain in the wheel.
+func TestTimingWheelFailedBatchLeavesNoTimers(t *testing.T) {
+	tw := NewTimingWheel(10, 10, 1, 0, 0)
+	defer tw.Close()
+	if err := tw.AddTimer(NewTimer(1, &types.Event{ScheduleTs: 30})); err != nil {
+		t.Fatal(err)
+	}
+	timers := []*Timer{
+		NewTimer(2, &types.Event{ScheduleTs: 30}),
+		NewTimer(3, &types.Event{ScheduleTs: 210}),
+		NewTimer(4, &types.Event{ScheduleTs: 1100}), // too far for these two levels
+	}
+	if err := tw.AddTimers(timers); err == nil {
+		t.Fatal("expected overflow limit error")
+	}
+	if got := tw.GetStats().ActiveTimers; got != 1 {
+		t.Fatalf("wheel holds %d timers after failed batch, want the original one", got)
+	}
+	if got := firedAt(tw, 3, 30); len(got) != 1 || got[1] != 3 {
+		t.Fatalf("unexpected expirations: %v", got)
+	}
+}
+
+func TestTimingWheelRemovalAfterCascadePreservesOtherTimers(t *testing.T) {
+	tw := NewTimingWheel(10, 10, 3, 0, 0)
+	defer tw.Close()
+	for id := int64(1); id <= 3; id++ {
+		if err := tw.AddTimer(NewTimer(id, &types.Event{ScheduleTs: 150})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 10 {
+		tw.Tick()
+	}
+	if err := tw.RemoveTimer(1); err != nil {
+		t.Fatal(err)
+	}
+	if got := firedAt(tw, 2, 20); len(got) != 2 || got[2] != 15 || got[3] != 15 {
+		t.Fatalf("canceling one cascaded timer changed the others: %v", got)
+	}
+}
 
 // firedAt ticks the wheel until every timer has expired, or limit ticks have
 // passed, and returns the tick at which each timer left the wheel.

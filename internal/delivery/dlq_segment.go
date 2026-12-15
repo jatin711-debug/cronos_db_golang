@@ -3,15 +3,16 @@ package delivery
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"sync"
 
+	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/utils"
 )
 
@@ -31,8 +32,11 @@ type DLQSegmentWriter struct {
 	mu         sync.Mutex
 	dataDir    string
 	activeFile *os.File
-	size       int64 // current active segment size in bytes
-	seqNum     int64 // active segment sequence number
+	size       int64        // current active segment size in bytes
+	seqNum     int64        // active segment sequence number
+	segments   []dlqSegment // the latest snapshot and subsequent appends
+	obsolete   []dlqSegment // superseded files waiting for durable cleanup
+	failure    error        // a failed write or sync must not be followed by more appends
 }
 
 // NewDLQSegmentWriter creates a writer under dataDir and opens the next segment.
@@ -45,6 +49,9 @@ func NewDLQSegmentWriter(dataDir string) (*DLQSegmentWriter, error) {
 		dataDir: dataDir,
 	}
 
+	if err := sw.discoverSegments(); err != nil {
+		return nil, err
+	}
 	if err := sw.openActiveSegment(); err != nil {
 		return nil, err
 	}
@@ -52,74 +59,81 @@ func NewDLQSegmentWriter(dataDir string) (*DLQSegmentWriter, error) {
 	return sw, nil
 }
 
-// openActiveSegment opens or creates the active segment file.
+// openActiveSegment starts a fresh file after a restart so an incomplete
+// last record can't hide subsequent writes. Reuse an empty file on an idle
+// partition, where no records have been written since the previous restart.
 func (sw *DLQSegmentWriter) openActiveSegment() error {
-	// Find the highest sequence number
-	entries, err := os.ReadDir(sw.dataDir)
-	if err != nil {
-		return fmt.Errorf("read dlq dir: %w", err)
-	}
-
-	var maxSeq int64 = -1
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".dlq") {
-			continue
+	if len(sw.segments) > 0 {
+		last := sw.segments[len(sw.segments)-1]
+		info, err := os.Stat(last.path)
+		if err != nil {
+			return err
 		}
-		seqStr := strings.TrimSuffix(entry.Name(), ".dlq")
-		if seq, err := strconv.ParseInt(seqStr, 10, 64); err == nil && seq > maxSeq {
-			maxSeq = seq
+		if info.Size() == dlqHeaderSize {
+			// An empty snapshot may have been renamed just before the last
+			// process stopped. Make its name durable before retrying cleanup.
+			if err := utils.SyncDirectory(sw.dataDir); err != nil {
+				return fmt.Errorf("sync dlq directory: %w", err)
+			}
+			return sw.openForAppend(last.path, dlqHeaderSize)
 		}
 	}
+	return sw.newSegment()
+}
 
-	sw.seqNum = maxSeq + 1
-	filename := filepath.Join(sw.dataDir, fmt.Sprintf("%020d.dlq", sw.seqNum))
-
-	file, err := os.OpenFile(filename, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+func (sw *DLQSegmentWriter) openForAppend(path string, size int64) error {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("open dlq segment: %w", err)
 	}
-
-	// Write header if new file
-	info, err := file.Stat()
-	if err != nil {
-		file.Close()
-		return fmt.Errorf("stat dlq segment: %w", err)
-	}
-
-	if info.Size() == 0 {
-		if err := sw.writeHeader(file); err != nil {
-			file.Close()
-			return fmt.Errorf("write dlq header: %w", err)
-		}
-	}
-
-	sw.activeFile = file
-	sw.size = info.Size()
-	if sw.size == 0 {
-		sw.size = dlqHeaderSize
-	}
-	if err := utils.SyncDirectory(sw.dataDir); err != nil {
-		file.Close()
-		return err
-	}
-	if err := utils.SyncDirectory(filepath.Dir(sw.dataDir)); err != nil {
-		file.Close()
-		return err
-	}
+	sw.activeFile, sw.size = f, size
 	return nil
 }
 
-// writeHeader writes the 64-byte segment header.
-func (sw *DLQSegmentWriter) writeHeader(file *os.File) error {
-	header := make([]byte, dlqHeaderSize)
-	copy(header[0:7], dlqMagic)
-	header[7] = 1 // version
-	// Bytes 8-63 reserved, zero-filled
-	// CRC32 of header at bytes 60-63 (but we'll skip for simplicity)
-	if _, err := file.Write(header); err != nil {
+func (sw *DLQSegmentWriter) nextSegment() (dlqSegment, error) {
+	if sw.seqNum == math.MaxInt64 {
+		return dlqSegment{}, fmt.Errorf("dlq sequence number exhausted")
+	}
+	seq := sw.seqNum + 1
+	path := filepath.Join(sw.dataDir, fmt.Sprintf("%020d.dlq", seq))
+	if _, err := os.Lstat(path); err == nil {
+		return dlqSegment{}, fmt.Errorf("dlq segment %d already exists", seq)
+	} else if !os.IsNotExist(err) {
+		return dlqSegment{}, err
+	}
+	return dlqSegment{path, seq}, nil
+}
+
+func (sw *DLQSegmentWriter) newSegment() error {
+	seg, err := sw.nextSegment()
+	if err != nil {
 		return err
 	}
-	return file.Sync()
+	if err := utils.AtomicWriteFile(seg.path, dlqHeader(dlqAppendVersion, 0, 0), 0600); err != nil {
+		return fmt.Errorf("create dlq segment: %w", err)
+	}
+	if err := utils.SyncDirectory(sw.dataDir); err != nil {
+		return err
+	}
+	if err := utils.SyncDirectory(filepath.Dir(sw.dataDir)); err != nil {
+		return err
+	}
+	if err := sw.openForAppend(seg.path, dlqHeaderSize); err != nil {
+		return err
+	}
+	sw.segments = append(sw.segments, seg)
+	sw.seqNum = seg.seq
+	return nil
+}
+
+func (sw *DLQSegmentWriter) writable() error {
+	if sw.failure != nil {
+		return sw.failure
+	}
+	if sw.activeFile == nil {
+		return os.ErrClosed
+	}
+	return nil
 }
 
 // WriteEntry appends a DLQ entry to the active segment.
@@ -127,10 +141,17 @@ func (sw *DLQSegmentWriter) WriteEntry(data []byte) error {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 
+	if err := sw.writable(); err != nil {
+		return err
+	}
+	if len(data) > dlqMaxRecordSize {
+		return fmt.Errorf("dlq record too large: %d bytes", len(data))
+	}
 	// Check rotation
 	if sw.size > dlqSegmentSize {
 		if err := sw.rotate(); err != nil {
-			return fmt.Errorf("rotate dlq segment: %w", err)
+			sw.failure = fmt.Errorf("rotate dlq segment: %w", err)
+			return sw.failure
 		}
 	}
 
@@ -142,10 +163,12 @@ func (sw *DLQSegmentWriter) WriteEntry(data []byte) error {
 	copy(record[8:], data)
 
 	if _, err := sw.activeFile.Write(record); err != nil {
-		return fmt.Errorf("write dlq entry: %w", err)
+		sw.failure = fmt.Errorf("write dlq entry: %w", err)
+		return sw.failure
 	}
 	if err := sw.activeFile.Sync(); err != nil {
-		return fmt.Errorf("sync dlq entry: %w", err)
+		sw.failure = fmt.Errorf("sync dlq entry: %w", err)
+		return sw.failure
 	}
 
 	sw.size += int64(len(record))
@@ -160,7 +183,8 @@ func (sw *DLQSegmentWriter) rotate() error {
 	if err := sw.activeFile.Close(); err != nil {
 		return err
 	}
-	return sw.openActiveSegment()
+	sw.activeFile = nil
+	return sw.newSegment()
 }
 
 // Close syncs and closes the active segment.
@@ -168,17 +192,16 @@ func (sw *DLQSegmentWriter) Close() error {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 
-	if sw.activeFile != nil {
-		if err := sw.activeFile.Sync(); err != nil {
-			return err
-		}
-		return sw.activeFile.Close()
+	if sw.activeFile == nil {
+		return nil
 	}
-	return nil
+	f := sw.activeFile
+	sw.activeFile = nil
+	return errors.Join(f.Sync(), f.Close())
 }
 
-// Checkpoint copies every segment file into destDir. Writes wait until the
-// copy is done, so the copy holds whole records only.
+// Checkpoint copies only the current journal, even if cleanup of superseded
+// files is still pending. Writes wait so the copy holds whole records only.
 func (sw *DLQSegmentWriter) Checkpoint(destDir string) error {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
@@ -186,19 +209,13 @@ func (sw *DLQSegmentWriter) Checkpoint(destDir string) error {
 	if err := os.MkdirAll(destDir, 0700); err != nil {
 		return fmt.Errorf("create dlq checkpoint dir: %w", err)
 	}
-	entries, err := os.ReadDir(sw.dataDir)
-	if err != nil {
-		return fmt.Errorf("read dlq dir: %w", err)
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".dlq") {
-			continue
-		}
-		if err := copyDLQSegment(filepath.Join(sw.dataDir, entry.Name()), filepath.Join(destDir, entry.Name())); err != nil {
-			return fmt.Errorf("copy dlq segment %s: %w", entry.Name(), err)
+	for _, seg := range sw.segments {
+		name := filepath.Base(seg.path)
+		if err := copyDLQSegment(seg.path, filepath.Join(destDir, name)); err != nil {
+			return fmt.Errorf("copy dlq segment %s: %w", name, err)
 		}
 	}
-	return nil
+	return utils.SyncDirectory(destDir)
 }
 
 func copyDLQSegment(src, dst string) error {
@@ -235,231 +252,165 @@ type DLQDamage struct {
 	Files []string
 }
 
-// Scan reads all valid entries from all segment files in the DLQ directory.
+// Scan returns valid records from the current journal in sequence order.
 func (sw *DLQSegmentWriter) Scan() ([][]byte, DLQDamage, error) {
-	// An entry is in its file when WriteEntry returns, so there is nothing to
-	// flush first. The lock keeps a record that is being written out of the scan.
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-
-	return scanEntries(sw.dataDir)
-}
-
-// scanEntries reads all valid entries from DLQ segment files (lock-free). A
-// file that cannot be read at all is an error, not a file to skip: silently
-// leaving it out would lose every entry in it.
-func scanEntries(dataDir string) ([][]byte, DLQDamage, error) {
-	var damage DLQDamage
-	entries, err := os.ReadDir(dataDir)
-	if err != nil {
-		return nil, damage, fmt.Errorf("read dlq dir: %w", err)
-	}
-
 	var results [][]byte
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".dlq") {
-			continue
-		}
-
-		path := filepath.Join(dataDir, entry.Name())
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return nil, damage, fmt.Errorf("read dlq segment %s: %w", entry.Name(), err)
-		}
-
-		// Skip header
-		if len(data) < dlqHeaderSize {
-			continue
-		}
-		offset := dlqHeaderSize
-		damaged := false
-
-		for offset < len(data) {
-			length := -1
-			if offset+4 <= len(data) {
-				length = int(binary.BigEndian.Uint32(data[offset : offset+4]))
-			}
-			if length < 4 || length > len(data)-offset-4 {
-				damage.UnreadableBytes += int64(len(data) - offset)
-				damaged = true
-				break
-			}
-
-			storedCRC := binary.BigEndian.Uint32(data[offset+4 : offset+8])
-			entryData := data[offset+8 : offset+4+length]
-			// Version 1 writers included four zero padding bytes in length but
-			// not in the CRC. Recover those records without accepting bad CRCs.
-			if len(entryData) >= 4 && string(entryData[len(entryData)-4:]) == "\x00\x00\x00\x00" && crc32.ChecksumIEEE(entryData[:len(entryData)-4]) == storedCRC {
-				entryData = entryData[:len(entryData)-4]
-			}
-			if crc32.ChecksumIEEE(entryData) == storedCRC {
-				results = append(results, entryData)
-			} else {
-				damage.CorruptRecords++
-				damaged = true
-			}
-
-			offset += 4 + length
-		}
-		if damaged {
-			damage.Files = append(damage.Files, entry.Name())
-		}
-	}
-
-	return results, damage, nil
-}
-
-// GetSegmentCount returns the number of segment files.
-func (sw *DLQSegmentWriter) GetSegmentCount() int {
-	entries, err := os.ReadDir(sw.dataDir)
-	if err != nil {
-		return 0
-	}
-	count := 0
-	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".dlq") {
-			count++
-		}
-	}
-	return count
-}
-
-// Compact crash-safely rewrites all segments into a single new segment with a
-// strictly higher sequence number, keeping only records for which keep returns
-// true (or all records if keep is nil). Old segments are deleted only after the
-// compacted segment is synced and renamed into place.
-func (sw *DLQSegmentWriter) Compact(keep func(data []byte) bool) error {
-	if keep == nil {
-		return sw.compactChecked(nil)
-	}
-	return sw.compactChecked(func(data []byte) (bool, error) {
-		return keep(data), nil
+	damage, err := sw.scan(func(data []byte) error {
+		results = append(results, data)
+		return nil
 	})
+	return results, damage, err
 }
 
-func (sw *DLQSegmentWriter) compactChecked(keep func(data []byte) (bool, error)) error {
+func (sw *DLQSegmentWriter) scan(visit func([]byte) error) (DLQDamage, error) {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
+	var damage DLQDamage
+	_, _, err := sw.walk(types.DeadLetterCursor{}, &damage, func(data []byte) (bool, error) {
+		return false, visit(data)
+	})
+	return damage, err
+}
 
-	if sw.activeFile != nil {
-		if err := sw.activeFile.Sync(); err != nil {
-			return fmt.Errorf("sync active dlq before compact: %w", err)
-		}
-		if err := sw.activeFile.Close(); err != nil {
-			return fmt.Errorf("close active dlq before compact: %w", err)
-		}
-		sw.activeFile = nil
+// GetSegmentCount returns the number of segments in the current journal.
+func (sw *DLQSegmentWriter) GetSegmentCount() int {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return len(sw.segments)
+}
+
+// Compact replaces the journal with the records selected by keep (all when
+// nil). The snapshot is authoritative even if cleanup subsequently fails.
+func (sw *DLQSegmentWriter) Compact(keep func(data []byte) bool) error {
+	_, err := sw.compactChecked(func(data []byte) (bool, error) {
+		return keep == nil || keep(data), nil
+	})
+	return err
+}
+
+// compactChecked reports whether the rename committed. Until then the old
+// active file stays open and usable. After the rename no write may ever go
+// to an older file, even when reopening or syncing the new one fails.
+func (sw *DLQSegmentWriter) compactChecked(keep func([]byte) (bool, error)) (bool, error) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	if err := sw.writable(); err != nil {
+		return false, err
 	}
-
-	// Remember existing segment files so only superseded files are removed
-	// after the new compacted segment is durably in place.
-	dirEntries, err := os.ReadDir(sw.dataDir)
+	next, err := sw.nextSegment()
 	if err != nil {
-		_ = sw.openActiveSegment()
-		return fmt.Errorf("read dlq dir: %w", err)
+		return false, err
 	}
-	var oldFiles []string
-	var maxSeq int64 = sw.seqNum
-	for _, entry := range dirEntries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".dlq") {
-			continue
-		}
-		oldFiles = append(oldFiles, entry.Name())
-		seqStr := strings.TrimSuffix(entry.Name(), ".dlq")
-		if seq, parseErr := strconv.ParseInt(seqStr, 10, 64); parseErr == nil && seq > maxSeq {
-			maxSeq = seq
-		}
+	if err := sw.writeSnapshot(next, keep); err != nil {
+		return false, err
 	}
 
-	// Read all entries (lock-free — we already hold sw.mu).
-	allData, _, err := scanEntries(sw.dataDir)
+	sw.obsolete = append(sw.obsolete, sw.segments...)
+	sw.segments = []dlqSegment{next}
+	sw.seqNum = next.seq
+	closeErr := sw.activeFile.Close()
+	sw.activeFile = nil
+	if err := utils.SyncDirectory(sw.dataDir); err != nil {
+		sw.failure = fmt.Errorf("sync dlq snapshot directory: %w", err)
+		return true, errors.Join(closeErr, sw.failure)
+	}
+	if err := sw.openForAppend(next.path, sw.size); err != nil {
+		sw.failure = err
+		return true, errors.Join(closeErr, err)
+	}
+	return true, errors.Join(closeErr, sw.cleanupLocked())
+}
+
+func (sw *DLQSegmentWriter) writeSnapshot(next dlqSegment, keep func([]byte) (bool, error)) error {
+	tmp := next.path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
-		_ = sw.openActiveSegment()
+		return fmt.Errorf("create dlq snapshot: %w", err)
+	}
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
+	// Fill in the header once the snapshot size is known.
+	if _, err := f.Seek(dlqHeaderSize, io.SeekStart); err != nil {
 		return err
 	}
-
-	nextSeq := maxSeq + 1
-	finalName := fmt.Sprintf("%020d.dlq", nextSeq)
-	finalPath := filepath.Join(sw.dataDir, finalName)
-	tmpPath := finalPath + ".tmp"
-
-	tmpFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	size := int64(dlqHeaderSize)
+	w := bufio.NewWriterSize(f, dlqCompactBufSize)
+	var header [8]byte
+	_, _, err = sw.walk(types.DeadLetterCursor{}, nil, func(data []byte) (bool, error) {
+		ok, err := keep(data)
+		if err != nil || !ok {
+			return false, err
+		}
+		binary.BigEndian.PutUint32(header[:4], uint32(4+len(data)))
+		binary.BigEndian.PutUint32(header[4:], crc32.ChecksumIEEE(data))
+		if _, err := w.Write(header[:]); err != nil {
+			return false, err
+		}
+		if _, err := w.Write(data); err != nil {
+			return false, err
+		}
+		size += int64(len(header) + len(data))
+		return false, nil
+	})
 	if err != nil {
-		_ = sw.openActiveSegment()
-		return fmt.Errorf("create compacted dlq temp file: %w", err)
+		return err
 	}
-
-	cleanupTmp := func(cause error) error {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		_ = sw.openActiveSegment()
-		return cause
+	if err := w.Flush(); err != nil {
+		return fmt.Errorf("flush dlq snapshot: %w", err)
 	}
-
-	if err := sw.writeHeader(tmpFile); err != nil {
-		return cleanupTmp(fmt.Errorf("write compacted dlq header: %w", err))
+	if _, err := f.WriteAt(dlqHeader(dlqSnapshotVersion, next.seq, size), 0); err != nil {
+		return fmt.Errorf("write dlq snapshot header: %w", err)
 	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync dlq snapshot: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close dlq snapshot: %w", err)
+	}
+	if err := os.Rename(tmp, next.path); err != nil {
+		return fmt.Errorf("publish dlq snapshot: %w", err)
+	}
+	f = nil
+	sw.size = size
+	return nil
+}
 
-	newSize := int64(dlqHeaderSize)
-	writer := bufio.NewWriterSize(tmpFile, dlqCompactBufSize)
-	for _, data := range allData {
-		if keep != nil {
-			ok, keepErr := keep(data)
-			if keepErr != nil {
-				return cleanupTmp(keepErr)
-			}
-			if !ok {
-				continue
-			}
+func (sw *DLQSegmentWriter) hasObsolete() bool {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return len(sw.obsolete) > 0
+}
+
+func (sw *DLQSegmentWriter) retryCleanup() error {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	if err := sw.writable(); err != nil {
+		return err
+	}
+	if len(sw.obsolete) == 0 {
+		return nil
+	}
+	return sw.cleanupLocked()
+}
+
+// cleanupLocked can retry a failed unlink without rewriting live records.
+// Remove oldest first and stop on error, preserving later tombstones for
+// older binaries that don't understand snapshot headers.
+func (sw *DLQSegmentWriter) cleanupLocked() error {
+	for _, seg := range sw.obsolete {
+		if err := os.Remove(seg.path); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove superseded dlq segment %s: %w", filepath.Base(seg.path), err)
 		}
-		length := 4 + len(data)
-		record := make([]byte, 4+length)
-		binary.BigEndian.PutUint32(record[0:4], uint32(length))
-		binary.BigEndian.PutUint32(record[4:8], crc32.ChecksumIEEE(data))
-		copy(record[8:], data)
-		if _, err := writer.Write(record); err != nil {
-			return cleanupTmp(fmt.Errorf("write compacted dlq record: %w", err))
-		}
-		newSize += int64(len(record))
 	}
-
-	if err := writer.Flush(); err != nil {
-		return cleanupTmp(fmt.Errorf("flush compacted dlq: %w", err))
-	}
-	if err := tmpFile.Sync(); err != nil {
-		return cleanupTmp(fmt.Errorf("sync compacted dlq: %w", err))
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		_ = sw.openActiveSegment()
-		return fmt.Errorf("close compacted dlq temp file: %w", err)
-	}
-
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
-		_ = sw.openActiveSegment()
-		return fmt.Errorf("rename compacted dlq: %w", err)
-	}
+	// Keep the retry pending until the removals are durable as well.
 	if err := utils.SyncDirectory(sw.dataDir); err != nil {
-		_ = sw.openActiveSegment()
-		return fmt.Errorf("sync dlq dir after rename: %w", err)
+		return fmt.Errorf("sync dlq cleanup: %w", err)
 	}
-
-	active, err := os.OpenFile(finalPath, os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		_ = sw.openActiveSegment()
-		return fmt.Errorf("reopen compacted dlq: %w", err)
-	}
-	sw.activeFile = active
-	sw.seqNum = nextSeq
-	sw.size = newSize
-
-	for _, name := range oldFiles {
-		if name == finalName {
-			continue
-		}
-		_ = os.Remove(filepath.Join(sw.dataDir, name))
-	}
-	_ = utils.SyncDirectory(sw.dataDir)
+	clear(sw.obsolete)
+	sw.obsolete = nil
 	return nil
 }

@@ -99,12 +99,12 @@ type Partition struct {
 	// deliveryQuitOnce ensures deliveryQuit is closed at most once.
 	deliveryQuitOnce sync.Once
 	// stopOnce makes stopPartition run once; stopErr is its result.
-	stopOnce sync.Once
-	stopErr  error
-	// storesMu keeps the stores of a partition open while a backup copies them:
-	// the backup holds it for reading (holdStores), and closePartition takes it
-	// for writing before it closes the first store. storesClosed, which it
-	// guards, tells a backup that began later to leave the partition out.
+	stopOnce   sync.Once
+	stopErr    error
+	stopping   bool // guarded by the manager lock, prevents new publishes and promotion
+	publishers sync.WaitGroup
+	// storesMu keeps the stores open during backup and retention. Readers use
+	// holdStores. closePartition takes it for writing before closing a store.
 	storesMu     sync.RWMutex
 	storesClosed bool
 	// replayErr holds the last WAL timer-replay error, if any.
@@ -113,9 +113,9 @@ type Partition struct {
 	// replica. Its log is pruned from the start only, by its leader, and the
 	// other replicas follow (see retention.go). Immutable.
 	replicated bool
-	// followed is true for a partition with more than one replica: its leader
-	// replicates to followers. Immutable.
-	followed bool
+	// expectedFollowers includes replicas not yet connected after promotion.
+	// Dropping removal records must wait for them too. Immutable.
+	expectedFollowers int
 	// logStartSeen is the highest log start a leader has told this replica.
 	logStartSeen atomic.Int64
 	// pruneMu lets one pruning pass run at a time. pruneWaitsAt, which it
@@ -171,6 +171,15 @@ func parseLeadershipRecord(data []byte) (leadershipRecord, error) {
 
 // IsLeader reports whether this node currently leads the partition.
 func (p *Partition) IsLeader() bool { return p.leader.Load() }
+
+// ReplicationLeader returns the current local replication leader. Readers
+// outside the manager lock must not race promotion or demotion on ReplLeader.
+func (p *Partition) ReplicationLeader() *replication.Leader {
+	if !p.IsLeader() {
+		return nil
+	}
+	return p.replQuorum.Load()
+}
 
 // Epoch returns the highest leadership epoch this replica has accepted.
 func (p *Partition) Epoch() int64 { return p.epoch.Load() }
@@ -612,24 +621,24 @@ func (pm *PartitionManager) createPartitionLocked(partitionID int32, topic strin
 
 	// Create partition
 	partition := &Partition{
-		relocationBytes: pm.config.WALRelocationBytes,
-		diskAdmission:   pm.DiskAdmission,
-		replicated:      pm.config.ClusterEnabled || pm.config.ReplicationFactor > 1,
-		followed:        pm.config.ReplicationFactor > 1,
-		pruneWaitsAt:    -1,
-		ID:              partitionID,
-		Topic:           topic,
-		DataDir:         dataDir,
-		Wal:             wal,
-		Scheduler:       sched,
-		ConsumerGroup:   consumerGroup,
-		DedupStore:      dedupManager,
-		Dispatcher:      dispatcher,
-		DLQ:             dlq,
-		Worker:          worker,
-		CreatedTS:       time.Now(),
-		UpdatedTS:       time.Now(),
-		deliveryQuit:    make(chan struct{}),
+		relocationBytes:   pm.config.WALRelocationBytes,
+		diskAdmission:     pm.DiskAdmission,
+		replicated:        pm.config.ClusterEnabled || pm.config.ReplicationFactor > 1,
+		expectedFollowers: max(0, pm.config.ReplicationFactor-1),
+		pruneWaitsAt:      -1,
+		ID:                partitionID,
+		Topic:             topic,
+		DataDir:           dataDir,
+		Wal:               wal,
+		Scheduler:         sched,
+		ConsumerGroup:     consumerGroup,
+		DedupStore:        dedupManager,
+		Dispatcher:        dispatcher,
+		DLQ:               dlq,
+		Worker:            worker,
+		CreatedTS:         time.Now(),
+		UpdatedTS:         time.Now(),
+		deliveryQuit:      make(chan struct{}),
 	}
 	// What lies below the start of the log was finished before it was removed.
 	if err = consumerGroup.SetLogStart(partitionID, wal.GetFirstOffset()); err != nil {
@@ -968,6 +977,32 @@ func (pm *PartitionManager) GetOrCreateInternalPartition(partitionID int32, topi
 	return partition, nil
 }
 
+// AcquirePublish materializes the assigned partition and registers a publish
+// before any of its stores are used. ReleasePartition checks the same counter
+// under the manager lock. The caller must pass the token to p.EndPublish.
+func (pm *PartitionManager) AcquirePublish(id int32, key string) (*Partition, PublishToken, error) {
+	p, err := pm.GetOrCreateInternalPartition(id, key)
+	if err != nil {
+		return nil, 0, err
+	}
+	token, err := pm.RegisterPublish(p)
+	if err != nil {
+		return nil, 0, err
+	}
+	return p, token, nil
+}
+
+// RegisterPublish registers an append to an existing partition, including
+// lifecycle mutations. Shutdown closes admission under this same lock.
+func (pm *PartitionManager) RegisterPublish(p *Partition) (PublishToken, error) {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	if pm.partitions[p.ID] != p || p.stopping {
+		return 0, fmt.Errorf("partition %d is stopping or was released before publish", p.ID)
+	}
+	return p.BeginPublish(), nil
+}
+
 // startPartitionLocked starts a partition (assumes lock is held)
 func (pm *PartitionManager) startPartitionLocked(partitionID int32) error {
 	partition, exists := pm.partitions[partitionID]
@@ -980,6 +1015,9 @@ func (pm *PartitionManager) startPartitionLocked(partitionID int32) error {
 
 // startPartitionInternal starts a partition's background workers
 func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
+	if partition.stopping {
+		return fmt.Errorf("partition %d is stopping", partition.ID)
+	}
 	if partition.started {
 		return nil
 	}
@@ -1354,15 +1392,32 @@ func (pm *PartitionManager) StopPartition(partitionID int32) error {
 	if err != nil {
 		return err
 	}
-	return stopPartition(partition)
+	return pm.stopPartition(partition)
 }
 
 // stopPartition stops a partition's workers and closes its stores. A partition
 // is stopped once: closing a store twice panics, and the manager keeps a
 // stopped partition listed, so a release and a shutdown can both reach it. A
 // second caller waits for the first and gets its result.
-func stopPartition(partition *Partition) error {
-	partition.stopOnce.Do(func() { partition.stopErr = closePartition(partition) })
+func (pm *PartitionManager) stopPartition(partition *Partition) error {
+	partition.stopOnce.Do(func() {
+		pm.mu.Lock()
+		partition.stopping = true
+		pm.mu.Unlock()
+		// Wait without the manager lock. An admitted publisher may still
+		// need it to check ownership or to finish another partition.
+		partition.publishers.Wait()
+		pm.mu.Lock()
+		leader := partition.ReplLeader
+		partition.leader.Store(false)
+		partition.ReplLeader = nil
+		partition.replQuorum.Store(nil)
+		pm.mu.Unlock()
+		if leader != nil {
+			leader.Stop()
+		}
+		partition.stopErr = closePartition(partition)
+	})
 	return partition.stopErr
 }
 
@@ -1491,7 +1546,7 @@ func (pm *PartitionManager) ReleasePartition(partitionID int32) error {
 	pm.mu.Unlock()
 
 	empty := partition.Wal != nil && partition.Wal.GetLastOffset() < 0
-	err := stopPartition(partition)
+	err := pm.stopPartition(partition)
 	if err == nil && empty {
 		err = os.RemoveAll(partition.DataDir)
 	}
@@ -1703,7 +1758,7 @@ func (pm *PartitionManager) PromoteToLeader(partitionID int32, epoch int64) erro
 	defer pm.mu.Unlock()
 
 	partition, exists := pm.partitions[partitionID]
-	if !exists || partition != p {
+	if !exists || partition != p || partition.stopping {
 		return fmt.Errorf("partition %d was released during promotion; retry", partitionID)
 	}
 	if epoch <= 0 {
@@ -1838,14 +1893,15 @@ func (pm *PartitionManager) AddFollower(partitionID int32, followerID string, fo
 		return fmt.Errorf("partition %d not found", partitionID)
 	}
 
-	if partition.ReplLeader == nil {
+	leader := partition.ReplicationLeader()
+	if leader == nil {
 		return fmt.Errorf("partition %d is not a leader", partitionID)
 	}
 
 	// The cluster's reconcile loop calls this every few seconds for every
 	// follower; only one that is new is worth a line in the log.
-	known := slices.Contains(partition.ReplLeader.FollowerIDs(), followerID)
-	if err := partition.ReplLeader.AddFollower(followerID, followerAddr); err != nil {
+	known := slices.Contains(leader.FollowerIDs(), followerID)
+	if err := leader.AddFollower(followerID, followerAddr); err != nil {
 		return fmt.Errorf("add follower %s: %w", followerID, err)
 	}
 
@@ -1861,14 +1917,18 @@ func (pm *PartitionManager) RetainFollowers(partitionID int32, keep []string) er
 	pm.mu.RLock()
 	partition, exists := pm.partitions[partitionID]
 	pm.mu.RUnlock()
-	if !exists || partition.ReplLeader == nil {
+	if !exists {
 		return nil
 	}
-	for _, id := range partition.ReplLeader.FollowerIDs() {
+	leader := partition.ReplicationLeader()
+	if leader == nil {
+		return nil
+	}
+	for _, id := range leader.FollowerIDs() {
 		if slices.Contains(keep, id) {
 			continue
 		}
-		if err := partition.ReplLeader.RemoveFollower(id); err != nil {
+		if err := leader.RemoveFollower(id); err != nil {
 			return fmt.Errorf("remove follower %s: %w", id, err)
 		}
 		log.Printf("[PARTITION] Follower %s removed from partition %d: it is no longer a replica", id, partitionID)
