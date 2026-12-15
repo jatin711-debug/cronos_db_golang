@@ -6,17 +6,16 @@
 
 ### Get the image
 
-The v0.14.2 image is published for Linux amd64 and arm64, as
+The v0.14.3 image is published for Linux amd64 and arm64, as
 `johnny711dock/cronos-db` on Docker Hub and `ghcr.io/jatin711-debug/cronos-db`
 on GitHub's registry; both names hold the same image, with the same digest.
-Check the [release page](https://github.com/jatin711-debug/cronos_db_golang/releases/tag/v0.14.2)
+Check the [release page](https://github.com/jatin711-debug/cronos_db_golang/releases/tag/v0.14.3)
 for publication status and image evidence:
 
 ```bash
-docker pull johnny711dock/cronos-db:0.14.2    # :latest selects the current stable release
-docker pull ghcr.io/jatin711-debug/cronos-db:0.14.2
-# The tested v0.14.2 image (linux/amd64 and linux/arm64), pinned for immutable deployments:
-docker pull johnny711dock/cronos-db@sha256:474185a6adfe3d4e9c8f51a9dc2d148881ff2be87d2064a3cae9f542c8242256
+docker pull johnny711dock/cronos-db:0.14.3    # :latest selects the current stable release
+docker pull ghcr.io/jatin711-debug/cronos-db:0.14.3
+# For immutable deployments, pin the digest in the release's IMAGE_DIGEST asset.
 ```
 
 From v0.14.0 the release workflow publishes each image itself. It carries
@@ -53,7 +52,7 @@ docker run -d \
   -p 9000:9000 \
   -p 8080:8080 \
   -v cronos-data:/data \
-  johnny711dock/cronos-db:0.14.2 \
+  johnny711dock/cronos-db:0.14.3 \
   --node-id=my-node \
   --data-dir=/data \
   --dev
@@ -97,7 +96,7 @@ docker run -d \
   -p 9000:9000 \
   -p 8080:8080 \
   -v /path/on/host:/data \
-  johnny711dock/cronos-db:0.14.2 \
+  johnny711dock/cronos-db:0.14.3 \
   --node-id=my-node \
   --data-dir=/data \
   --dev
@@ -227,7 +226,7 @@ docker run -d \
   -v cronos-node1-data:/data \
   -v /etc/cronos/certs:/certs:ro \
   --env-file /etc/cronos/secrets.env \
-  johnny711dock/cronos-db:0.14.2 \
+  johnny711dock/cronos-db:0.14.3 \
   --node-id=node1 \
   --data-dir=/data \
   --cluster \

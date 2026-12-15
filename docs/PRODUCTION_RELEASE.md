@@ -1,5 +1,30 @@
 # Production release requirements
 
+**v0.14.3 hardens DLQ compaction, publishing, scheduling, replication shutdown,
+and security**: DLQ compaction now writes crash-safe checksummed version-2
+snapshot segments outside `ReplicateMu` and retention locks after all expected
+replicas acknowledge the exact queue version; single and batch publishing share
+one durability and replication pipeline; timing-wheel wraparound, cascade
+cancellation, and orphaned cold-store hydration bugs are fixed; replication
+leaders drain in-flight workers cleanly before partition stores close; Rust
+FFI, CDC webhooks, JWT `exp` enforcement, schema caching, and per-topic rate
+limiting are hardened; and the build moves to Go 1.26.12 and
+`golang.org/x/net` v0.64.0 for `GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049`,
+`GO-2026-7039`, and `GO-2026-7037`. See the [v0.14.3 notes](RELEASE_V0.14.3.md).
+The release gates (a 24-hour soak, a soak on separate hosts, power-loss
+testing on real disks, production-sized drills) are still open.
+
+## v0.14.3 release
+
+The [v0.14.3 notes](RELEASE_V0.14.3.md) describe the changes and the tests
+that checked them. The chart and default image tag are `0.14.3`. The release
+workflow builds, scans and tests the images and publishes them to
+`ghcr.io/jatin711-debug/cronos-db` with attested provenance, an SBOM and a
+cosign signature; the same index is copied to `johnny711dock/cronos-db`.
+Publication status, checksums and the exact deployment digest are on the
+[release page](https://github.com/jatin711-debug/cronos_db_golang/releases/tag/v0.14.3).
+This release makes no new capacity claim.
+
 **v0.14.2 fixes the events delivered again when a partition's leadership
 moves**, which the v0.14.1 notes list as known limits: a node that returns
 leads again only once it holds what its consumer groups finished while it

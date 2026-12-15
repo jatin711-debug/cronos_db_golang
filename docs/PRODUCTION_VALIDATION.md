@@ -70,6 +70,24 @@ the two hours and the other two stayed flat, which only a longer run can tell
 apart from growth that levels off. The gate asks for 24 to 72 hours; this was
 two, in one data center, over SSH tunnels.
 
+## v0.14.3 — 2026-12-15
+
+CI (`production-checks`) on PR #58 (run 49528851009) passed every job: Rust
+`cargo test --locked`, `go test -race` (`CGO_ENABLED=1`), pure-Go `go test`
+(`CGO_ENABLED=0`), 5-platform release cross-builds, `fault-campaign`,
+`dashboard-and-chart`, `go-security` (`govulncheck` v1.11.0 + `cargo audit`),
+and `production-chart-startup` (Trivy image scan, `TestNetworkPartitions`,
+`TestRestartInContainersWithABacklogLargerThanTheirMemory`, and Kubernetes kind
+smoke test).
+
+Local Linux WSL runs on the same fixes additionally passed the full 20-test
+runnable acceptance suite including `TestRollingUpgradeAndRollback` against
+`v0.14.2` and `TestPowerLoss` under LazyFS in both `every_event` and `batch`
+fsync modes, and Windows `amd64` runs verified locked-file DLQ cleanup
+(`TestDLQCompactionLockedOldFile`).
+
+This does not close the gates below: every run was on one host.
+
 ## v0.14.2 — 2026-12-01
 
 The nightly workflow on the commit of the last fix (run 46621808148)
