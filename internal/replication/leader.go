@@ -66,9 +66,10 @@ type Leader struct {
 	progressPage    func(types.ProgressCursor) ([]*types.ConsumerGroupProgress, types.ProgressCursor, bool, error)
 	// progressDelta returns what changed after a version, or ok=false when
 	// only the full copy will do. Nil sends the full copy every time.
-	progressDelta     func(since uint64) (groups []*types.ConsumerGroupProgress, version uint64, ok bool)
-	deadLetterVersion func() uint64
-	deadLetterPage    func(types.DeadLetterCursor) ([]*types.DeadLetterRecord, types.DeadLetterCursor, bool, error)
+	progressDelta            func(since uint64) (groups []*types.ConsumerGroupProgress, version uint64, ok bool)
+	deadLetterVersion        func() uint64
+	deadLetterPage           func(types.DeadLetterCursor) ([]*types.DeadLetterRecord, types.DeadLetterCursor, bool, error)
+	deadLetterCompactVersion uint64
 	// quorumObserver is told, on every maintenance tick, how far the log is
 	// replicated to a quorum. Nil when nothing needs to know.
 	quorumObserver func(offset int64)
@@ -160,6 +161,7 @@ type FollowerInfo struct {
 	deadLetterActive       bool
 	deadLetterSent         uint64
 	deadLetterSentAt       time.Time
+	deadLetterCompactSent  uint64
 	// progressSentLogEnd is where this follower's log ended, as far as the
 	// leader knew, when that progress was sent. Guarded by mu.
 	progressSentLogEnd int64
@@ -348,6 +350,7 @@ func (l *Leader) connectFollower(id, address string) {
 	f.progressRoundActive = false
 	f.deadLetterActive = false
 	f.deadLetterSentAt = time.Time{}
+	f.deadLetterCompactSent = 0
 	f.mu.Unlock()
 
 	log.Printf("[LEADER] Connected to follower %s at %s (gRPC replication)", id, address)

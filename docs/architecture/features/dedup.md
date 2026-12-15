@@ -53,7 +53,7 @@ Deduplication prevents duplicate message processing while keeping publish latenc
 
 - Duplicate false positives or misses: [internal/dedup/bloom_store.go](../../../internal/dedup/bloom_store.go)
 - Persistence and TTL behavior: [internal/dedup/pebble_store.go](../../../internal/dedup/pebble_store.go)
-- Recovery: [internal/partition/manager.go](../../../internal/partition/manager.go) (`recoverDedupFromWAL`)
+- Recovery: [internal/partition/replay.go](../../../internal/partition/replay.go) (`recoverDedupFromWAL`)
 
 ## Diagrams
 

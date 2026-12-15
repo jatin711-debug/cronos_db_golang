@@ -42,7 +42,7 @@ The scheduler controls when events become deliverable, using a hot timing wheel 
 
 - Delayed or early trigger issues: [internal/scheduler/timing_wheel.go](../../../internal/scheduler/timing_wheel.go)
 - Hydration lag / recovery: [internal/scheduler/scheduler.go](../../../internal/scheduler/scheduler.go)
-- Partition WAL timer replay: [internal/partition/manager.go](../../../internal/partition/manager.go)
+- Partition WAL timer replay: [internal/partition/replay.go](../../../internal/partition/replay.go)
 
 ## Diagrams
 

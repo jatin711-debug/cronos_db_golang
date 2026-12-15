@@ -434,6 +434,17 @@ func (d *DeadLetterQueue) CompactIfCurrent(version uint64) error {
 	return d.compactLocked()
 }
 
+// RetryCleanup unlinks superseded segment files left behind by an earlier
+// committed compaction without rewriting live records or dropping tombstones.
+func (d *DeadLetterQueue) RetryCleanup() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.writer == nil || !d.writer.hasObsolete() {
+		return nil
+	}
+	return d.writer.retryCleanup()
+}
+
 func (d *DeadLetterQueue) compactLocked() error {
 	if d.writer == nil {
 		return nil
