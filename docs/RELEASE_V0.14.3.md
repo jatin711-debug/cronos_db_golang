@@ -157,6 +157,14 @@ converted at startup. Going back to v0.14.2 is the same procedure; see
   `batch` fsync modes; plus Windows `amd64` tests including
   `TestDLQCompactionLockedOldFile`.
 
+The release workflow (run 49536401680) built both images from the tag, scanned
+them, ran the network-partition and memory-limited restart tests on the amd64
+image and started the arm64 one, then published them as one index,
+`sha256:b55d217d26bff2429e8e0d32f25ebb0a3b34a6ab39ecd40e38b40e32131fa165`, with attested provenance, an SPDX SBOM and a cosign signature. The
+index was copied unchanged, signature and attestations included, to
+`johnny711dock/cronos-db:0.14.3` and `:latest`. `gh attestation verify` accepts
+its provenance and its SBOM under both names.
+
 ## Known limits
 
 Unchanged from v0.14.2, and this release makes no new capacity claim. The 1.0

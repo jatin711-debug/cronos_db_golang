@@ -23,6 +23,14 @@ workflow builds, scans and tests the images and publishes them to
 cosign signature; the same index is copied to `johnny711dock/cronos-db`.
 Publication status, checksums and the exact deployment digest are on the
 [release page](https://github.com/jatin711-debug/cronos_db_golang/releases/tag/v0.14.3).
+v0.14.3 was published on 2026-12-15; its image index is `sha256:b55d217d26bff2429e8e0d32f25ebb0a3b34a6ab39ecd40e38b40e32131fa165`
+(linux/amd64 and linux/arm64), published as `ghcr.io/jatin711-debug/cronos-db:0.14.3`
+by the release workflow and copied, with its signature and attestations, to
+`johnny711dock/cronos-db:0.14.3` and `:latest`; the release is marked latest.
+The workflow scanned both images, ran the network-partition and
+memory-limited restart tests on the amd64 image, and started the arm64 image.
+`gh attestation verify` finds its SLSA provenance and SPDX SBOM under both
+names, signed by `release.yml` at `refs/tags/v0.14.3`.
 This release makes no new capacity claim.
 
 **v0.14.2 fixes the events delivered again when a partition's leadership
