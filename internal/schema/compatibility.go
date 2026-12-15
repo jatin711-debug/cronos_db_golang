@@ -102,14 +102,60 @@ func contains(slice []string, item string) bool {
 	return false
 }
 
+// jsonSchemaType accepts either a single JSON Schema type string or a union
+// array of type strings (e.g. ["string", "null"]).
+type jsonSchemaType []string
+
+func (t *jsonSchemaType) UnmarshalJSON(data []byte) error {
+	var single string
+	if err := json.Unmarshal(data, &single); err == nil {
+		if single != "" {
+			*t = jsonSchemaType{single}
+		}
+		return nil
+	}
+	var multi []string
+	if err := json.Unmarshal(data, &multi); err == nil {
+		*t = jsonSchemaType(multi)
+		return nil
+	}
+	return fmt.Errorf("invalid JSON Schema type %s", string(data))
+}
+
+func (t jsonSchemaType) equal(other jsonSchemaType) bool {
+	if len(t) != len(other) {
+		return false
+	}
+	for _, a := range t {
+		if !contains(other, a) {
+			return false
+		}
+	}
+	return true
+}
+
 // jsonSchema is a minimal subset of JSON Schema used for compatibility checks.
 type jsonSchema struct {
-	// Type is the JSON Schema type keyword (e.g. "object", "string").
-	Type string `json:"type"`
+	// Type is the JSON Schema type keyword (e.g. "object", ["string", "null"]).
+	Type jsonSchemaType `json:"type"`
 	// Required lists property names that must be present on objects.
 	Required []string `json:"required"`
 	// Properties maps property names to nested schemas for object types.
 	Properties map[string]*jsonSchema `json:"properties"`
+}
+
+func (s *jsonSchema) UnmarshalJSON(data []byte) error {
+	var b bool
+	if err := json.Unmarshal(data, &b); err == nil {
+		return nil
+	}
+	type alias jsonSchema
+	var tmp alias
+	if err := json.Unmarshal(data, &tmp); err != nil {
+		return err
+	}
+	*s = jsonSchema(tmp)
+	return nil
 }
 
 // checkJSONCompatibility performs structural checks on JSON definitions.
@@ -126,7 +172,7 @@ func checkJSONCompatibility(oldDef, newDef string, mode CompatibilityMode) error
 }
 
 func checkJSONCompat(oldS, newS *jsonSchema, mode CompatibilityMode) error {
-	if oldS.Type != "" && newS.Type != "" && oldS.Type != newS.Type {
+	if len(oldS.Type) > 0 && len(newS.Type) > 0 && !oldS.Type.equal(newS.Type) {
 		return fmt.Errorf("cannot change JSON type from %q to %q", oldS.Type, newS.Type)
 	}
 

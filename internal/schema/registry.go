@@ -49,7 +49,7 @@ type Schema struct {
 
 	// Cached compiled representations populated at Register/Load time so hot-path
 	// Validate calls do not re-parse schema definitions on every publish.
-	parsedJSON map[string]interface{}
+	parsedJSON *compiledJSONSchema
 	parsedAvro avro.Schema
 }
 
