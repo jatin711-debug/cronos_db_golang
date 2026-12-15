@@ -414,13 +414,15 @@ retry is published as new.
   simultaneous leader and follower crash inside one flush interval can lose
   acknowledged writes; production mode refuses `periodic`.
 - **Snapshot trigger**: bulk install is invoked by
-  `PartitionManager.SyncPartitionFromLeader` (node join and router-driven
-  partition moves). The `--snapshot-catchup-threshold` flag (default
-  `10000`) is defined and exposed but is currently a **dead config key** —
-  nothing in `internal/partition`, `internal/replication`, or
-  `internal/cluster` reads it; `SyncPartitionFromLeader` installs a
-  snapshot unconditionally. Treated as a future-work knob here; flag stays
-  so configuration is forward-compatible.
+  `PartitionManager.SyncPartitionFromLeader` on node join, router-driven
+  partition moves, handoffs, and automatic lag-driven catch-up. Since v0.14.0,
+  `--snapshot-catchup-threshold` (default `10000`, `0` disables) switches a
+  follower from incremental catch-up to `InstallSnapshot` when it lacks at
+  least that many entries and at least half of the leader's retained log
+  (`ReplicationServiceHandler.Append` and the 30s fallback loop
+  `Manager.catchUpFromSnapshots` in `internal/cluster/snapshot_catchup.go`,
+  rate-limited to one copy per partition per 5 minutes and counted by
+  `cronos_replication_snapshot_catchups_total{outcome}`).
 - **Journaled swap on install**: the WAL is closed before the
   `segments.old`/`index.old` renames, staged dirs are renamed into place, and
   the old pair is kept until the new log has been loaded and verified. Every
@@ -451,23 +453,13 @@ retry is published as new.
   majority acknowledgements and excludes CDC and experimental features.
   Downgrading to a build that ignores committed requirements is unsupported.
 
-## Trigger Policy & Known Limitation
+## Trigger Policy
 
 | Path | Trigger | Code |
 |------|---------|------|
-| Bulk snapshot install (`InstallSnapshot`) | New node joins and owns partitions it does not yet have data for (wipe/bootstrap), or the router moves a partition | `Manager.JoinCluster` / router rebalance → `PartitionManager.SyncPartitionFromLeader` (unconditional) |
-| Incremental catch-up (`Sync` / `Append` loop) | A **connected** follower reports `NextOffset < nextBatchStart` during normal `Replicate`, or is found behind while idle by the maintenance loop | `Leader.catchUpFollower`, `Leader.catchUpIdleFollowers` |
-| Automatic lag-driven snapshot install | **Not implemented (documented gap).** No mid-flight loop watches lag and switches to `InstallSnapshot` when lag &gt; `--snapshot-catchup-threshold` — the flag is parsed but never read (dead config key). | See [ARCHITECTURE.md § Known Limitations](../../../ARCHITECTURE.md#known-limitations) |
-
-### Why mid-flight auto-snapshot is deferred
-
-- Incremental catch-up preserves the normal leader→follower hot path and term fencing.
-- Full snapshot is heavyweight (segment + index stream, CRC, atomic dir swap, WAL close/reload).
-- Bootstrap/join already covers the common “empty or wiped follower” case.
-
-**Operator guidance:** If a follower is hopelessly behind after network isolation, prefer
-re-provision / re-join so `SyncPartitionFromLeader` can InstallSnapshot, rather than waiting
-for unbounded incremental catch-up alone.
+| Bulk snapshot install (`InstallSnapshot`) | New node joins and owns partitions it does not yet have data for (wipe/bootstrap), router moves a partition, or RF=1 handoff | `Manager.JoinCluster` / router rebalance / handoff → `PartitionManager.SyncPartitionFromLeader` |
+| Automatic lag-driven snapshot install | Follower append handler or 30s fallback check sees lag >= `--snapshot-catchup-threshold` (default `10000`) and >= half of the leader's retained log (cooldown 5m per partition) | `ReplicationServiceHandler.Append`, `Manager.requestSnapshot`, `Manager.catchUpFromSnapshots` (`internal/cluster/snapshot_catchup.go`) |
+| Incremental catch-up (`Sync` / `Append` loop) | A **connected** follower reports `NextOffset < nextBatchStart` below the snapshot threshold, or is found behind while idle by the maintenance loop | `Leader.catchUpFollower`, `Leader.catchUpIdleFollowers` |
 
 ## Debug Pointers
 

@@ -102,9 +102,8 @@ Details and mermaid: [ARCHITECTURE.md § Known Limitations](../../ARCHITECTURE.m
 
 | Gap | What works | What does not (yet) | Primary doc |
 |-----|------------|---------------------|-------------|
-| **Lag-driven snapshot** | Bulk `InstallSnapshot` on join / `SyncPartitionFromLeader` | Mid-flight auto-snapshot; `--snapshot-catchup-threshold` is parsed but unused | [replication.md](features/replication.md) |
-| **Admin TriggerRebalance** | Automatic rebalance on membership + Raft reconcile (~5s) | On-demand `TriggerRebalance` is not implemented: the RPC returns `Unimplemented` (since v0.11.0) and the dashboard action is disabled | [cluster.md](features/cluster.md), [dashboard.md](features/dashboard.md) |
-| **Delivery redrive** | Credits, CB, DLQ, WAL redrive and replicated progress; lifecycle snapshots carry consistent recovery state | A disconnected group makes no progress; completions not yet transferred may be redelivered after failover; legacy RF=1 handoff has no atomic progress transfer | [delivery.md](features/delivery.md) |
+| **Admin TriggerRebalance** | Automatic rebalance on membership + Raft reconcile (~5s) and lag-driven snapshot catch-up (`--snapshot-catchup-threshold`, since v0.14.0) | On-demand `TriggerRebalance` is not implemented: the RPC returns `Unimplemented` (since v0.11.0) and the dashboard action is disabled | [cluster.md](features/cluster.md), [dashboard.md](features/dashboard.md) |
+| **Delivery redrive** | Credits, CB, DLQ (with leader/follower compaction), WAL redrive and replicated progress; lifecycle snapshots carry consistent recovery state | A disconnected group makes no progress; completions not yet transferred may be redelivered after failover; legacy RF=1 handoff has no atomic progress transfer | [delivery.md](features/delivery.md) |
 
 ## Start Here
 

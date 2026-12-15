@@ -31,14 +31,16 @@ Schema module provides topic schema registration and compatibility checks to red
 
 ## What JSON validation enforces
 
-`validateJSONSchema` (a deliberately small subset) enforces:
+`parseJSONSchema` pre-compiles JSON Schemas at `Register`/`Load` time (rejecting malformed keyword types, invalid regexes, negative lengths/counts, non-positive `multipleOf`, unknown type names, and external `$ref` URIs). `validateCompiledJSONSchema` decodes payloads strictly (exact `json.Number` precision, rejecting trailing tokens) and enforces the Draft-07 / Draft 2020-12 core validation keywords:
 
-- `type`, as a single string: `object`, `array`, `string`, `number`, `integer`, `boolean`, `null`. An unknown type name, or a `type` that is an array of names, is not checked.
-- `properties`, only when `type` is `object`: each property present in the payload is validated against its schema. Absent properties are not an error here.
-- `required`, only when `type` is `object`: every listed name must be present, otherwise `missing required property "<name>"`. A schema that lists `required` without `"type": "object"` does not enforce it. Presence is all that is checked; a `null` value counts as present.
-- `items`, only when `type` is `array`: every element is validated against the one `items` schema (not the tuple form).
+- **Types & values**: `type` (single string or union array: `object`, `array`, `string`, `number`, `integer`, `boolean`, `null`), `const`, `enum` (with JSON numeric equivalence, e.g. `1 == 1.0`).
+- **Strings**: `minLength`, `maxLength` (Unicode code points), and `pattern` (RE2 regex, compiled once at registration/load).
+- **Numbers**: `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` (both numeric Draft-07/2020-12 and boolean Draft-04 forms), and exact decimal `multipleOf`.
+- **Objects** (applied whenever the payload value is an object, even without an explicit `"type": "object"`): `required`, `properties`, `patternProperties`, `additionalProperties` (boolean or subschema), `minProperties`, `maxProperties`, `propertyNames`, `dependentRequired`, `dependentSchemas`, and `dependencies`.
+- **Arrays**: `items` (subschema or Draft-07 tuple array), `prefixItems`, `additionalItems`, `minItems`, `maxItems`, `uniqueItems`, `contains`, `minContains`, and `maxContains`.
+- **Combinators & references**: `allOf`, `anyOf`, `oneOf`, `not`, `if`/`then`/`else`, boolean subschemas, and local JSON Pointer `$ref` (`#`, `#/$defs/...`, `#/definitions/...`) bounded to a nesting depth of 64. External `$ref` URIs are refused to avoid network/file lookups.
 
-Not enforced and silently ignored: `enum`, `const`, `pattern`, `format`, `minimum`/`maximum`, `minLength`/`maxLength`, `minItems`/`maxItems`, `additionalProperties`, `oneOf`/`anyOf`/`allOf`, `$ref`. `required` has been enforced since v0.11.0; before that it was accepted and ignored. Avro payloads must decode against the schema. Protobuf validation covers the well-known `Timestamp`, `Duration`, `Any` and `Struct` types; any other message needs a descriptor, and the dynamic path currently returns an error unless the descriptor's file is registered in the process-wide protobuf registry, so such payloads are refused.
+Unrecognized and annotation keywords (`format`, `$schema`, `title`, `description`, `default`, etc.) are ignored. Avro payloads must decode against the schema. Protobuf validation covers the well-known `Timestamp`, `Duration`, `Any` and `Struct` types; any other message needs a descriptor, and the dynamic path currently returns an error unless the descriptor's file is registered in the process-wide protobuf registry, so such payloads are refused.
 
 ## Production Decisions
 

@@ -659,7 +659,9 @@ Defects found and fixed:
 
 - JSON schema validation ignored `required`, so `{}` was accepted by a schema that
   requires `order_id`. It is now enforced; other keywords (enum, pattern, ranges,
-  additionalProperties) are still not enforced.
+  additionalProperties) were still not enforced at that point (later implemented
+  in `internal/schema/json_schema.go` for Draft-07 / 2020-12 core keywords; `format`
+  remains annotation-only).
 - The dashboard's replication view could not show partition 0 (the HTTP API treated
   `partition_id=0` as "all partitions") and titled partition 0 "All Partitions". The
   HTTP API now treats an explicit 0 as partition 0; the RPC keeps 0 as "all".

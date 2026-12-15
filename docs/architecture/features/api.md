@@ -8,7 +8,10 @@ The API layer is the system entrypoint for all client and internal RPC traffic. 
 
 - [internal/api/grpc_server.go](../../../internal/api/grpc_server.go) — public listener on `:9000`; registers `EventService`, `PartitionService`, `ConsumerGroupService`, and **`AdminService`**; `TransactionService` only with `--experimental-features` (which requires `--dev`).
 - [internal/api/internal_grpc_server.go](../../../internal/api/internal_grpc_server.go) — dedicated internal listener (`InternalGRPCServer`, default `:7947`); registers **`ReplicationService`** and, in cluster mode, **`RaftService`**; **`CrossRegionService`** only with `--experimental-features` (`cmd/api/main.go`). Peer traffic never shares the public client port.
-- [internal/api/handlers.go](../../../internal/api/handlers.go) — `EventService` handlers (`Publish`, `PublishBatch`, `Subscribe`, `Ack`, `Replay`) with dedup claims and append-outcome reconciliation.
+- [internal/api/handlers.go](../../../internal/api/handlers.go) — `EventServiceHandler` core struct, stream adapter, auth/routing/leadership guards.
+- [internal/api/publish_handlers.go](../../../internal/api/publish_handlers.go), [publish.go](../../../internal/api/publish.go) — `Publish`, `PublishBatch`, dedup claims, append-outcome reconciliation, and durability helpers.
+- [internal/api/subscribe.go](../../../internal/api/subscribe.go) — `Subscribe`, `redriveRetained`, and `passOtherEntries`.
+- [internal/api/ack_replay.go](../../../internal/api/ack_replay.go) — `Ack` (batched credit release & completion commits) and `Replay`.
 - [internal/api/event_lifecycle.go](../../../internal/api/event_lifecycle.go) — `GetEventState`, `CancelEvent`, `RescheduleEvent`; leader routing, publish authorization and disk admission for opt-in lifecycle operations.
 - [internal/api/admin_handler.go](../../../internal/api/admin_handler.go) — operator AdminService (topology, health, lag, retention, compaction, schemas, tenants; `TriggerRebalance` returns `Unimplemented` — see Known Limitations). Every RPC requires the global policy flag `"admin": true` when auth is enabled.
 - [internal/api/web_handler.go](../../../internal/api/web_handler.go) — embedded SPA + `/api/admin/*` JSON proxy on HTTP `:8080`.
@@ -100,7 +103,9 @@ The API layer is the system entrypoint for all client and internal RPC traffic. 
 
 ## Debug Pointers
 
-- Publish and replay behavior: [internal/api/handlers.go](../../../internal/api/handlers.go)
+- Publish behavior: [internal/api/publish_handlers.go](../../../internal/api/publish_handlers.go), [internal/api/publish.go](../../../internal/api/publish.go)
+- Subscribe / redrive behavior: [internal/api/subscribe.go](../../../internal/api/subscribe.go)
+- Ack and replay behavior: [internal/api/ack_replay.go](../../../internal/api/ack_replay.go)
 - Partition admin behavior: [internal/api/partition_handler.go](../../../internal/api/partition_handler.go)
 - Service registration and middleware chain: [internal/api/grpc_server.go](../../../internal/api/grpc_server.go)
 - Rebalance `Unimplemented` response: [internal/api/admin_handler.go](../../../internal/api/admin_handler.go)
