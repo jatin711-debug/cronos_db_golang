@@ -643,9 +643,10 @@ func (h *ReplicationServiceHandler) Snapshot(req *types.ReplicationSnapshotReque
 			p.ReplicateMu.Unlock()
 		}
 	}()
-	if p.Replicated() && !p.IsLeader() {
-		return status.Errorf(codes.FailedPrecondition, "partition %d is not led by this node", req.GetPartitionId())
-	}
+	// Snapshot serves a consistent physical checkpoint under HoldStores +
+	// ReplicateMu from both leaders and followers (used by physical log
+	// verification on every replica). Epoch and rewind safety are enforced by
+	// cutEpoch + receiver fencing in SyncPartitionFromLeader / InstallSnapshot.
 	termFormat := uint32(0)
 	if p.TermStartEnabled() {
 		termFormat = logcontrol.TermStartFormat

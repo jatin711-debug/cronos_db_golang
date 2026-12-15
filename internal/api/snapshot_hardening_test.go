@@ -10,35 +10,40 @@ import (
 
 	"github.com/jatin711-debug/cronos_db_golang/internal/partition"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
-	"google.golang.org/grpc/codes"
 )
 
-// A replicated partition that does not lead must refuse Snapshot requests so a
-// follower or demoted node cannot stream a stale/divergent log as an authoritative
-// snapshot.
-func TestSnapshot_ReplicatedNonLeaderRefusesSnapshot(t *testing.T) {
-	r := newReplicaLog(t, "node-b")
-	if resp := r.send("node-a", 3, entries("a", 3, 0, 4)); !resp.GetSuccess() {
+// A follower can serve a consistent physical snapshot (stamped with its
+// cutEpoch) for log inspection, while any replica at a higher epoch refuses
+// to install that stale snapshot over its own log.
+func TestSnapshot_FollowerServesConsistentSnapshotAndHigherEpochRefusesIt(t *testing.T) {
+	follower := newReplicaLog(t, "node-b")
+	if resp := follower.send("node-a", 3, entries("a", 3, 0, 4)); !resp.GetSuccess() {
 		t.Fatalf("append setup: %s", resp.GetError())
 	}
 
 	stream := &mockReplicationSnapshotStream{ctx: context.Background()}
-	err := r.h.Snapshot(&types.ReplicationSnapshotRequest{PartitionId: 0, SupportsDeadLetters: true}, stream)
-	wantCode(t, err, codes.FailedPrecondition, "non-leader snapshot request")
-	if len(stream.chunks) != 0 {
-		t.Fatalf("non-leader sent %d snapshot chunks before refusing", len(stream.chunks))
+	if err := follower.h.Snapshot(&types.ReplicationSnapshotRequest{PartitionId: 0, SupportsDeadLetters: true}, stream); err != nil {
+		t.Fatalf("follower physical snapshot failed: %v", err)
+	}
+	if len(stream.chunks) == 0 {
+		t.Fatal("expected snapshot chunks from follower")
+	}
+	trailer := stream.chunks[len(stream.chunks)-1].GetTrailer()
+	if trailer == nil || !trailer.GetSuccess() || trailer.GetEpoch() != 3 || trailer.GetLastOffset() != 4 {
+		t.Fatalf("unexpected follower snapshot trailer: %+v", trailer)
 	}
 
-	// Promote and then demote: a demoted leader must also refuse Snapshot.
-	if err := r.pm.PromoteToLeader(0, 4); err != nil {
-		t.Fatal(err)
+	newer := newReplicaLog(t, "node-c")
+	if resp := newer.send("node-a", 5, entries("new", 5, 0, 2)); !resp.GetSuccess() {
+		t.Fatalf("newer append setup: %s", resp.GetError())
 	}
-	if err := r.pm.DemoteFromLeader(0); err != nil {
-		t.Fatal(err)
+	err := newer.pm.SyncPartitionFromLeader(0, follower.serveReplication())
+	if err == nil || !strings.Contains(err.Error(), "epoch") {
+		t.Fatalf("higher-epoch replica accepted follower's epoch-3 snapshot: %v", err)
 	}
-	stream = &mockReplicationSnapshotStream{ctx: context.Background()}
-	err = r.h.Snapshot(&types.ReplicationSnapshotRequest{PartitionId: 0, SupportsDeadLetters: true}, stream)
-	wantCode(t, err, codes.FailedPrecondition, "demoted leader snapshot request")
+	if got := len(newer.log()); got != 3 {
+		t.Fatalf("higher-epoch replica log altered: got %d entries, want 3", got)
+	}
 }
 
 // SyncPartitionFromLeader must refuse to install a snapshot over a partition
