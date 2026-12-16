@@ -945,6 +945,7 @@ func TestCheckpointStore_NoDelimiterCollisionAndConfigDefaults(t *testing.T) {
 
 func TestProducer_HalfOpenBreakerDoesNotWedgeOnNotLeaderOrCancel(t *testing.T) {
 	var mode atomic.Int32 // 0=unavailable, 1=not-leader, 2=block-until-cancel, 3=ok
+	enteredCancel := make(chan struct{}, 1)
 	partSrv := &auditDynamicPartitionServer{
 		partitions: []*types.PartitionInfo{{PartitionId: 0, LeaderId: "node1"}},
 	}
@@ -956,6 +957,10 @@ func TestProducer_HalfOpenBreakerDoesNotWedgeOnNotLeaderOrCancel(t *testing.T) {
 			case 1:
 				return nil, status.Error(codes.FailedPrecondition, "partition 0 is local but this node is not the leader")
 			case 2:
+				select {
+				case enteredCancel <- struct{}{}:
+				default:
+				}
 				<-ctx.Done()
 				return nil, ctx.Err()
 			default:
@@ -1003,7 +1008,11 @@ func TestProducer_HalfOpenBreakerDoesNotWedgeOnNotLeaderOrCancel(t *testing.T) {
 	// Wait for half-open, then hit a caller-canceled RPC: must release the probe slot.
 	time.Sleep(45 * time.Millisecond)
 	mode.Store(2)
-	cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-enteredCancel
+		cancel()
+	}()
 	_, _ = p.Send(cancelCtx, msg)
 	cancel()
 
