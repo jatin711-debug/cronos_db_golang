@@ -23,7 +23,7 @@ func TestPool_SlowAddNodeDoesNotBlockHealthyLookups(t *testing.T) {
 	})
 	healthyAddr := lis.Addr().String()
 
-	dialStarted := make(chan struct{})
+	dialStarted := make(chan struct{}, 1)
 	releaseDial := make(chan struct{})
 	dialer := func(ctx context.Context, target string) (net.Conn, error) {
 		if target != healthyAddr {
@@ -54,16 +54,19 @@ func TestPool_SlowAddNodeDoesNotBlockHealthyLookups(t *testing.T) {
 	}
 	defer pool.Close()
 
+	addCtx, addCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer addCancel()
 	addDone := make(chan error, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		addDone <- pool.AddNode(ctx, "127.0.0.1:1")
+		addDone <- pool.AddNode(addCtx, "127.0.0.1:1")
 	}()
 
 	select {
 	case <-dialStarted:
 	case <-time.After(time.Second):
+		addCancel()
+		close(releaseDial)
+		<-addDone
 		t.Fatal("slow AddNode did not reach dialer")
 	}
 
@@ -76,13 +79,19 @@ func TestPool_SlowAddNodeDoesNotBlockHealthyLookups(t *testing.T) {
 	select {
 	case err := <-lookupDone:
 		if err != nil {
+			addCancel()
+			close(releaseDial)
+			<-addDone
 			t.Fatalf("EventClient(%s) failed: %v", healthyAddr, err)
 		}
 	case <-time.After(150 * time.Millisecond):
+		addCancel()
 		close(releaseDial)
+		<-addDone
 		t.Fatal("EventClient on healthy node blocked behind slow AddNode dial")
 	}
 
+	addCancel()
 	close(releaseDial)
 	<-addDone
 }
