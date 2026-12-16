@@ -29,6 +29,8 @@ type Manager struct {
 	// (see RaftNode.MetadataCurrent); nil means always.
 	metadata           metadataProgress
 	lifecycleRequested bool
+	// onSchemaChange is told of committed schema changes (schemas.go).
+	onSchemaChange func([]TopicSchemas)
 	// reconcileCh wakes the background loop when an assignment is committed.
 	reconcileCh chan struct{}
 	// syncCh coalesces rebalance-triggered Raft metadata sync requests so
@@ -231,7 +233,14 @@ func (m *Manager) Start() error {
 		m.raft = rn
 		m.assignments = rn
 		m.metadata = rn
+		onSchemaChange := m.onSchemaChange
 		m.mu.Unlock()
+
+		// The schemas the node restored at its start are reported now, and
+		// the changes applied from here on as they come.
+		if onSchemaChange != nil {
+			rn.SetOnSchemaChange(onSchemaChange)
+		}
 
 		// React to committed assignments as they are applied instead of
 		// waiting for the next tick: a deposed leader steps down and a newly
@@ -841,7 +850,7 @@ func (m *Manager) AddNode(node *Node) error {
 	// If Raft enabled and we're leader, add to Raft cluster
 	if rn != nil && rn.IsLeader() {
 		if !m.admitsVoter(node) {
-			return fmt.Errorf("node %s does not advertise the capabilities this cluster's partitions require", node.ID)
+			return fmt.Errorf("node %s does not advertise the capabilities this cluster requires of its voters", node.ID)
 		}
 		// Add node to Raft
 		if err := rn.Join(node.ID, node.RaftAddr); err != nil {

@@ -405,26 +405,33 @@ func (n *RaftNode) GetPeers() ([]string, error) {
 
 // Apply proposes cmd to the Raft log and applies it to the FSM. Fails if not leader.
 func (n *RaftNode) Apply(cmd *Command) error {
+	_, err := n.applyIndexed(cmd)
+	return err
+}
+
+// applyIndexed is Apply that also returns the index of the entry, which a
+// node can wait to have applied.
+func (n *RaftNode) applyIndexed(cmd *Command) (uint64, error) {
 	if !n.IsLeader() {
-		return fmt.Errorf("not leader")
+		return 0, fmt.Errorf("not leader")
 	}
 
 	data, err := json.Marshal(cmd)
 	if err != nil {
-		return fmt.Errorf("marshal command: %w", err)
+		return 0, fmt.Errorf("marshal command: %w", err)
 	}
 
 	future := n.raft.Apply(data, 10*time.Second)
 	if err := future.Error(); err != nil {
-		return fmt.Errorf("apply: %w", err)
+		return 0, fmt.Errorf("apply: %w", err)
 	}
 
 	response := future.Response()
 	if err, ok := response.(error); ok {
-		return err
+		return 0, err
 	}
 
-	return nil
+	return future.Index(), nil
 }
 
 // GetState returns a deep copy of the current cluster state from the FSM.
@@ -551,6 +558,14 @@ const (
 	// error and apply nothing, which is why it is committed only when every
 	// voter advertises the capabilities (RequirePartitionCapabilities).
 	CommandTypeRequirePartition
+	// CommandTypeAppendSchemas adds schema versions to a topic, or sets its
+	// compatibility mode, if the topic is still as the proposer checked it
+	// (SchemaAppend). Builds before it answer it with an error, which is
+	// why it is committed only when every voter advertises
+	// CapabilitySchemaRegistry (SchemaWritesAllowed).
+	CommandTypeAppendSchemas
+	// CommandTypeSetSchemaCompatibility sets a topic's compatibility mode.
+	CommandTypeSetSchemaCompatibility
 )
 
 // ClusterFSM implements raft.FSM for durable cluster metadata (nodes and partitions).
@@ -563,6 +578,37 @@ type ClusterFSM struct {
 	// onNodeRemoved is called, on a goroutine of its own, after the removal of
 	// a node is applied.
 	onNodeRemoved func(nodeID string)
+
+	// schemas holds every topic's committed schemas (schemas.go), guarded by
+	// mu. onSchemaChange is told of their changes, one report at a time and
+	// in the order they are applied: notifyMu, taken before mu, orders them.
+	schemas        map[string]*TopicSchemas
+	notifyMu       sync.Mutex
+	onSchemaChange func([]TopicSchemas)
+	// appliedIndex records the highest Raft log index whose Apply (including
+	// onSchemaChange) or Restore has finished executing on this FSM. Unlike
+	// hashicorp/raft's Raft.AppliedIndex, which advances as soon as entries
+	// are dispatched to the FSM channel, this guarantees readers and
+	// WaitSchemaApplied observe the finished state.
+	appliedIndex atomic.Uint64
+}
+
+// AppliedIndex returns the highest Raft log index that has finished applying
+// to this FSM (including notifying schema listeners).
+func (f *ClusterFSM) AppliedIndex() uint64 {
+	return f.appliedIndex.Load()
+}
+
+func (f *ClusterFSM) advanceApplied(index uint64) {
+	for {
+		cur := f.appliedIndex.Load()
+		if index <= cur {
+			return
+		}
+		if f.appliedIndex.CompareAndSwap(cur, index) {
+			return
+		}
+	}
 }
 
 // SetOnNodeRemoved registers what is to happen on this node when a node is
@@ -618,10 +664,21 @@ func NewClusterFSM() *ClusterFSM {
 
 // Apply decodes and applies a Raft log entry to the in-memory cluster state.
 func (f *ClusterFSM) Apply(l *raft.Log) interface{} {
+	defer func() {
+		if l != nil && l.Index > 0 {
+			f.advanceApplied(l.Index)
+		}
+	}()
 	var cmd Command
 	if err := json.Unmarshal(l.Data, &cmd); err != nil {
 		log.Printf("[FSM] Failed to unmarshal command: %v", err)
 		return err
+	}
+
+	switch cmd.Type {
+	case CommandTypeAppendSchemas, CommandTypeSetSchemaCompatibility:
+		// These report their result to a listener outside mu.
+		return f.applySchemaCommand(cmd)
 	}
 
 	f.mu.Lock()
@@ -792,7 +849,11 @@ func (f *ClusterFSM) Snapshot() (raft.FSMSnapshot, error) {
 	defer f.mu.RUnlock()
 
 	// Deep copy state
-	data, err := json.Marshal(f.state)
+	data, err := json.Marshal(snapshotState{
+		ClusterState: f.state,
+		Schemas:      f.schemas,
+		AppliedIndex: f.appliedIndex.Load(),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -810,7 +871,8 @@ func (f *ClusterFSM) Restore(rc io.ReadCloser) error {
 	}
 
 	var state ClusterState
-	if err := json.Unmarshal(data, &state); err != nil {
+	snap := snapshotState{ClusterState: &state}
+	if err := json.Unmarshal(data, &snap); err != nil {
 		return err
 	}
 	if state.Nodes == nil {
@@ -819,11 +881,21 @@ func (f *ClusterFSM) Restore(rc io.ReadCloser) error {
 	if state.Partitions == nil {
 		state.Partitions = make(map[int32]*PartitionInfo)
 	}
+	// A snapshot from a build that kept no schemas has none.
+	schemas := make(map[string]*TopicSchemas, len(snap.Schemas))
+	for topic, t := range snap.Schemas {
+		if t != nil {
+			t.Topic = topic
+			schemas[topic] = t
+		}
+	}
 
 	// A snapshot replaces the entries it covers, and with them what applying
 	// them would have set off on this node: a running node that fell behind
-	// and is sent one learns of new assignments and of nodes removed meanwhile
-	// only here.
+	// and is sent one learns of new assignments, schemas and of nodes removed
+	// meanwhile only here.
+	f.notifyMu.Lock()
+	defer f.notifyMu.Unlock()
 	f.mu.Lock()
 	var removed []string
 	for id := range f.state.Nodes {
@@ -832,11 +904,19 @@ func (f *ClusterFSM) Restore(rc io.ReadCloser) error {
 		}
 	}
 	f.state = &state
-	onPartitionChange, onNodeRemoved := f.onPartitionChange, f.onNodeRemoved
+	f.schemas = schemas
+	onPartitionChange, onNodeRemoved, onSchemaChange := f.onPartitionChange, f.onNodeRemoved, f.onSchemaChange
 	nodes, partitions := len(state.Nodes), len(state.Partitions)
+	topics := f.schemaTopicsLocked()
 	f.mu.Unlock()
 
-	log.Printf("[FSM] Restored from snapshot: %d nodes, %d partitions", nodes, partitions)
+	log.Printf("[FSM] Restored from snapshot: %d nodes, %d partitions, schemas of %d topics", nodes, partitions, len(topics))
+	if onSchemaChange != nil && len(topics) > 0 {
+		onSchemaChange(topics)
+	}
+	if snap.AppliedIndex > 0 {
+		f.advanceApplied(snap.AppliedIndex)
+	}
 	if onNodeRemoved != nil {
 		for _, id := range removed {
 			go onNodeRemoved(id)

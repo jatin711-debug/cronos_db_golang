@@ -584,19 +584,22 @@ stateDiagram-v2
 
 ### 6.16 Schema Registry and Compatibility
 
-- Purpose: prevent unsafe payload evolution on topic contracts.
+- Purpose: prevent unsafe payload evolution on topic contracts with cluster-wide consistency.
 - Key files:
-  - `internal/schema/registry.go`
+  - `internal/schema/registry.go`, `replicated.go`, `ops.go`
   - `internal/schema/compatibility.go`
   - `internal/schema/avro.go`
   - `internal/schema/protobuf.go`
-  - `internal/schema/json_schema.go`
+  - `internal/schema/json_schema.go`, `legacy_json_schema.go`
+  - `internal/cluster/schemas.go` (Raft FSM schema commands, snapshots, `schema-registry/1` capability gate)
+  - `internal/api/cluster_schemas.go`, `raft_server.go` (leader proposal, follower forwarding via `RaftService.ProposeSchema`, local-file import)
 - Main flow:
-  - Register schema version per topic.
-  - Validate new versions against compatibility mode.
-  - Publish path can enforce schema checks before storage. JSON schemas enforce `required` (a payload without a listed property is refused); `enum`, `pattern`, ranges and `additionalProperties` are not enforced.
+  - Register schema version or update compatibility mode per topic via HTTP admin API (`POST /api/admin/schemas`, `PUT /api/admin/schema/compatibility`) or `cronos-admin schema register`.
+  - In cluster mode, followers forward changes to the Raft leader over internal mTLS gRPC; the leader validates compatibility against the current FSM state, commits via optimistic concurrency control (`BaseVersion`/`BaseHash`/`BaseCompatibility`), and every node applies and mirrors to `<data-dir>/schemas` + `compatibility-modes`.
+  - Publish path enforces the latest registered schema before storage (full Draft-07 / Draft 2020-12 JSON Schema core validation, Avro decoding, Protobuf validation; pre-v0.15.0 non-compiling JSON files fall back to legacy checks with a warning).
 - Reliability decisions:
-  - Type-aware validators and compatibility modes reduce deployment breakage.
+  - `schema-registry/1` capability gate prevents committing schema Raft entries until every voter supports them and restricts voter admission once schemas exist.
+  - Background local-file importer reconciles pre-existing per-node schema directories on upgrade, setting conflicting local files aside as `*.conflict`.
 
 ### 6.17 Compliance, Retention, and Data Governance
 

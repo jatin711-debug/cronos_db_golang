@@ -371,7 +371,7 @@ func run() int {
 		if cdcManager.HasSinks() || cfg.ExperimentalFeatures || cfg.ReplicationFactor < 2 || cfg.MinInSyncReplicas < cfg.ReplicationFactor/2+1 {
 			// These nodes cannot host version 1 lifecycle data. Placement and
 			// activation must see that restriction through membership too.
-			clusterConfig.Capabilities = []string{cluster.CapabilityLifecycleRecords, cluster.CapabilityTermStart}
+			clusterConfig.Capabilities = []string{cluster.CapabilityLifecycleRecords, cluster.CapabilityTermStart, cluster.CapabilitySchemaRegistry}
 		}
 
 		if cfg.ReplicationTLSEnabled {
@@ -411,6 +411,10 @@ func run() int {
 		// was put in place only afterwards.
 		pm.SetLifecycleRequirement(clusterMgr.PartitionRequiresLifecycle)
 		pm.SetTermStartRequirement(clusterMgr.PartitionRequiresTermStart)
+		// The schema registry is a copy of the schemas the cluster metadata
+		// log holds. Set before the start, so that it holds those the node
+		// restores from its last snapshot before it serves any publish.
+		clusterMgr.SetOnSchemaChange(api.SchemaChangeListener(schemaRegistry))
 		if err := clusterMgr.Start(); err != nil {
 			slog.Error("Failed to start cluster manager", "error", err)
 			os.Exit(1)
@@ -597,8 +601,18 @@ func run() int {
 	if cfg.ExperimentalFeatures {
 		internalServer.RegisterCrossRegionServer(crossRegionServer)
 	}
+	// In a cluster that runs Raft, schema changes are committed to the
+	// cluster metadata log, which every node's registry copies. Other nodes
+	// pass theirs on to the Raft leader over the internal listener.
+	var clusterSchemas *api.ClusterSchemas
+	if clusterMgr != nil && clusterMgr.ReplicatesSchemas() {
+		clusterSchemas = api.NewClusterSchemas(clusterMgr, schemaRegistry, cfg.NodeID)
+	}
 	if clusterMgr != nil {
 		raftServer := api.NewRaftServiceHandler(clusterMgr, cfg.NodeID)
+		if clusterSchemas != nil {
+			raftServer.SetSchemas(clusterSchemas)
+		}
 		internalServer.RegisterRaftServer(raftServer)
 	}
 
@@ -608,6 +622,9 @@ func run() int {
 	// disabled (--dev), in which case the handler treats admin RPCs as
 	// permitted (mirroring the rest of the auth interceptor behavior).
 	adminHandler := api.NewAdminServiceHandler(pm, clusterMgr, authConfig, cfg.NodeID, cfg.DataDir, schemaRegistry, tenantAccountant)
+	if clusterSchemas != nil {
+		adminHandler.SetSchemaWriter(clusterSchemas)
+	}
 
 	// Register services
 	grpcServer.RegisterServices(eventHandler, consumerHandler, partitionHandler, adminHandler)
@@ -722,6 +739,12 @@ func run() int {
 	// Setup signal handling for graceful shutdown
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	// Schemas this node held in its own files, as every node did before
+	// schemas were replicated, are imported into the cluster's.
+	if clusterSchemas != nil {
+		clusterSchemas.Start(ctx)
+	}
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)

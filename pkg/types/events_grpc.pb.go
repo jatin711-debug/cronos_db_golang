@@ -1352,9 +1352,10 @@ var ReplicationService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	RaftService_Join_FullMethodName   = "/cronos_db.RaftService/Join"
-	RaftService_Leave_FullMethodName  = "/cronos_db.RaftService/Leave"
-	RaftService_Status_FullMethodName = "/cronos_db.RaftService/Status"
+	RaftService_Join_FullMethodName          = "/cronos_db.RaftService/Join"
+	RaftService_Leave_FullMethodName         = "/cronos_db.RaftService/Leave"
+	RaftService_Status_FullMethodName        = "/cronos_db.RaftService/Status"
+	RaftService_ProposeSchema_FullMethodName = "/cronos_db.RaftService/ProposeSchema"
 )
 
 // RaftServiceClient is the client API for RaftService service.
@@ -1367,6 +1368,8 @@ type RaftServiceClient interface {
 	Leave(ctx context.Context, in *RaftLeaveRequest, opts ...grpc.CallOption) (*RaftLeaveResponse, error)
 	// Internal: Get raft status
 	Status(ctx context.Context, in *RaftStatusRequest, opts ...grpc.CallOption) (*RaftStatusResponse, error)
+	// Internal: Commit a topic schema change; only the Raft leader does.
+	ProposeSchema(ctx context.Context, in *RaftSchemaRequest, opts ...grpc.CallOption) (*RaftSchemaResponse, error)
 }
 
 type raftServiceClient struct {
@@ -1407,6 +1410,16 @@ func (c *raftServiceClient) Status(ctx context.Context, in *RaftStatusRequest, o
 	return out, nil
 }
 
+func (c *raftServiceClient) ProposeSchema(ctx context.Context, in *RaftSchemaRequest, opts ...grpc.CallOption) (*RaftSchemaResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RaftSchemaResponse)
+	err := c.cc.Invoke(ctx, RaftService_ProposeSchema_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // RaftServiceServer is the server API for RaftService service.
 // All implementations must embed UnimplementedRaftServiceServer
 // for forward compatibility.
@@ -1417,6 +1430,8 @@ type RaftServiceServer interface {
 	Leave(context.Context, *RaftLeaveRequest) (*RaftLeaveResponse, error)
 	// Internal: Get raft status
 	Status(context.Context, *RaftStatusRequest) (*RaftStatusResponse, error)
+	// Internal: Commit a topic schema change; only the Raft leader does.
+	ProposeSchema(context.Context, *RaftSchemaRequest) (*RaftSchemaResponse, error)
 	mustEmbedUnimplementedRaftServiceServer()
 }
 
@@ -1435,6 +1450,9 @@ func (UnimplementedRaftServiceServer) Leave(context.Context, *RaftLeaveRequest) 
 }
 func (UnimplementedRaftServiceServer) Status(context.Context, *RaftStatusRequest) (*RaftStatusResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Status not implemented")
+}
+func (UnimplementedRaftServiceServer) ProposeSchema(context.Context, *RaftSchemaRequest) (*RaftSchemaResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ProposeSchema not implemented")
 }
 func (UnimplementedRaftServiceServer) mustEmbedUnimplementedRaftServiceServer() {}
 func (UnimplementedRaftServiceServer) testEmbeddedByValue()                     {}
@@ -1511,6 +1529,24 @@ func _RaftService_Status_Handler(srv interface{}, ctx context.Context, dec func(
 	return interceptor(ctx, in, info, handler)
 }
 
+func _RaftService_ProposeSchema_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RaftSchemaRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RaftServiceServer).ProposeSchema(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RaftService_ProposeSchema_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RaftServiceServer).ProposeSchema(ctx, req.(*RaftSchemaRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // RaftService_ServiceDesc is the grpc.ServiceDesc for RaftService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -1529,6 +1565,10 @@ var RaftService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Status",
 			Handler:    _RaftService_Status_Handler,
+		},
+		{
+			MethodName: "ProposeSchema",
+			Handler:    _RaftService_ProposeSchema_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
