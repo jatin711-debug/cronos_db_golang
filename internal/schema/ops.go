@@ -105,10 +105,7 @@ func ValidatePayload(schemaType Type, definition string, payload []byte) error {
 func (r *Registry) Compatibility(topic string) CompatibilityMode {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if mode := r.compatModes[topic]; mode != "" {
-		return mode
-	}
-	return CompatBackward
+	return r.modeLocked(topic)
 }
 
 // ValidateRegistration performs a dry-run check of registering definition for
@@ -129,13 +126,10 @@ func (r *Registry) ValidateRegistration(topic string, schemaType Type, definitio
 		return nil
 	}
 	r.mu.RLock()
-	versions := r.schemas[topic]
+	versions := r.versionsLocked(topic)
 	effectiveMode := mode
 	if effectiveMode == "" {
-		effectiveMode = r.compatModes[topic]
-	}
-	if effectiveMode == "" {
-		effectiveMode = CompatBackward
+		effectiveMode = r.modeLocked(topic)
 	}
 	var last Schema
 	hasLast := len(versions) > 0

@@ -620,9 +620,12 @@ Short notes on the parts that surround the data path.
   file is listed with its size and CRC, and `cronos-admin restore` verifies
   all of them before touching an empty data directory. A backup never contains
   the encryption key, only a value that identifies it.
-- **Schema registry** ([`internal/schema`](../../internal/schema/registry.go)).
+- **Schema registry** ([`internal/schema`](../../internal/schema/registry.go),
+  [`internal/cluster/schemas.go`](../../internal/cluster/schemas.go)).
   Topics can require Avro, Protobuf or JSON Schema payloads with compatibility
-  rules, so a producer cannot publish what consumers cannot read.
+  rules, replicated across the cluster via the Raft metadata log and mirrored to
+  `<data-dir>/schemas` on every node, so a producer cannot publish what
+  consumers cannot read.
 - **Tenants and overload** ([`internal/tenant`](../../internal/tenant/tenant.go),
   [`backpressure.go`](../../internal/partition/backpressure.go)). Token buckets
   per topic, per-partition admission control and a process memory guard. An

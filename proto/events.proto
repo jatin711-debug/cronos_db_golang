@@ -794,6 +794,67 @@ message RaftStatusResponse {
   int64 last_applied = 6;
 }
 
+// What a node asks of the Raft leader, which commits topic schemas to the
+// cluster metadata log.
+enum RaftSchemaOperation {
+  RAFT_SCHEMA_OPERATION_UNSPECIFIED = 0;
+  // Register definition as the topic's next version, checked for
+  // compatibility under compatibility_mode, or the topic's mode when empty;
+  // a non-empty compatibility_mode also becomes the topic's mode.
+  RAFT_SCHEMA_OPERATION_REGISTER = 1;
+  // Set the topic's compatibility mode.
+  RAFT_SCHEMA_OPERATION_SET_COMPATIBILITY = 2;
+  // Import versions and a compatibility mode the asking node held on its own,
+  // as every node did before schemas were replicated.
+  RAFT_SCHEMA_OPERATION_IMPORT = 3;
+}
+
+message RaftSchemaVersion {
+  int32 version = 1;
+  string schema_type = 2;
+  string definition = 3;
+  // Protobuf: the FileDescriptorProto bytes the definition names a message of.
+  bytes file_descriptor = 4;
+}
+
+message RaftSchemaRequest {
+  RaftSchemaOperation operation = 1;
+  string topic = 2;
+  // REGISTER: the definition to register.
+  string schema_type = 3;
+  string definition = 4;
+  bytes file_descriptor = 5;
+  string compatibility_mode = 6;
+  // IMPORT: the asking node's versions of the topic, ascending.
+  repeated RaftSchemaVersion versions = 7;
+  // The node that asks, for the leader's log.
+  string from_node_id = 8;
+}
+
+// How an import went.
+enum RaftSchemaImportResult {
+  RAFT_SCHEMA_IMPORT_RESULT_UNSPECIFIED = 0;
+  // The cluster held the versions and mode already.
+  RAFT_SCHEMA_IMPORT_RESULT_PRESENT = 1;
+  // The cluster now holds them.
+  RAFT_SCHEMA_IMPORT_RESULT_IMPORTED = 2;
+  // The cluster holds other versions of the topic; it keeps its own.
+  RAFT_SCHEMA_IMPORT_RESULT_CONFLICT = 3;
+}
+
+message RaftSchemaResponse {
+  // REGISTER: the version registered, or the latest when it was unchanged.
+  int32 version = 1;
+  // The topic's compatibility mode in force.
+  string compatibility_mode = 2;
+  // The index of the entry that committed the change, which the asking node
+  // waits to have applied before it answers; 0 when nothing was committed.
+  uint64 applied_index = 3;
+  RaftSchemaImportResult import_result = 4;
+  // IMPORT with result CONFLICT: the first version the histories differ at.
+  int32 conflict_version = 5;
+}
+
 // ============================================================================
 // Service Definitions
 // ============================================================================
@@ -891,6 +952,9 @@ service RaftService {
 
   // Internal: Get raft status
   rpc Status(RaftStatusRequest) returns (RaftStatusResponse);
+
+  // Internal: Commit a topic schema change; only the Raft leader does.
+  rpc ProposeSchema(RaftSchemaRequest) returns (RaftSchemaResponse);
 }
 
 // CrossRegionService handles async replication between geographic regions.

@@ -70,6 +70,21 @@ the two hours and the other two stayed flat, which only a longer run can tell
 apart from growth that levels off. The gate asks for 24 to 72 hours; this was
 two, in one data center, over SSH tunnels.
 
+## v1.0.0-rc.1 — 2026-12-16
+
+CI (`production-checks`) on PR #68 (run 49855360888 on `df870b0`) passed all 6
+jobs (`go`, `fault-campaign` including Raft-replicated schema registration,
+follower forwarding, restart, and zero-conflict verification,
+`dashboard-and-chart`, `go-security`, `production-chart-startup`, and
+`GitGuardian`). Nightly CI (`nightly-acceptance`, run 49819959914 on `v0.16.0`
+`50eb58a`) passed all 5 active jobs (`power-loss`, `upgrade`, `containers`,
+`processes`, `remote-soak`).
+
+Local Linux WSL (`-race`, Rust cgo, `CGO_ENABLED=0`, acceptance) and Windows
+`amd64` (`CGO_ENABLED=0`, acceptance) runs also passed on the Raft-replicated
+schema changes. Multi-host 24–72 hour soak and real-disk power-cut gates remain
+open before `v1.0.0`.
+
 ## v0.16.0 — 2026-12-16
 
 CI (`production-checks`) on PR #66 (run 49779139519 on `a4bc82c`) passed all 6

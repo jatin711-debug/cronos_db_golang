@@ -1,21 +1,31 @@
 // Package schema implements a durable topic schema registry with versioning,
 // compatibility checks, and payload validation for JSON, Avro, and Protobuf.
 //
-// Schemas are persisted under <dataDir>/schemas as one JSON file per version.
-// Validate enforces the latest registered schema when present; topics with no
-// schema allow all payloads.
+// Schemas are persisted under <dataDir>/schemas as one JSON file per version,
+// and compatibility modes in <dataDir>/schemas/compatibility-modes. Validate
+// enforces the latest registered schema when present; topics with no schema
+// allow all payloads.
+//
+// In a cluster the registry is a copy of the schemas the cluster metadata log
+// holds (ApplyReplicated), which take precedence over the node's own files,
+// and the files mirror them. Schemas a node holds only in its own files, as
+// every node did before schemas were replicated, stay enforced on that node
+// until they are imported into the cluster (LocalTopics).
 package schema
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/iskorotkov/avro/v2"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/utils"
@@ -58,6 +68,10 @@ type Schema struct {
 	legacyJSON map[string]any
 }
 
+// ValidateTopic checks that topic can name a schema: it is not empty, not
+// longer than 255 characters, and holds no path separators.
+func ValidateTopic(topic string) error { return validateSchemaTopic(topic) }
+
 func validateSchemaTopic(topic string) error {
 	if topic == "" || strings.TrimSpace(topic) == "" {
 		return fmt.Errorf("topic is required")
@@ -69,6 +83,17 @@ func validateSchemaTopic(topic string) error {
 		return fmt.Errorf("invalid topic name %q", topic)
 	}
 	return nil
+}
+
+// HashOf returns the content hash a schema version records: FNV-64a of the
+// definition and the descriptor, if any.
+func HashOf(definition string, descriptor []byte) uint64 {
+	h := fnv.New64a()
+	h.Write([]byte(definition))
+	if len(descriptor) > 0 {
+		h.Write(descriptor)
+	}
+	return h.Sum64()
 }
 
 func compileSchema(s *Schema) error {
@@ -92,6 +117,68 @@ func compileSchema(s *Schema) error {
 	return nil
 }
 
+// compileStored compiles a definition that was accepted before: one stored on
+// disk, or committed by the cluster. A JSON definition that full validation
+// cannot compile falls back to the subset enforced before v0.15.0 (see
+// legacy_json_schema.go). source names where it came from, for the warning.
+func compileStored(s *Schema, source string) error {
+	err := compileSchema(s)
+	if err == nil {
+		return nil
+	}
+	if s.Type != TypeJSON {
+		return err
+	}
+	legacy, legacyErr := parseLegacyJSONSchema(s.Definition)
+	if legacyErr != nil {
+		return err
+	}
+	s.legacyJSON = legacy
+	slog.Warn("stored JSON schema does not compile under full JSON Schema validation; "+
+		"enforcing only type, properties, required and items for it as before v0.15.0. "+
+		"Correct the definition or add a corrected version to enable full validation",
+		"topic", s.Topic, "version", s.Version, "source", source, "error", err)
+	return nil
+}
+
+// PrepareNext checks a definition proposed for topic, whose latest version is
+// latest (nil when it has none), under compatibility mode, and returns the
+// version to register: compiled, hashed and numbered after latest. When the
+// definition is latest's, unchanged is set and latest is returned instead.
+func PrepareNext(latest *Schema, mode CompatibilityMode, topic string, schemaType Type, definition string, descriptor []byte) (next Schema, unchanged bool, err error) {
+	if err := validateSchemaTopic(topic); err != nil {
+		return Schema{}, false, err
+	}
+	hash := HashOf(definition, descriptor)
+	if latest != nil && latest.Hash == hash {
+		return *latest, true, nil // Idempotent
+	}
+	newVersion := 1
+	if latest != nil {
+		if mode == "" {
+			mode = CompatBackward
+		}
+		if mode != CompatNone {
+			if err := checkCompatibility(*latest, Schema{Topic: topic, Type: schemaType, Definition: definition, Descriptor: descriptor}, mode); err != nil {
+				return Schema{}, false, fmt.Errorf("incompatible schema: %w", err)
+			}
+		}
+		newVersion = latest.Version + 1
+	}
+	next = Schema{
+		Topic:      topic,
+		Version:    newVersion,
+		Type:       schemaType,
+		Definition: definition,
+		Hash:       hash,
+		Descriptor: descriptor,
+	}
+	if err := compileSchema(&next); err != nil {
+		return Schema{}, false, err
+	}
+	return next, false, nil
+}
+
 // CompatibilityMode defines schema evolution policy when registering a new version.
 type CompatibilityMode string
 
@@ -106,12 +193,40 @@ const (
 	CompatFull CompatibilityMode = "FULL"
 )
 
+// compatibilityFile holds the topics' compatibility modes, as a JSON object
+// of topic to mode. Its name does not end in .json, which marks schema files.
+const compatibilityFile = "compatibility-modes"
+
+// ErrReplicatedTopic answers a change made on this node alone to a topic
+// whose schemas the cluster keeps.
+var ErrReplicatedTopic = errors.New("the cluster keeps this topic's schemas; change them through the cluster")
+
 // Registry manages topic schemas with versioning and on-disk persistence.
 type Registry struct {
-	mu          sync.RWMutex
-	schemas     map[string][]Schema          // topic -> sorted by version ascending
-	compatModes map[string]CompatibilityMode // topic -> compatibility mode
-	dir         string
+	mu sync.RWMutex
+	// schemas and compatModes are this node's own: read from its files, or
+	// registered on it alone. Versions are sorted ascending.
+	schemas     map[string][]Schema
+	compatModes map[string]CompatibilityMode
+	// replicated holds what the cluster metadata log holds for each topic
+	// (ApplyReplicated). A topic's replicated versions, once it has any,
+	// replace its own, and its replicated mode, once set, its own.
+	replicated map[string]*replicatedTopic
+	// files is what each schema file holds, by topic and version, and
+	// fileModes what the compatibility file holds.
+	files     map[string]map[int]schemaFile
+	fileModes map[string]CompatibilityMode
+	dir       string
+}
+
+type replicatedTopic struct {
+	versions []Schema
+	mode     CompatibilityMode
+}
+
+type schemaFile struct {
+	name   string
+	schema Schema
 }
 
 // NewRegistry creates a schema registry.
@@ -123,12 +238,35 @@ func NewRegistry(dataDir string) (*Registry, error) {
 	r := &Registry{
 		schemas:     make(map[string][]Schema),
 		compatModes: make(map[string]CompatibilityMode),
+		replicated:  make(map[string]*replicatedTopic),
+		files:       make(map[string]map[int]schemaFile),
+		fileModes:   make(map[string]CompatibilityMode),
 		dir:         dir,
 	}
 	if err := r.Load(); err != nil {
 		return nil, err
 	}
 	return r, nil
+}
+
+// versionsLocked returns the versions enforced for topic. The caller holds mu.
+func (r *Registry) versionsLocked(topic string) []Schema {
+	if rt := r.replicated[topic]; rt != nil && len(rt.versions) > 0 {
+		return rt.versions
+	}
+	return r.schemas[topic]
+}
+
+// modeLocked returns the compatibility mode in force for topic. The caller
+// holds mu.
+func (r *Registry) modeLocked(topic string) CompatibilityMode {
+	if rt := r.replicated[topic]; rt != nil && rt.mode != "" {
+		return rt.mode
+	}
+	if mode := r.compatModes[topic]; mode != "" {
+		return mode
+	}
+	return CompatBackward
 }
 
 // Register adds a new schema version for a topic.
@@ -138,73 +276,79 @@ func (r *Registry) Register(topic string, schemaType Type, definition string) (i
 
 // RegisterWithDescriptor adds a new schema version with an optional protobuf descriptor.
 func (r *Registry) RegisterWithDescriptor(topic string, schemaType Type, definition string, descriptor []byte) (int, error) {
-	if err := validateSchemaTopic(topic); err != nil {
-		return 0, err
-	}
-	h := fnv.New64a()
-	h.Write([]byte(definition))
-	if len(descriptor) > 0 {
-		h.Write(descriptor)
-	}
-	hash := h.Sum64()
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	versions := r.schemas[topic]
-	newVersion := 1
-	if len(versions) > 0 {
-		last := versions[len(versions)-1]
-		if last.Hash == hash {
-			return last.Version, nil // Idempotent
-		}
-		// Compatibility check
-		mode := r.compatModes[topic]
-		if mode == "" {
-			mode = CompatBackward
-		}
-		if mode != CompatNone {
-			if err := checkCompatibility(last, Schema{Topic: topic, Type: schemaType, Definition: definition, Descriptor: descriptor}, mode); err != nil {
-				return 0, fmt.Errorf("incompatible schema: %w", err)
-			}
-		}
-		newVersion = last.Version + 1
-	}
-
-	schema := Schema{
-		Topic:      topic,
-		Version:    newVersion,
-		Type:       schemaType,
-		Definition: definition,
-		Hash:       hash,
-		Descriptor: descriptor,
-	}
-	if err := compileSchema(&schema); err != nil {
-		return 0, err
-	}
-
-	// Persist atomically before publishing in memory so a disk failure never
-	// leaves in-memory state ahead of disk.
-	if err := r.persist(schema); err != nil {
-		return 0, err
-	}
-	r.schemas[topic] = append(versions, schema)
-	return newVersion, nil
+	version, _, err := r.RegisterWithCompatibility(topic, schemaType, definition, descriptor, "")
+	return version, err
 }
 
-// SetCompatibility sets the compatibility mode for a topic.
-func (r *Registry) SetCompatibility(topic string, mode CompatibilityMode) {
+// RegisterWithCompatibility registers a schema version on this node alone,
+// checked against the latest under mode, and makes mode the topic's
+// compatibility mode, unless it is "": then the topic's mode applies. It
+// returns the version, which is the latest's when the definition is
+// unchanged, and the topic's mode. A topic whose schemas the cluster keeps
+// is refused with ErrReplicatedTopic.
+func (r *Registry) RegisterWithCompatibility(topic string, schemaType Type, definition string, descriptor []byte, mode CompatibilityMode) (int, CompatibilityMode, error) {
+	if err := validateSchemaTopic(topic); err != nil {
+		return 0, "", err
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.replicated[topic] != nil {
+		return 0, "", ErrReplicatedTopic
+	}
+
+	effective := mode
+	if effective == "" {
+		effective = r.modeLocked(topic)
+	}
+	versions := r.schemas[topic]
+	var latest *Schema
+	if len(versions) > 0 {
+		latest = &versions[len(versions)-1]
+	}
+	next, unchanged, err := PrepareNext(latest, effective, topic, schemaType, definition, descriptor)
+	if err != nil {
+		return 0, "", err
+	}
+	if !unchanged {
+		// Persist atomically before publishing in memory so a disk failure never
+		// leaves in-memory state ahead of disk.
+		if err := r.writeFileLocked(next); err != nil {
+			return 0, "", err
+		}
+		r.schemas[topic] = append(versions, next)
+	}
+	if mode != "" && r.compatModes[topic] != mode {
+		r.compatModes[topic] = mode
+		if err := r.writeModesLocked(); err != nil {
+			return 0, "", err
+		}
+	}
+	return next.Version, r.modeLocked(topic), nil
+}
+
+// SetCompatibility sets the compatibility mode for a topic on this node
+// alone and saves it. A topic whose schemas the cluster keeps is refused
+// with ErrReplicatedTopic.
+func (r *Registry) SetCompatibility(topic string, mode CompatibilityMode) error {
+	if err := validateSchemaTopic(topic); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.replicated[topic] != nil {
+		return ErrReplicatedTopic
+	}
 	r.compatModes[topic] = mode
+	return r.writeModesLocked()
 }
 
 // Get returns the latest schema for a topic.
 func (r *Registry) Get(topic string) (Schema, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	versions, ok := r.schemas[topic]
-	if !ok || len(versions) == 0 {
+	versions := r.versionsLocked(topic)
+	if len(versions) == 0 {
 		return Schema{}, false
 	}
 	return versions[len(versions)-1], true
@@ -214,11 +358,7 @@ func (r *Registry) Get(topic string) (Schema, bool) {
 func (r *Registry) GetVersion(topic string, version int) (Schema, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	versions, ok := r.schemas[topic]
-	if !ok {
-		return Schema{}, false
-	}
-	for _, s := range versions {
+	for _, s := range r.versionsLocked(topic) {
 		if s.Version == version {
 			return s, true
 		}
@@ -275,27 +415,29 @@ func (r *Registry) List() []SchemaSummary {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	topics := make([]string, 0, len(r.schemas))
+	seen := make(map[string]bool, len(r.schemas)+len(r.replicated))
+	topics := make([]string, 0, len(r.schemas)+len(r.replicated))
 	for topic := range r.schemas {
+		seen[topic] = true
 		topics = append(topics, topic)
+	}
+	for topic := range r.replicated {
+		if !seen[topic] {
+			topics = append(topics, topic)
+		}
 	}
 	sort.Strings(topics)
 
 	summaries := make([]SchemaSummary, 0, len(topics))
 	for _, topic := range topics {
-		versions := r.schemas[topic]
+		versions := r.versionsLocked(topic)
 		if len(versions) == 0 {
 			continue
 		}
-		latest := versions[len(versions)-1]
-		mode := r.compatModes[topic]
-		if mode == "" {
-			mode = CompatBackward
-		}
 		summaries = append(summaries, SchemaSummary{
 			Topic:             topic,
-			LatestVersion:     latest.Version,
-			CompatibilityMode: mode,
+			LatestVersion:     versions[len(versions)-1].Version,
+			CompatibilityMode: r.modeLocked(topic),
 		})
 	}
 	return summaries
@@ -308,6 +450,7 @@ func (r *Registry) Load() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	loaded := make(map[string][]Schema)
+	files := make(map[string]map[int]schemaFile)
 	entries, err := os.ReadDir(r.dir)
 	if err != nil {
 		return fmt.Errorf("read schema dir: %w", err)
@@ -330,21 +473,14 @@ func (r *Registry) Load() error {
 		if s.Version < 1 || strings.TrimSpace(s.Definition) == "" {
 			return fmt.Errorf("schema %s requires topic, positive version and definition", entry.Name())
 		}
-		if err := compileSchema(&s); err != nil {
-			if s.Type != TypeJSON {
-				return fmt.Errorf("schema %s invalid definition: %w", entry.Name(), err)
-			}
-			legacy, legacyErr := parseLegacyJSONSchema(s.Definition)
-			if legacyErr != nil {
-				return fmt.Errorf("schema %s invalid definition: %w", entry.Name(), err)
-			}
-			s.legacyJSON = legacy
-			slog.Warn("stored JSON schema does not compile under full JSON Schema validation; "+
-				"enforcing only type, properties, required and items for it as before v0.15.0. "+
-				"Correct the definition or add a corrected version to enable full validation",
-				"topic", s.Topic, "version", s.Version, "file", entry.Name(), "error", err)
+		if err := compileStored(&s, entry.Name()); err != nil {
+			return fmt.Errorf("schema %s invalid definition: %w", entry.Name(), err)
 		}
 		loaded[s.Topic] = append(loaded[s.Topic], s)
+		if files[s.Topic] == nil {
+			files[s.Topic] = make(map[int]schemaFile)
+		}
+		files[s.Topic][s.Version] = schemaFile{name: entry.Name(), schema: s}
 	}
 	// Sort versions ascending for each topic
 	for topic, versions := range loaded {
@@ -358,11 +494,70 @@ func (r *Registry) Load() error {
 		}
 		loaded[topic] = versions
 	}
+	modes, err := r.readModes()
+	if err != nil {
+		return err
+	}
 	r.schemas = loaded
+	r.files = files
+	r.compatModes = modes
+	r.fileModes = maps.Clone(modes)
 	return nil
 }
 
-func (r *Registry) persist(s Schema) error {
+// readModes reads the compatibility file; a missing one holds no modes.
+func (r *Registry) readModes() (map[string]CompatibilityMode, error) {
+	data, err := os.ReadFile(filepath.Join(r.dir, compatibilityFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return make(map[string]CompatibilityMode), nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", compatibilityFile, err)
+	}
+	var raw map[string]string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", compatibilityFile, err)
+	}
+	modes := make(map[string]CompatibilityMode, len(raw))
+	for topic, value := range raw {
+		if err := validateSchemaTopic(topic); err != nil {
+			return nil, fmt.Errorf("%s: %w", compatibilityFile, err)
+		}
+		mode, err := ParseCompatibilityMode(value)
+		if err != nil {
+			return nil, fmt.Errorf("%s: topic %q: %w", compatibilityFile, topic, err)
+		}
+		modes[topic] = mode
+	}
+	return modes, nil
+}
+
+// writeModesLocked saves the modes in force that were set explicitly, when
+// they differ from what the file holds. The caller holds mu.
+func (r *Registry) writeModesLocked() error {
+	want := maps.Clone(r.compatModes)
+	for topic, rt := range r.replicated {
+		if rt.mode != "" {
+			want[topic] = rt.mode
+		}
+	}
+	if maps.Equal(want, r.fileModes) {
+		return nil
+	}
+	data, err := json.Marshal(want)
+	if err != nil {
+		return err
+	}
+	if err := utils.AtomicWriteFile(filepath.Join(r.dir, compatibilityFile), data, 0600); err != nil {
+		return fmt.Errorf("save compatibility modes: %w", err)
+	}
+	r.fileModes = want
+	return nil
+}
+
+// writeFileLocked saves a schema version as <topic>_v<version>.json. The
+// caller holds mu.
+func (r *Registry) writeFileLocked(s Schema) error {
 	if err := validateSchemaTopic(s.Topic); err != nil {
 		return err
 	}
@@ -375,5 +570,35 @@ func (r *Registry) persist(s Schema) error {
 	if err != nil {
 		return err
 	}
-	return utils.AtomicWriteFile(path, data, 0600)
+	if err := utils.AtomicWriteFile(path, data, 0600); err != nil {
+		return err
+	}
+	if r.files[s.Topic] == nil {
+		r.files[s.Topic] = make(map[int]schemaFile)
+	}
+	r.files[s.Topic][s.Version] = schemaFile{name: filename, schema: s}
+	return nil
+}
+
+// setAsideLocked renames the file holding a topic's version so that it is no
+// longer loaded, and keeps it for the operator as <name>.conflict. The caller
+// holds mu.
+func (r *Registry) setAsideLocked(topic string, version int, why string) {
+	file, ok := r.files[topic][version]
+	if !ok {
+		return
+	}
+	from := filepath.Join(r.dir, file.name)
+	to := from + ".conflict"
+	if _, err := os.Stat(to); err == nil {
+		to = fmt.Sprintf("%s.conflict-%d", from, time.Now().UnixNano())
+	}
+	if err := os.Rename(from, to); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Error("could not set aside a schema file the cluster's schemas replace; it will be loaded again at the next start",
+			"topic", topic, "version", version, "file", from, "error", err)
+		return
+	}
+	delete(r.files[topic], version)
+	slog.Warn("set aside a schema file of this node: "+why,
+		"topic", topic, "version", version, "kept_as", to)
 }

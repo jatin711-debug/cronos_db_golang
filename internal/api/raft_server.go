@@ -25,6 +25,25 @@ type RaftServiceHandler struct {
 	types.UnimplementedRaftServiceServer
 	clusterManager *cluster.Manager
 	localNodeID    string
+	// schemas commits the schema changes other nodes pass on; nil when this
+	// node does not replicate schemas.
+	schemas *ClusterSchemas
+}
+
+// SetSchemas lets other nodes pass schema changes on to this node, which
+// commits them while it is the Raft leader.
+func (h *RaftServiceHandler) SetSchemas(schemas *ClusterSchemas) {
+	h.schemas = schemas
+}
+
+// ProposeSchema commits a schema change another node passed on. Only the Raft
+// leader does; any other node answers Unavailable, and the asking node finds
+// the leader again.
+func (h *RaftServiceHandler) ProposeSchema(ctx context.Context, req *types.RaftSchemaRequest) (*types.RaftSchemaResponse, error) {
+	if h.schemas == nil {
+		return nil, status.Error(codes.FailedPrecondition, "this node does not replicate schemas")
+	}
+	return h.schemas.Propose(ctx, req)
 }
 
 // NewRaftServiceHandler creates a raft service handler.

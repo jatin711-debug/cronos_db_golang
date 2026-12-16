@@ -6,13 +6,16 @@ Schema module provides topic schema registration and compatibility checks to red
 
 ## Key Files
 
-- [internal/schema/registry.go](../../../internal/schema/registry.go)
+- [internal/schema/registry.go](../../../internal/schema/registry.go) — versioned schema registry, `<data-dir>/schemas` persistence, and `compatibility-modes` persistence.
+- [internal/schema/replicated.go](../../../internal/schema/replicated.go) — applying Raft-committed cluster schemas (`ApplyReplicated`), disk mirroring with `*.conflict` set-aside, and local-vs-cluster comparison for post-upgrade import.
 - [internal/schema/ops.go](../../../internal/schema/ops.go) — offline validation, dry-run registration, and schema-directory audit helpers.
 - [internal/schema/compatibility.go](../../../internal/schema/compatibility.go)
 - [internal/schema/json_schema.go](../../../internal/schema/json_schema.go)
 - [internal/schema/legacy_json_schema.go](../../../internal/schema/legacy_json_schema.go)
 - [internal/schema/avro.go](../../../internal/schema/avro.go)
 - [internal/schema/protobuf.go](../../../internal/schema/protobuf.go)
+- [internal/cluster/schemas.go](../../../internal/cluster/schemas.go) — Raft FSM commands (`CommandTypeAppendSchemas`, `CommandTypeSetSchemaCompatibility`), Raft snapshot inclusion, and the `schema-registry/1` capability gate.
+- [internal/api/cluster_schemas.go](../../../internal/api/cluster_schemas.go) & [internal/api/raft_server.go](../../../internal/api/raft_server.go) — Raft leader proposal with optimistic conflict retry, follower forwarding over internal `RaftService.ProposeSchema`, apply wait, and background import of pre-existing node-local schemas.
 - [internal/api/admin_handler.go](../../../internal/api/admin_handler.go) & [internal/api/web_handler.go](../../../internal/api/web_handler.go) — `ListSchemas`, `GetSchema`, and HTTP admin schema registration/validation/compatibility endpoints.
 - [cmd/admin/schema_cmd.go](../../../cmd/admin/schema_cmd.go) — `cronos-admin schema validate|check-dir|register`.
 
@@ -24,13 +27,15 @@ Schema module provides topic schema registration and compatibility checks to red
 
 ## What the server exposes
 
-- At startup each node loads `<data-dir>/schemas/<topic>_v<N>.json` into its local registry. At runtime, the HTTP admin API (all requiring global `"admin": true` when auth is enabled) exposes:
+- At startup each node loads `<data-dir>/schemas/<topic>_v<N>.json` and `<data-dir>/schemas/compatibility-modes` into its registry. At runtime, the HTTP admin API (all requiring global `"admin": true` when auth is enabled) exposes:
   - `GET /api/admin/schemas` and `GET /api/admin/schema?topic=<t>&version=<v>` — read registered schemas (delegates to gRPC `AdminService.ListSchemas` / `GetSchema`, also used by the dashboard and `cronos-admin admin schema-list` / `schema-get`).
-  - `POST /api/admin/schemas` — compiles, checks compatibility, and atomically persists a new schema version on this node.
-  - `POST /api/admin/schema/validate` — dry-run validates a schema definition, compatibility against the latest registered version, and an optional sample payload without writing to disk.
-  - `PUT /api/admin/schema/compatibility` — updates a topic's in-memory compatibility mode on this node (`NONE`, `BACKWARD`, `FORWARD`, `FULL`; defaults to `BACKWARD` on restart).
+  - `POST /api/admin/schemas` — compiles, checks compatibility, and commits a new schema version (in a cluster, replicated via Raft across all nodes; standalone, persisted locally).
+  - `POST /api/admin/schema/validate` — dry-run validates a schema definition, compatibility against the latest registered version, and an optional sample payload without persisting or replicating.
+  - `PUT /api/admin/schema/compatibility` — updates a topic's compatibility mode (`NONE`, `BACKWARD`, `FORWARD`, `FULL`; persisted across restarts and replicated via Raft in cluster mode; defaults to `BACKWARD` when unset).
 - `cronos-admin schema` wraps these workflows: `validate` (offline strict compile + optional payload check), `check-dir` (offline audit of `<data-dir>/schemas` flagging legacy fallbacks and invalid files), and `register` (calls `POST /api/admin/schemas` or `--dry-run` against `/api/admin/schema/validate`).
-- Schema files are local per node (not Raft-replicated). Keep the same schema files on every node; configuration distribution across cluster nodes is the operator's responsibility.
+- **Cluster replication & rolling upgrades:** In cluster mode, topic schemas and compatibility modes live in the cluster Raft metadata log and its snapshots. Any node accepts `POST /api/admin/schemas` and `PUT /api/admin/schema/compatibility`: followers forward requests to the Raft leader over internal mTLS gRPC (`RaftService.ProposeSchema`) and wait until the committed Raft index is applied locally (`WaitSchemaApplied`) before replying. Every node mirrors committed schemas and modes into `<data-dir>/schemas` for offline inspection (`check-dir`).
+  - **Capability gate (`schema-registry/1`):** Schema writes are committed only once every Raft voter advertises `schema-registry/1`, and once the cluster holds any schema, only voters advertising `schema-registry/1` are admitted. During a rolling upgrade from an older build, schema writes return `FailedPrecondition` until every voter is upgraded.
+  - **Automatic local import:** After upgrading from pre-replicated per-node schemas, each node's background importer (`ClusterSchemas.Start`) settles its local `<data-dir>/schemas` files against the cluster: identical versions are dropped from local-only state, newer versions/modes are proposed into Raft, and any local file whose definition conflicts with the cluster's history is set aside as `<name>.conflict` while the cluster's schema is enforced.
 - Unreadable or malformed schema files, unknown types, missing required envelope
   fields and duplicate topic versions fail startup. A failed reload preserves
   the previous in-memory registry.

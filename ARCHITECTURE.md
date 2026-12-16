@@ -257,11 +257,12 @@ sequenceDiagram
 ```
 
 Before routing, the handler checks topic authorization and, when a schema is
-registered for the topic, validates the payload. A JSON schema is enforced for
-`type`, `properties`, `items` and `required` (a payload without a required
-property is refused with a schema validation error);
-`enum`, `pattern`, ranges and `additionalProperties` are not enforced
-(`internal/schema/json_schema.go`).
+registered for the topic, validates the payload. JSON Schemas enforce full
+Draft-07 / Draft 2020-12 core keywords (`internal/schema/json_schema.go`;
+pre-v0.15.0 non-compiling files fall back to `type`, `properties`, `required`,
+and `items`), and in cluster mode topic schemas and compatibility modes are
+replicated via the cluster Raft metadata log (`internal/cluster/schemas.go`,
+`internal/api/cluster_schemas.go`).
 
 ### Publish Batch - High Throughput
 
