@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/jatin711-debug/cronos_db_golang/internal/auth"
+	"github.com/jatin711-debug/cronos_db_golang/internal/schema"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -71,8 +72,10 @@ func (h *WebHandler) Register(mux *http.ServeMux) {
 	apiMux.HandleFunc("/replication-lag", h.handleReplicationLag)
 	apiMux.HandleFunc("/consumer-groups", h.handleListConsumerGroups)
 	apiMux.HandleFunc("/consumer-group-lag", h.handleConsumerGroupLag)
-	apiMux.HandleFunc("/schemas", h.handleListSchemas)
+	apiMux.HandleFunc("/schemas", h.handleSchemas)
 	apiMux.HandleFunc("/schema", h.handleGetSchema)
+	apiMux.HandleFunc("/schema/validate", h.handleValidateSchema)
+	apiMux.HandleFunc("/schema/compatibility", h.handleSetSchemaCompatibility)
 	apiMux.HandleFunc("/tenant-usage", h.handleTenantUsage)
 	apiMux.HandleFunc("/retention/run", h.handleRunRetention)
 	apiMux.HandleFunc("/compaction/run", h.handleRunCompaction)
@@ -340,6 +343,39 @@ func (h *WebHandler) handleConsumerGroupLag(w http.ResponseWriter, r *http.Reque
 	h.writeJSON(w, http.StatusOK, resp)
 }
 
+const maxAdminJSONBodyBytes = 1 << 20 // 1 MiB cap for admin JSON requests
+
+type registerSchemaHTTPRequest struct {
+	Topic             string `json:"topic"`
+	SchemaType        string `json:"type"`
+	Definition        string `json:"definition"`
+	CompatibilityMode string `json:"compatibility_mode,omitempty"`
+}
+
+type validateSchemaHTTPRequest struct {
+	Topic             string `json:"topic,omitempty"`
+	SchemaType        string `json:"type"`
+	Definition        string `json:"definition"`
+	CompatibilityMode string `json:"compatibility_mode,omitempty"`
+	Payload           string `json:"payload,omitempty"`
+}
+
+type setSchemaCompatibilityHTTPRequest struct {
+	Topic             string `json:"topic"`
+	CompatibilityMode string `json:"compatibility_mode"`
+}
+
+func (h *WebHandler) handleSchemas(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		h.handleListSchemas(w, r)
+	case http.MethodPost:
+		h.handleRegisterSchema(w, r)
+	default:
+		h.writeGRPCError(w, status.Error(codes.InvalidArgument, "GET or POST required"))
+	}
+}
+
 func (h *WebHandler) handleListSchemas(w http.ResponseWriter, r *http.Request) {
 	resp, err := h.adminHandler.ListSchemas(r.Context(), &types.ListSchemasRequest{})
 	if err != nil {
@@ -347,6 +383,106 @@ func (h *WebHandler) handleListSchemas(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *WebHandler) handleRegisterSchema(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxAdminJSONBodyBytes)
+	var req registerSchemaHTTPRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.writeGRPCError(w, status.Errorf(codes.InvalidArgument, "decode request body: %v", err))
+		return
+	}
+	if req.SchemaType == "" {
+		req.SchemaType = string(schema.TypeJSON)
+	}
+	st, err := schema.ParseType(req.SchemaType)
+	if err != nil {
+		h.writeGRPCError(w, status.Error(codes.InvalidArgument, err.Error()))
+		return
+	}
+	var mode schema.CompatibilityMode
+	if req.CompatibilityMode != "" {
+		mode, err = schema.ParseCompatibilityMode(req.CompatibilityMode)
+		if err != nil {
+			h.writeGRPCError(w, status.Error(codes.InvalidArgument, err.Error()))
+			return
+		}
+	}
+	version, effectiveMode, err := h.adminHandler.RegisterSchema(r.Context(), req.Topic, st, req.Definition, mode)
+	if err != nil {
+		h.writeGRPCError(w, err)
+		return
+	}
+	h.writeJSON(w, http.StatusOK, map[string]any{
+		"topic":              req.Topic,
+		"version":            version,
+		"type":               string(st),
+		"compatibility_mode": string(effectiveMode),
+	})
+}
+
+func (h *WebHandler) handleValidateSchema(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		h.writeGRPCError(w, status.Error(codes.InvalidArgument, "POST required"))
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAdminJSONBodyBytes)
+	var req validateSchemaHTTPRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.writeGRPCError(w, status.Errorf(codes.InvalidArgument, "decode request body: %v", err))
+		return
+	}
+	if req.SchemaType == "" {
+		req.SchemaType = string(schema.TypeJSON)
+	}
+	st, err := schema.ParseType(req.SchemaType)
+	if err != nil {
+		h.writeGRPCError(w, status.Error(codes.InvalidArgument, err.Error()))
+		return
+	}
+	var mode schema.CompatibilityMode
+	if req.CompatibilityMode != "" {
+		mode, err = schema.ParseCompatibilityMode(req.CompatibilityMode)
+		if err != nil {
+			h.writeGRPCError(w, status.Error(codes.InvalidArgument, err.Error()))
+			return
+		}
+	}
+	var payload []byte
+	if req.Payload != "" {
+		payload = []byte(req.Payload)
+	}
+	if err := h.adminHandler.ValidateSchema(r.Context(), req.Topic, st, req.Definition, mode, payload); err != nil {
+		h.writeGRPCError(w, err)
+		return
+	}
+	h.writeJSON(w, http.StatusOK, map[string]any{"valid": true})
+}
+
+func (h *WebHandler) handleSetSchemaCompatibility(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		h.writeGRPCError(w, status.Error(codes.InvalidArgument, "PUT or POST required"))
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAdminJSONBodyBytes)
+	var req setSchemaCompatibilityHTTPRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.writeGRPCError(w, status.Errorf(codes.InvalidArgument, "decode request body: %v", err))
+		return
+	}
+	mode, err := schema.ParseCompatibilityMode(req.CompatibilityMode)
+	if err != nil {
+		h.writeGRPCError(w, status.Error(codes.InvalidArgument, err.Error()))
+		return
+	}
+	if err := h.adminHandler.SetSchemaCompatibility(r.Context(), req.Topic, mode); err != nil {
+		h.writeGRPCError(w, err)
+		return
+	}
+	h.writeJSON(w, http.StatusOK, map[string]any{
+		"topic":              req.Topic,
+		"compatibility_mode": string(mode),
+	})
 }
 
 func (h *WebHandler) handleGetSchema(w http.ResponseWriter, r *http.Request) {

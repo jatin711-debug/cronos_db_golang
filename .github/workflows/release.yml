@@ -373,6 +373,11 @@ jobs:
           digest=$(docker buildx imagetools inspect "$HUB_IMAGE:${TAG#v}" --format '{{json .Manifest}}' | jq -r .digest)
           # The copy is the same index, so it has the same digest.
           test "$digest" = "${{ steps.index.outputs.digest }}"
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            docker buildx imagetools create -t "$HUB_IMAGE:latest" "$src"
+            latest_digest=$(docker buildx imagetools inspect "$HUB_IMAGE:latest" --format '{{json .Manifest}}' | jq -r .digest)
+            test "$latest_digest" = "${{ steps.index.outputs.digest }}"
+          fi
           printf '%s@%s\n' "$HUB_IMAGE" "$digest" >> IMAGE_DIGEST
       - name: Attest provenance on Docker Hub
         if: env.HAS_DOCKERHUB == 'true'
