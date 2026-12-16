@@ -184,6 +184,15 @@ compatible; see [Compatibility](#compatibility) below.
   startup before it) and `internal/schema` tests on Windows `amd64` and Linux
   with `-race`.
 
+The release workflow (run 49682256891) built both images from the tag, scanned
+them, ran the network-partition and memory-limited restart tests on the amd64
+image and started the arm64 one, then published them as one index,
+`sha256:5f05c55402321a719798ed2963da1cf70c17676ccb22d1bf40ce91c7ea13d5f9`, with attested provenance, an SPDX SBOM and a cosign signature. The
+index was copied unchanged, signature and attestations included, to
+`johnny711dock/cronos-db:0.15.0` and `:latest`. `gh attestation verify` accepts
+its provenance and its SBOM, and `cosign verify` its signature, under both
+names.
+
 ## Known limits
 
 Unchanged from v0.14.3, and this release makes no new capacity claim. The 1.0
