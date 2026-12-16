@@ -105,6 +105,53 @@ type Node struct {
 	Region string `json:"region,omitempty"`
 }
 
+// clone returns a deep copy of n so callers can read Node fields without racing
+// against concurrent membership state updates.
+func (n *Node) clone() *Node {
+	if n == nil {
+		return nil
+	}
+	cp := *n
+	if len(n.Capabilities) > 0 {
+		cp.Capabilities = append([]string(nil), n.Capabilities...)
+	}
+	if len(n.Meta) > 0 {
+		cp.Meta = make(map[string]string, len(n.Meta))
+		for k, v := range n.Meta {
+			cp.Meta[k] = v
+		}
+	}
+	if len(n.Partitions) > 0 {
+		cp.Partitions = append([]PartitionAssignment(nil), n.Partitions...)
+	}
+	return &cp
+}
+
+// clone returns a deep copy of s so callers never read live internal maps.
+func (s *ClusterState) clone() *ClusterState {
+	if s == nil {
+		return nil
+	}
+	cp := &ClusterState{
+		ClusterID:  s.ClusterID,
+		LeaderID:   s.LeaderID,
+		Term:       s.Term,
+		Nodes:      make(map[string]*Node, len(s.Nodes)),
+		Partitions: make(map[int32]*PartitionInfo, len(s.Partitions)),
+		UpdatedAt:  s.UpdatedAt,
+	}
+	for k, n := range s.Nodes {
+		cp.Nodes[k] = n.clone()
+	}
+	for k, p := range s.Partitions {
+		if p != nil {
+			pc := p.clone()
+			cp.Partitions[k] = &pc
+		}
+	}
+	return cp
+}
+
 // PartitionAssignment represents a single partition assigned to a node with a
 // leadership or replica role and leadership epoch.
 type PartitionAssignment struct {

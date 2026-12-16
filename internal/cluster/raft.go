@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -97,12 +98,15 @@ func NewRaftNode(config *ClusterConfig) (*RaftNode, error) {
 		},
 	})
 	if err != nil {
+		_ = transport.Close()
 		return nil, fmt.Errorf("create bolt store: %w", err)
 	}
 
 	// Create snapshot store
 	snapshotStore, err := raft.NewFileSnapshotStore(config.RaftDataDir, 2, os.Stderr)
 	if err != nil {
+		_ = boltDB.Close()
+		_ = transport.Close()
 		return nil, fmt.Errorf("create snapshot store: %w", err)
 	}
 
@@ -134,6 +138,8 @@ func NewRaftNode(config *ClusterConfig) (*RaftNode, error) {
 	// Create Raft instance
 	r, err := raft.NewRaft(raftConfig, fsm, boltDB, boltDB, snapshotStore, transport)
 	if err != nil {
+		_ = boltDB.Close()
+		_ = transport.Close()
 		return nil, fmt.Errorf("create raft: %w", err)
 	}
 
@@ -281,7 +287,7 @@ func (n *RaftNode) Join(nodeID, addr string) error {
 				return nil
 			}
 			// Node exists but with different address, remove it first
-			future := n.raft.RemoveServer(srv.ID, 0, 0)
+			future := n.raft.RemoveServer(srv.ID, 0, 10*time.Second)
 			if err := future.Error(); err != nil {
 				return fmt.Errorf("remove existing server: %w", err)
 			}
@@ -289,7 +295,7 @@ func (n *RaftNode) Join(nodeID, addr string) error {
 	}
 
 	// Add as voter
-	future := n.raft.AddVoter(raft.ServerID(nodeID), raft.ServerAddress(addr), 0, 0)
+	future := n.raft.AddVoter(raft.ServerID(nodeID), raft.ServerAddress(addr), 0, 10*time.Second)
 	if err := future.Error(); err != nil {
 		return fmt.Errorf("add voter: %w", err)
 	}
@@ -302,7 +308,7 @@ func (n *RaftNode) Join(nodeID, addr string) error {
 func (n *RaftNode) Leave(nodeID string) error {
 	log.Printf("[RAFT] Removing node %s from cluster", nodeID)
 
-	future := n.raft.RemoveServer(raft.ServerID(nodeID), 0, 0)
+	future := n.raft.RemoveServer(raft.ServerID(nodeID), 0, 10*time.Second)
 	if err := future.Error(); err != nil {
 		return fmt.Errorf("remove server: %w", err)
 	}
@@ -468,6 +474,14 @@ func (n *RaftNode) RequirePartition(partitionID int32, caps []string) error {
 
 // WaitForLeader blocks until a Raft leader is known or timeout elapses.
 func (n *RaftNode) WaitForLeader(timeout time.Duration) error {
+	return n.WaitForLeaderContext(context.Background(), timeout)
+}
+
+// WaitForLeaderContext blocks until a Raft leader is known, ctx is canceled, or timeout elapses.
+func (n *RaftNode) WaitForLeaderContext(ctx context.Context, timeout time.Duration) error {
+	if leader := n.GetLeader(); leader != "" {
+		return nil
+	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -476,6 +490,8 @@ func (n *RaftNode) WaitForLeader(timeout time.Duration) error {
 
 	for {
 		select {
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-ticker.C:
 			if leader := n.GetLeader(); leader != "" {
 				return nil

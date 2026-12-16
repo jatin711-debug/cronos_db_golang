@@ -128,14 +128,16 @@ func (s *Scheduler) hydrateChunk(limit int) (took, cleaned, read int) {
 		}
 	}
 
+	// Acquire global hydrateMu before per-partition tickMu so waiting for
+	// another partition's Pebble hydration never stalls this partition's ticks.
+	if s.budget != nil {
+		s.budget.hydrateMu.Lock()
+		defer s.budget.hydrateMu.Unlock()
+	}
 	s.tickMu.Lock()
 	defer s.tickMu.Unlock()
 	if s.resets != resets {
 		return 0, 0, len(entries) // the log may have been cut and written again; the next pass reads anew
-	}
-	if s.budget != nil {
-		s.budget.hydrateMu.Lock()
-		defer s.budget.hydrateMu.Unlock()
 	}
 	if len(orphans) > 0 {
 		s.budgetMu.Lock()

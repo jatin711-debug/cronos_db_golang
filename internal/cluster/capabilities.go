@@ -259,7 +259,7 @@ func (m *Manager) RequirePartitionCapabilities(partitionID int32, caps []string)
 		return nil
 	}
 
-	nodes := append([]string{info.LeaderID, info.TransferTo}, info.Replicas...)
+	nodes := append([]string{info.LeaderID, info.TransferTo}, electionMembers(info)...)
 	if lister, ok := store.(voterLister); ok {
 		voters, err := lister.Voters()
 		if err != nil {

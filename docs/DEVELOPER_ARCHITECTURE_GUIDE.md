@@ -273,7 +273,7 @@ This section is organized by feature area and tells you where to read first, wha
 
 - Purpose: aggregate per-partition components and lifecycle operations.
 - Key files:
-  - `internal/partition/manager.go`
+  - `internal/partition/manager.go` (plus `manager_create.go`, `manager_routing.go`, `manager_runtime.go`)
   - `internal/partition/retention.go` (`PruneWAL`, `FollowLogStart`)
   - `internal/partition/split.go` (experimental)
   - `internal/partition/disk_pressure.go`
@@ -302,7 +302,7 @@ This section is organized by feature area and tells you where to read first, wha
 
 - Purpose: durable ordered log with seekability and maintenance loops.
 - Key files:
-  - `internal/storage/wal.go`
+  - `internal/storage/wal.go` (plus `wal_write.go`, `wal_read.go`, `wal_maintenance.go`)
   - `internal/storage/segment.go`
   - `internal/storage/index.go`
   - `internal/storage/check.go` (`CheckLog`, behind `cronos-admin check-log`)
@@ -376,7 +376,7 @@ This section is organized by feature area and tells you where to read first, wha
 
 - Purpose: robust subscriber delivery with backpressure and failure handling.
 - Key files:
-  - `internal/delivery/dispatcher.go`
+  - `internal/delivery/dispatcher.go` (plus `subscriptions.go`, `dispatch.go`, `tracking.go`, `ack.go`, `retry.go`)
   - `internal/delivery/worker.go`
   - `internal/delivery/retry_queue.go`
   - `internal/delivery/circuit_breaker.go`
@@ -418,11 +418,11 @@ This section is organized by feature area and tells you where to read first, wha
 - Purpose: ownership, routing, and metadata consensus for distributed mode.
 - Key files:
   - `internal/cluster/manager.go`
-  - `internal/cluster/leadership.go` — `reconcileLocalLeadership`, fenced elections (`electNewLeader`, `fencedPositions`), staged handoff (`handoffMayStart`, `advanceTransfers`), `syncClusterState`
+  - `internal/cluster/leadership.go` (plus `leadership_election.go`, `leadership_reconcile.go`, `leadership_placement.go`) — `reconcileLocalLeadership`, fenced elections (`electNewLeader`, `fencedPositions`), staged handoff (`handoffMayStart`, `advanceTransfers`), `syncClusterState`
   - `internal/cluster/election.go` — `ChooseFailoverLeader`, fallback used only without a replica-position source
   - `internal/cluster/autoscaler.go` — logs CPU, memory, disk and lag threshold warnings; changes nothing
   - `internal/cluster/router.go`
-  - `internal/cluster/membership.go`
+  - `internal/cluster/membership.go` (plus `membership_gossip.go`, `membership_heartbeat.go`, `membership_seed.go`)
   - `internal/cluster/transport.go` — mutual TLS for the membership and Raft ports
   - `internal/cluster/memberlist_adapter.go` — not connected: the server refuses `--use-memberlist`
   - `internal/cluster/raft.go`
@@ -470,14 +470,14 @@ flowchart LR
 - Purpose: keep intra-cluster followers in sync for durability, and push
   events to remote regions for geo-resilience.
 - Key files:
-  - `internal/replication/leader.go` — `Leader.Replicate`, `Leader.catchUpFollower`, `FollowerInfo` and ISR/quorum accounting.
+  - `internal/replication/leader.go` (plus `leader_replicate.go`, `leader_quorum.go`, `leader_maintenance.go`) — `Leader.Replicate`, `Leader.catchUpFollower`, `FollowerInfo` and ISR/quorum accounting.
   - `internal/replication/follower.go` — `Follower.InstallSnapshot`, `Follower.dialCredentials`.
   - `internal/replication/mtls.go` — `MTLSConfig`, `BuildClientTLS` (re-reads certificate, key and CA when their files change), `BuildClientTLSConfig`, `BuildServerTLSConfig`.
   - `internal/replication/region.go` — `CrossRegionReplicator`, per-region batched async push (experimental).
   - `internal/api/replication_server.go` — `ReplicationServiceHandler.Append`, `.Sync`, `.Snapshot`, `.Position`, `.LeaderReport`, `.SyncConsumerProgress`.
   - `internal/api/internal_grpc_server.go` — `InternalGRPCServer` on the dedicated internal listener (default `:7947`).
   - `internal/api/crossregion_server.go` — `CrossRegionServiceServer`.
-  - `internal/partition/manager.go` — `PartitionManager.SyncPartitionFromLeader` (trigger for bulk install).
+  - `internal/partition/manager.go` (plus `manager_create.go`, `manager_routing.go`, `manager_runtime.go`) — `PartitionManager.SyncPartitionFromLeader` (trigger for bulk install).
   - `internal/cluster/manager.go` — `Manager.JoinCluster` (calls `SyncPartitionFromLeader` on join; the cluster router also calls it during partition moves).
 - Main flow:
   - **Happy path** — `Leader.Replicate(events)` fans a contiguous batch out to

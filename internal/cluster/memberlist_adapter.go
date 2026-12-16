@@ -44,6 +44,9 @@ func NewMemberlistMembership(config *ClusterConfig) (*MemberlistMembership, erro
 		Meta:         make(map[string]string),
 		JoinedAt:     time.Now(),
 		UpdatedAt:    time.Now(),
+		Rack:         config.Rack,
+		Zone:         config.Zone,
+		Region:       config.Region,
 	}
 
 	mm := &MemberlistMembership{
@@ -60,9 +63,12 @@ func NewMemberlistMembership(config *ClusterConfig) (*MemberlistMembership, erro
 
 // Start initializes memberlist and joins the cluster.
 func (mm *MemberlistMembership) Start(ctx context.Context) error {
+	mm.nodesMu.Lock()
 	if mm.started {
+		mm.nodesMu.Unlock()
 		return fmt.Errorf("already started")
 	}
+	mm.nodesMu.Unlock()
 
 	conf := memberlist.DefaultLANConfig()
 	conf.Name = mm.config.NodeID
@@ -80,7 +86,10 @@ func (mm *MemberlistMembership) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("create memberlist: %w", err)
 	}
+	mm.nodesMu.Lock()
 	mm.list = list
+	mm.started = true
+	mm.nodesMu.Unlock()
 
 	// Join existing cluster if seeds provided
 	if len(mm.config.SeedNodes) > 0 {
@@ -92,27 +101,32 @@ func (mm *MemberlistMembership) Start(ctx context.Context) error {
 		}
 	}
 
-	mm.started = true
 	log.Printf("[MEMBERSHIP] Memberlist started on %s:%d", conf.BindAddr, conf.BindPort)
 	return nil
 }
 
 // Stop gracefully leaves the cluster and shuts down memberlist.
 func (mm *MemberlistMembership) Stop() {
+	mm.nodesMu.Lock()
 	if !mm.started {
+		mm.nodesMu.Unlock()
 		return
 	}
-	close(mm.quit)
-	if mm.list != nil {
-		if err := mm.list.Leave(5 * time.Second); err != nil {
+	mm.started = false
+	list := mm.list
+	quit := mm.quit
+	mm.nodesMu.Unlock()
+
+	close(quit)
+	if list != nil {
+		if err := list.Leave(5 * time.Second); err != nil {
 			log.Printf("[MEMBERSHIP] Leave error: %v", err)
 		}
-		if err := mm.list.Shutdown(); err != nil {
+		if err := list.Shutdown(); err != nil {
 			log.Printf("[MEMBERSHIP] Shutdown error: %v", err)
 		}
 	}
 	mm.wg.Wait()
-	mm.started = false
 }
 
 // Join is a no-op for memberlist (discovery is automatic via gossip).
@@ -129,19 +143,19 @@ func (mm *MemberlistMembership) Leave(nodeID string) error {
 	return nil
 }
 
-// GetNodes returns all known nodes.
+// GetNodes returns clones of all known nodes.
 func (mm *MemberlistMembership) GetNodes() []*Node {
 	mm.nodesMu.RLock()
 	defer mm.nodesMu.RUnlock()
 
 	nodes := make([]*Node, 0, len(mm.nodes))
 	for _, n := range mm.nodes {
-		nodes = append(nodes, n)
+		nodes = append(nodes, n.clone())
 	}
 	return nodes
 }
 
-// GetAliveNodes returns only alive nodes.
+// GetAliveNodes returns clones of alive nodes.
 func (mm *MemberlistMembership) GetAliveNodes() []*Node {
 	mm.nodesMu.RLock()
 	defer mm.nodesMu.RUnlock()
@@ -149,20 +163,20 @@ func (mm *MemberlistMembership) GetAliveNodes() []*Node {
 	var alive []*Node
 	for _, n := range mm.nodes {
 		if n.State == NodeStateAlive || n.State == NodeStateSuspect {
-			alive = append(alive, n)
+			alive = append(alive, n.clone())
 		}
 	}
 	return alive
 }
 
-// GetLocalNode returns the local node.
+// GetLocalNode returns a clone of the local node.
 func (mm *MemberlistMembership) GetLocalNode() *Node {
 	mm.nodesMu.RLock()
 	defer mm.nodesMu.RUnlock()
-	return mm.localNode
+	return mm.localNode.clone()
 }
 
-// GetNode returns a specific node by ID.
+// GetNode returns a cloned node by ID.
 func (mm *MemberlistMembership) GetNode(nodeID string) (*Node, error) {
 	mm.nodesMu.RLock()
 	defer mm.nodesMu.RUnlock()
@@ -170,7 +184,7 @@ func (mm *MemberlistMembership) GetNode(nodeID string) (*Node, error) {
 	if !ok {
 		return nil, fmt.Errorf("node %s not found", nodeID)
 	}
-	return node, nil
+	return node.clone(), nil
 }
 
 // Events returns a channel of membership events.
@@ -178,14 +192,14 @@ func (mm *MemberlistMembership) Events() <-chan MemberEvent {
 	return mm.eventCh
 }
 
-// GetClusterState returns the cluster state.
+// GetClusterState returns a deep copy of the cluster state.
 func (mm *MemberlistMembership) GetClusterState() *ClusterState {
 	mm.nodesMu.RLock()
 	defer mm.nodesMu.RUnlock()
 
 	nodesCopy := make(map[string]*Node, len(mm.nodes))
 	for k, v := range mm.nodes {
-		nodesCopy[k] = v
+		nodesCopy[k] = v.clone()
 	}
 
 	return &ClusterState{
@@ -197,12 +211,16 @@ func (mm *MemberlistMembership) GetClusterState() *ClusterState {
 
 // OnJoin registers a callback for node join events.
 func (mm *MemberlistMembership) OnJoin(cb func(node *Node)) {
+	mm.nodesMu.Lock()
 	mm.onJoinCb = cb
+	mm.nodesMu.Unlock()
 }
 
 // OnLeave registers a callback for node leave events.
 func (mm *MemberlistMembership) OnLeave(cb func(node *Node)) {
+	mm.nodesMu.Lock()
 	mm.onLeaveCb = cb
+	mm.nodesMu.Unlock()
 }
 
 // --- internal helpers ---
@@ -237,6 +255,13 @@ func (mm *MemberlistMembership) advertiseHost() string {
 }
 
 func (mm *MemberlistMembership) advertisePort() int {
+	_, portStr, err := net.SplitHostPort(mm.config.AdvertiseAddr)
+	if err == nil {
+		var port int
+		if _, scanErr := fmt.Sscanf(portStr, "%d", &port); scanErr == nil && port > 0 {
+			return port
+		}
+	}
 	return mm.bindPort()
 }
 
@@ -258,6 +283,9 @@ func (mm *MemberlistMembership) nodeFromMember(m *memberlist.Node) *Node {
 			node.GossipAddr = meta.GossipAddr
 			node.HTTPAddr = meta.HTTPAddr
 			node.RaftAddr = meta.RaftAddr
+			node.Rack = meta.Rack
+			node.Zone = meta.Zone
+			node.Region = meta.Region
 		}
 	}
 	return node
@@ -272,6 +300,9 @@ func (mm *MemberlistMembership) metaBytes() []byte {
 		GossipAddr:   mm.config.BindAddr,
 		HTTPAddr:     mm.config.HTTPAddr,
 		RaftAddr:     mm.config.RaftAddr,
+		Rack:         mm.config.Rack,
+		Zone:         mm.config.Zone,
+		Region:       mm.config.Region,
 	}
 	data, _ := json.Marshal(meta)
 	return data
@@ -292,6 +323,10 @@ type nodeMeta struct {
 	HTTPAddr string `json:"http_addr"`
 	// RaftAddr is the Raft transport advertise address.
 	RaftAddr string `json:"raft_addr"`
+	// Rack, Zone, and Region propagate topology labels for rack-aware placement.
+	Rack   string `json:"rack,omitempty"`
+	Zone   string `json:"zone,omitempty"`
+	Region string `json:"region,omitempty"`
 }
 
 // mlDelegate implements memberlist.Delegate for metadata exchange.
@@ -323,18 +358,19 @@ type mlEventDelegate struct {
 
 // NotifyJoin records a newly joined memberlist peer into local membership state.
 func (e *mlEventDelegate) NotifyJoin(member *memberlist.Node) {
-	e.mm.nodesMu.Lock()
 	node := e.mm.nodeFromMember(member)
+	e.mm.nodesMu.Lock()
 	e.mm.nodes[node.ID] = node
+	cb := e.mm.onJoinCb
 	e.mm.nodesMu.Unlock()
 
 	select {
-	case e.mm.eventCh <- MemberEvent{Type: EventTypeJoin, Node: node, Time: time.Now()}:
+	case e.mm.eventCh <- MemberEvent{Type: EventTypeJoin, Node: node.clone(), Time: time.Now()}:
 	default:
 	}
 
-	if e.mm.onJoinCb != nil {
-		e.mm.onJoinCb(node)
+	if cb != nil {
+		cb(node.clone())
 	}
 	log.Printf("[MEMBERSHIP] Node joined: %s at %s", member.Name, member.Address())
 }
@@ -345,6 +381,7 @@ func (e *mlEventDelegate) NotifyLeave(member *memberlist.Node) {
 	if node, ok := e.mm.nodes[member.Name]; ok {
 		node.State = NodeStateDead
 	}
+	cb := e.mm.onLeaveCb
 	e.mm.nodesMu.Unlock()
 
 	select {
@@ -352,8 +389,8 @@ func (e *mlEventDelegate) NotifyLeave(member *memberlist.Node) {
 	default:
 	}
 
-	if e.mm.onLeaveCb != nil {
-		e.mm.onLeaveCb(&Node{ID: member.Name})
+	if cb != nil {
+		cb(&Node{ID: member.Name})
 	}
 	log.Printf("[MEMBERSHIP] Node left: %s", member.Name)
 }

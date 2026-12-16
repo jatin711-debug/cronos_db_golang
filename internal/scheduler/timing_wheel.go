@@ -166,8 +166,12 @@ func (tw *TimingWheel) addTimerLocked(timer *Timer) error {
 		tw.overflowWheel.initialize()
 	}
 
-	// Add to overflow wheel (it will calculate its own delay based on its tick interval)
-	return tw.overflowWheel.addTimerLocked(timer)
+	// Add to overflow wheel under its own mutex (matching RemoveTimer/cascadeFromOverflow/clearLocked).
+	overflow := tw.overflowWheel
+	overflow.mu.Lock()
+	err := overflow.addTimerLocked(timer)
+	overflow.mu.Unlock()
+	return err
 }
 
 // insertTimer inserts a timer into the slot's list (at tail for FIFOish behavior, or head for speed - head is O(1))
@@ -246,12 +250,15 @@ func (tw *TimingWheel) Tick() {
 	tw.overflowRetry = nil
 	tw.mu.Unlock()
 
-	// Re-insert the deferred timers outside the wheel lock. AddTimers re-takes
-	// the lock briefly for the batch, but publishers are no longer blocked for
-	// the entire burst-recovery window.
+	// Re-insert deferred timers individually so a single duplicate EventID
+	// cannot roll back and drop the entire retry batch.
 	for len(retry) > 0 {
-		_ = tw.AddTimers(retry)
-		// AddTimers may have re-populated overflowRetry if the channel is still
+		for _, timer := range retry {
+			if err := tw.AddTimer(timer); err != nil {
+				tw.PutTimer(timer)
+			}
+		}
+		// AddTimer may have re-populated overflowRetry if the channel is still
 		// saturated; loop until stable. Guard against pathological livelock by
 		// bailing out (the next Tick will retry).
 		tw.mu.Lock()
@@ -470,12 +477,12 @@ func (tw *TimingWheel) clearLocked() int {
 // AdvanceTo advances the wheel tick-by-tick until targetTick, sleeping one
 // tickMs between advances. Returns an error if targetTick is in the past.
 func (tw *TimingWheel) AdvanceTo(targetTick int64) error {
-	if targetTick < tw.currentTick {
+	if targetTick < tw.GetCurrentTick() {
 		return fmt.Errorf("cannot advance backwards")
 	}
 
 	// Tick until we reach target
-	for tw.currentTick < targetTick {
+	for tw.GetCurrentTick() < targetTick {
 		tw.Tick()
 		time.Sleep(time.Duration(tw.tickMs) * time.Millisecond)
 	}
@@ -525,8 +532,11 @@ func (tw *TimingWheel) getStatsLocked() *SchedulerStats {
 // Close closes the timing wheel. Safe to call multiple times.
 func (tw *TimingWheel) Close() {
 	tw.quitOnce.Do(func() { close(tw.quit) })
-	if tw.overflowWheel != nil {
-		tw.overflowWheel.Close()
+	tw.mu.RLock()
+	overflow := tw.overflowWheel
+	tw.mu.RUnlock()
+	if overflow != nil {
+		overflow.Close()
 	}
 }
 
@@ -592,19 +602,31 @@ func (tw *TimingWheel) AddTimers(timers []*Timer) error {
 	for i, timer := range timers {
 		if err := tw.addTimerLocked(timer); err != nil {
 			for _, added := range timers[:i] {
-				for level := tw; level != nil; level = level.overflowWheel {
-					if level.timers[added.EventID] == added {
-						level.removeTimerFromList(added)
-						delete(level.timers, added.EventID)
-						added.SlotIndex = -1
-						break
-					}
-				}
+				tw.removeAddedLocked(added)
 			}
 			return err
 		}
 	}
 	return nil
+}
+
+// removeAddedLocked rolls back a timer added during AddTimers, locking
+// overflow wheels before mutating their maps/slots. Caller holds tw.mu.
+func (tw *TimingWheel) removeAddedLocked(added *Timer) bool {
+	if tw.timers[added.EventID] == added {
+		tw.removeTimerFromList(added)
+		delete(tw.timers, added.EventID)
+		added.SlotIndex = -1
+		return true
+	}
+	if tw.overflowWheel != nil {
+		overflow := tw.overflowWheel
+		overflow.mu.Lock()
+		removed := overflow.removeAddedLocked(added)
+		overflow.mu.Unlock()
+		return removed
+	}
+	return false
 }
 
 // GetCurrentTick returns the current tick in a thread-safe manner.

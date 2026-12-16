@@ -69,6 +69,7 @@ type DeadLetterQueue struct {
 
 	// Background retry worker
 	retryQuit chan struct{}
+	retryWG   sync.WaitGroup
 	retryFn   func(entry *DLQEntry) // callback to re-queue for delivery
 }
 
@@ -348,6 +349,9 @@ func (d *DeadLetterQueue) SetRetryCallback(fn func(entry *DLQEntry)) {
 // StartRetryWorker starts a background goroutine that retries DLQ entries
 // at the given interval. Call StopRetryWorker to shut it down.
 func (d *DeadLetterQueue) StartRetryWorker(interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
 	d.mu.Lock()
 	if d.retryQuit != nil {
 		d.mu.Unlock()
@@ -355,9 +359,11 @@ func (d *DeadLetterQueue) StartRetryWorker(interval time.Duration) {
 	}
 	quit := make(chan struct{})
 	d.retryQuit = quit
+	d.retryWG.Add(1)
 	d.mu.Unlock()
 
 	utils.GoSafe("dlq-retry-worker", func() {
+		defer d.retryWG.Done()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
@@ -372,7 +378,7 @@ func (d *DeadLetterQueue) StartRetryWorker(interval time.Duration) {
 	})
 }
 
-// StopRetryWorker stops the background retry worker.
+// StopRetryWorker stops the background retry worker and waits for it to exit.
 func (d *DeadLetterQueue) StopRetryWorker() {
 	d.mu.Lock()
 	if d.retryQuit != nil {
@@ -380,6 +386,7 @@ func (d *DeadLetterQueue) StopRetryWorker() {
 		d.retryQuit = nil
 	}
 	d.mu.Unlock()
+	d.retryWG.Wait()
 }
 
 func (d *DeadLetterQueue) retryAll() {

@@ -160,6 +160,11 @@ func (m *Manager) snapshotDue(partitionID int32) bool {
 // entry this node acknowledged is lost. Appends resume from where it ends.
 func (m *Manager) pullSnapshot(partitionID int32, leaderAddr string) {
 	m.mu.Lock()
+	pa := m.partitionAccessor
+	if pa == nil {
+		m.mu.Unlock()
+		return
+	}
 	if m.pulling == nil {
 		m.pulling = make(map[int32]bool)
 	}
@@ -172,10 +177,11 @@ func (m *Manager) pullSnapshot(partitionID int32, leaderAddr string) {
 		m.snapshotAt = make(map[int32]time.Time)
 	}
 	m.snapshotAt[partitionID] = time.Now()
-	pa := m.partitionAccessor
+	m.bgWG.Add(1)
 	m.mu.Unlock()
 
 	go func() {
+		defer m.bgWG.Done()
 		defer func() {
 			m.mu.Lock()
 			delete(m.pulling, partitionID)
