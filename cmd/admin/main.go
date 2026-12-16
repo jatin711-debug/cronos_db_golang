@@ -82,6 +82,7 @@ func main() {
 		consumerCmd(),
 		clusterCmd(),
 		adminCmd(),
+		schemaCmd(),
 		debugCmd(),
 		generateTokenCmd(),
 		restoreCmd(),

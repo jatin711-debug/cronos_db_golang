@@ -212,14 +212,14 @@ decides who waits for it:
 | `periodic` | at once; a background sync runs every `--flush-interval` (1 s) | up to one interval | load tests and development only: production mode refuses it |
 
 In `batch` and `every_event` a follower also syncs a replicated batch before
-it answers the leader ([`AppendReplicatedBatch`](../../internal/storage/wal.go)),
+it answers the leader ([`AppendReplicatedBatch`](../../internal/storage/wal_write.go)),
 so a publish acknowledged with min-insync 2 is on two disks. In `periodic` it
 is only in memory on those replicas until the next flush.
 
 Group commit is the classic way out of "sync is slow": one sync is as
 expensive for a thousand appends as for one, so let the appends that arrive
 while a sync is running ride on the next. See
-[`groupCommitSync`](../../internal/storage/wal.go).
+[`groupCommitSync`](../../internal/storage/wal_maintenance.go).
 
 **What it costs, and the alternatives.**
 
@@ -512,7 +512,7 @@ one loses nothing — without two machines ever accepting different histories.
   is marked *retiring*: elections ask it and count it, and it keeps its log.
   The leader stops replicating to it before it takes up the new assignment, and
   the mark is cleared once the remaining replicas hold the leader's log
-  ([`leadership.go`](../../internal/cluster/leadership.go), `releaseRetired`).
+  ([`leadership_placement.go`](../../internal/cluster/leadership_placement.go), `releaseRetired`).
   If the leader and a retiring replica both fail first, the partition waits for
   one of them rather than elect a replica that may lack acknowledged writes.
 - **Catching up.** A connected follower is sent the missing range from the

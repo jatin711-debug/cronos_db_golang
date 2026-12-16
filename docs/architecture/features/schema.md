@@ -7,11 +7,14 @@ Schema module provides topic schema registration and compatibility checks to red
 ## Key Files
 
 - [internal/schema/registry.go](../../../internal/schema/registry.go)
+- [internal/schema/ops.go](../../../internal/schema/ops.go) — offline validation, dry-run registration, and schema-directory audit helpers.
 - [internal/schema/compatibility.go](../../../internal/schema/compatibility.go)
 - [internal/schema/json_schema.go](../../../internal/schema/json_schema.go)
+- [internal/schema/legacy_json_schema.go](../../../internal/schema/legacy_json_schema.go)
 - [internal/schema/avro.go](../../../internal/schema/avro.go)
 - [internal/schema/protobuf.go](../../../internal/schema/protobuf.go)
-- [internal/api/admin_handler.go](../../../internal/api/admin_handler.go) — `ListSchemas`, `GetSchema`.
+- [internal/api/admin_handler.go](../../../internal/api/admin_handler.go) & [internal/api/web_handler.go](../../../internal/api/web_handler.go) — `ListSchemas`, `GetSchema`, and HTTP admin schema registration/validation/compatibility endpoints.
+- [cmd/admin/schema_cmd.go](../../../cmd/admin/schema_cmd.go) — `cronos-admin schema validate|check-dir|register`.
 
 ## Main Flow
 
@@ -21,11 +24,16 @@ Schema module provides topic schema registration and compatibility checks to red
 
 ## What the server exposes
 
-- The shipped server only reads the registry. It loads `<data-dir>/schemas/<topic>_v<N>.json` once at startup, and no RPC, flag or command registers a schema, so the registry is normally empty and every payload is accepted. Register through the Go package or place the version files before starting the node.
+- At startup each node loads `<data-dir>/schemas/<topic>_v<N>.json` into its local registry. At runtime, the HTTP admin API (all requiring global `"admin": true` when auth is enabled) exposes:
+  - `GET /api/admin/schemas` and `GET /api/admin/schema?topic=<t>&version=<v>` — read registered schemas (delegates to gRPC `AdminService.ListSchemas` / `GetSchema`, also used by the dashboard and `cronos-admin admin schema-list` / `schema-get`).
+  - `POST /api/admin/schemas` — compiles, checks compatibility, and atomically persists a new schema version on this node.
+  - `POST /api/admin/schema/validate` — dry-run validates a schema definition, compatibility against the latest registered version, and an optional sample payload without writing to disk.
+  - `PUT /api/admin/schema/compatibility` — updates a topic's in-memory compatibility mode on this node (`NONE`, `BACKWARD`, `FORWARD`, `FULL`; defaults to `BACKWARD` on restart).
+- `cronos-admin schema` wraps these workflows: `validate` (offline strict compile + optional payload check), `check-dir` (offline audit of `<data-dir>/schemas` flagging legacy fallbacks and invalid files), and `register` (calls `POST /api/admin/schemas` or `--dry-run` against `/api/admin/schema/validate`).
+- Schema files are local per node (not Raft-replicated). Keep the same schema files on every node; configuration distribution across cluster nodes is the operator's responsibility.
 - Unreadable or malformed schema files, unknown types, missing required envelope
   fields and duplicate topic versions fail startup. A failed reload preserves
-  the previous in-memory registry. Keep the same schema files on every node;
-  configuration distribution is the operator's responsibility.
+  the previous in-memory registry.
 - A stored JSON definition that is a JSON object but does not compile under the
   full validator below (for example an ECMAScript lookahead `pattern`, an
   external `$ref` or an empty `enum`, all accepted before v0.15.0) does not
@@ -34,8 +42,6 @@ Schema module provides topic schema registration and compatibility checks to red
   `required` and `items` (`internal/schema/legacy_json_schema.go`). Correcting
   the definition, or adding a version that compiles, enables full validation.
   `Register` always compiles strictly.
-- `AdminService.ListSchemas` (topic, latest version, compatibility mode) and `GetSchema` (one version of a topic; version 0 is the latest, `NotFound` when absent) are read-only and require global `"admin": true` when auth is enabled. The dashboard and `cronos-admin admin schema-list` / `schema-get` call them.
-- Compatibility modes are held in memory only and nothing in the server sets one, so `ListSchemas` reports `BACKWARD` for every topic.
 
 ## What JSON validation enforces
 

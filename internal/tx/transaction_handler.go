@@ -28,6 +28,13 @@ func NewHandler(pm *partition.PartitionManager) *Handler {
 	}
 }
 
+// Close stops the underlying transaction coordinator and its background recovery loop.
+func (h *Handler) Close() {
+	if h != nil && h.coordinator != nil {
+		h.coordinator.Stop()
+	}
+}
+
 // BeginTransaction starts a new distributed transaction.
 func (h *Handler) BeginTransaction(ctx context.Context, req *types.BeginTransactionRequest) (*types.BeginTransactionResponse, error) {
 	if req == nil || req.TransactionId == "" {

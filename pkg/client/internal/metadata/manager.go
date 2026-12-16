@@ -30,6 +30,9 @@ type Config struct {
 	StaticPartitionCount int
 	// OnRefresh is an optional callback after each refresh attempt.
 	OnRefresh func(duration time.Duration, err error)
+	// OnTopologyChange is an optional callback invoked after a successful refresh
+	// whenever partitions changed leader or discovered addresses were removed.
+	OnTopologyChange func(removedAddresses []string, changedPartitions []int32)
 }
 
 // Manager caches partition/leader metadata and refreshes it periodically.
@@ -44,6 +47,7 @@ type Manager struct {
 	leaderAddrByID map[string]string              // node ID → dial address
 	lastUpdated    time.Time                      // wall time of last successful refresh
 	stale          atomic.Bool                    // forces refresh on EnsureFresh when true
+	refreshNow     chan struct{}                  // coalesced wake-up signal for MarkStale
 
 	stopOnce sync.Once      // ensures Close is idempotent
 	stopCh   chan struct{}  // closed to stop the refresh loop
@@ -67,6 +71,7 @@ func NewManager(pool *connpool.Pool, cfg Config) *Manager {
 		cfg:            cfg,
 		partitions:     map[int32]*types.PartitionInfo{},
 		leaderAddrByID: cloneStringMap(cfg.NodeIDToAddress),
+		refreshNow:     make(chan struct{}, 1),
 		stopCh:         make(chan struct{}),
 	}
 }
@@ -85,8 +90,12 @@ func (m *Manager) Start(ctx context.Context) {
 				return
 			case <-m.stopCh:
 				return
+			case <-m.refreshNow:
+				refreshCtx, cancel := context.WithTimeout(ctx, m.cfg.RequestTimeout)
+				_ = m.Refresh(refreshCtx)
+				cancel()
 			case <-ticker.C:
-				refreshCtx, cancel := context.WithTimeout(context.Background(), m.cfg.RequestTimeout)
+				refreshCtx, cancel := context.WithTimeout(ctx, m.cfg.RequestTimeout)
 				_ = m.Refresh(refreshCtx)
 				cancel()
 			}
@@ -102,9 +111,26 @@ func (m *Manager) Close() {
 	})
 }
 
-// MarkStale forces next EnsureFresh call to refresh metadata.
+// MarkStale forces next EnsureFresh call to refresh metadata and wakes the
+// background refresh loop immediately.
 func (m *Manager) MarkStale() {
 	m.stale.Store(true)
+	select {
+	case m.refreshNow <- struct{}{}:
+	default:
+	}
+}
+
+// IsStaleOrExpired reports whether cached metadata has been marked stale or
+// exceeded its configured TTL.
+func (m *Manager) IsStaleOrExpired() bool {
+	if m.stale.Load() {
+		return true
+	}
+	m.mu.RLock()
+	expired := m.lastUpdated.IsZero() || time.Since(m.lastUpdated) > m.cfg.TTL
+	m.mu.RUnlock()
+	return expired
 }
 
 // Refresh fetches metadata from cluster nodes.
@@ -127,6 +153,10 @@ func (m *Manager) Refresh(ctx context.Context) error {
 
 	var lastErr error
 	for _, addr := range addresses {
+		if err := ctx.Err(); err != nil {
+			refreshErr = err
+			return err
+		}
 		client, err := m.pool.PartitionClient(addr)
 		if err != nil {
 			if addErr := m.pool.AddNode(ctx, addr); addErr == nil {
@@ -182,10 +212,20 @@ func (m *Manager) Refresh(ctx context.Context) error {
 
 		m.mu.Lock()
 		oldAddresses := m.leaderAddrByID
+		oldPartitions := m.partitions
 		m.partitions = partitions
 		m.leaderAddrByID = leaderAddrByID
 		m.lastUpdated = time.Now()
 		m.mu.Unlock()
+
+		var changedPartitions []int32
+		for pid, info := range partitions {
+			prev := oldPartitions[pid]
+			if prev == nil || prev.GetLeaderId() != info.GetLeaderId() {
+				changedPartitions = append(changedPartitions, pid)
+			}
+		}
+		var removedAddresses []string
 		if resp.GetDiscoveryVersion() > 0 {
 			keep := make(map[string]bool, len(leaderAddrByID))
 			for _, address := range leaderAddrByID {
@@ -194,10 +234,14 @@ func (m *Manager) Refresh(ctx context.Context) error {
 			for _, address := range oldAddresses {
 				if !keep[address] && !m.bootstrap[address] {
 					m.pool.RemoveNode(address)
+					removedAddresses = append(removedAddresses, address)
 				}
 			}
 		}
 		m.stale.Store(false)
+		if m.cfg.OnTopologyChange != nil && (len(removedAddresses) > 0 || len(changedPartitions) > 0) {
+			m.cfg.OnTopologyChange(removedAddresses, changedPartitions)
+		}
 		return nil
 	}
 

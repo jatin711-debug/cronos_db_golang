@@ -126,6 +126,7 @@ func (tl *txLog) write(txID TxID, status Status, partitionIDs []int32, createdAt
 		committedAt = &now
 	}
 
+	prev, existed := tl.records[txID]
 	tl.records[txID] = txRecord{
 		TxID:         string(txID),
 		Status:       status.String(),
@@ -134,15 +135,31 @@ func (tl *txLog) write(txID TxID, status Status, partitionIDs []int32, createdAt
 		CommittedAt:  committedAt,
 	}
 
-	return tl.persistLocked()
+	if err := tl.persistLocked(); err != nil {
+		if existed {
+			tl.records[txID] = prev
+		} else {
+			delete(tl.records, txID)
+		}
+		return err
+	}
+	return nil
 }
 
 func (tl *txLog) delete(txID TxID) error {
 	tl.mu.Lock()
 	defer tl.mu.Unlock()
 
+	prev, existed := tl.records[txID]
+	if !existed {
+		return nil
+	}
 	delete(tl.records, txID)
-	return tl.persistLocked()
+	if err := tl.persistLocked(); err != nil {
+		tl.records[txID] = prev
+		return err
+	}
+	return nil
 }
 
 // persistLocked writes the current records to disk atomically: write to a temp
@@ -165,21 +182,25 @@ func (tl *txLog) persistLocked() error {
 // Coordinator manages 2PC across partitions with a durable transaction log and
 // a background recovery loop for incomplete transactions.
 type Coordinator struct {
-	mu             sync.RWMutex
-	transactions   map[TxID]*Transaction
-	timeout        time.Duration
-	txLog          *txLog
-	txLocks        map[int32]*sync.Mutex // per-partition transaction locks
-	locksMu        sync.Mutex
-	quit           chan struct{}
-	pm             *partition.PartitionManager
-	failedAttempts map[TxID]int
-	nextRetryTime  map[TxID]time.Time
-	attemptsMu     sync.Mutex
+	mu                 sync.RWMutex
+	transactions       map[TxID]*Transaction
+	timeout            time.Duration
+	completedRetention time.Duration
+	txLog              *txLog
+	txLocks            map[int32]*sync.Mutex // per-partition transaction locks
+	locksMu            sync.Mutex
+	quit               chan struct{}
+	quitOnce           sync.Once
+	wg                 sync.WaitGroup
+	pm                 *partition.PartitionManager
+	failedAttempts     map[TxID]int
+	nextRetryTime      map[TxID]time.Time
+	attemptsMu         sync.Mutex
 }
 
 // Transaction tracks an in-memory distributed transaction and its participants.
 type Transaction struct {
+	mu sync.Mutex // serializes Prepare/Commit/Abort for this transaction
 	// ID is the unique transaction identifier.
 	ID TxID
 	// Participants are the resource managers taking part in this transaction.
@@ -187,25 +208,37 @@ type Transaction struct {
 	// Status is the current 2PC status.
 	Status Status
 	// CreatedAt is when the transaction was begun.
-	CreatedAt time.Time
+	CreatedAt   time.Time
+	completedAt time.Time
 }
 
 // NewCoordinator creates a 2PC coordinator with the given per-operation timeout
 // and durable log under dataDir. It loads existing log records and starts recovery.
 func NewCoordinator(timeout time.Duration, dataDir string) *Coordinator {
+	retention := 10 * time.Minute
+	if timeout > 0 && 10*timeout > retention {
+		retention = 10 * timeout
+	}
 	c := &Coordinator{
-		transactions:   make(map[TxID]*Transaction),
-		timeout:        timeout,
-		txLog:          newTxLog(dataDir),
-		txLocks:        make(map[int32]*sync.Mutex),
-		quit:           make(chan struct{}),
-		failedAttempts: make(map[TxID]int),
-		nextRetryTime:  make(map[TxID]time.Time),
+		transactions:       make(map[TxID]*Transaction),
+		timeout:            timeout,
+		completedRetention: retention,
+		txLog:              newTxLog(dataDir),
+		txLocks:            make(map[int32]*sync.Mutex),
+		quit:               make(chan struct{}),
+		failedAttempts:     make(map[TxID]int),
+		nextRetryTime:      make(map[TxID]time.Time),
 	}
 	// Load existing transactions and rebuild in-memory state
-	_ = c.txLog.load()
+	if err := c.txLog.load(); err != nil {
+		slog.Error("Failed to load transaction log on startup", "error", err)
+	}
 	c.recoverTransactions()
-	go c.recoveryLoop()
+	c.wg.Add(1)
+	utils.GoSafe("tx-recovery", func() {
+		defer c.wg.Done()
+		c.recoveryLoop()
+	})
 	return c
 }
 
@@ -248,14 +281,19 @@ func (c *Coordinator) recoverTransactions() {
 func (c *Coordinator) SetPartitionManager(pm *partition.PartitionManager) {
 	c.mu.Lock()
 	c.pm = pm
-	// Wire PM to all recovered transaction participants
+	// Wire PM to all recovered transaction participants using a fresh slice copy
+	// so concurrent readers never observe an in-place slice mutation.
 	for _, tx := range c.transactions {
+		cloned := make([]Participant, len(tx.Participants))
 		for i, p := range tx.Participants {
 			if pp, ok := p.(PartitionParticipant); ok {
 				pp.PM = pm
-				tx.Participants[i] = pp
+				cloned[i] = pp
+			} else {
+				cloned[i] = p
 			}
 		}
+		tx.Participants = cloned
 	}
 	c.mu.Unlock()
 
@@ -265,11 +303,15 @@ func (c *Coordinator) SetPartitionManager(pm *partition.PartitionManager) {
 
 // RecoverPreparedLocks scans all active partitions for prepared transactions and locks them.
 func (c *Coordinator) RecoverPreparedLocks() {
-	if c.pm == nil {
+	c.mu.RLock()
+	pm := c.pm
+	c.mu.RUnlock()
+	if pm == nil {
 		return
 	}
 
-	partitions := c.pm.ListPartitions()
+	recoveredParts := make(map[TxID][]int32)
+	partitions := pm.ListPartitions()
 	for _, part := range partitions {
 		if part.Wal == nil {
 			continue
@@ -302,27 +344,35 @@ func (c *Coordinator) RecoverPreparedLocks() {
 			}
 		}
 
-		// Re-acquire locks for any prepared transactions
 		for txID := range activePrepared {
 			slog.Info("Recovered active prepared transaction from WAL; will re-drive resolution", "tx_id", txID, "partition", part.ID)
-			// Note: we intentionally do NOT lock the partition here. The recovery
-			// loop (and any explicit Commit/Abort) will acquire locks via
-			// acquireLocks(), which is deadlock-free because it sorts by partition
-			// ID. Locking here without ever releasing caused a permanent lock leak.
-
-			// Ensure the transaction exists in memory so GetStatus can report it
-			// and the recovery loop can re-drive resolution when a txLog record is
-			// also present.
-			c.mu.Lock()
 			id := TxID(txID)
-			if _, exists := c.transactions[id]; !exists {
-				c.transactions[id] = &Transaction{
-					ID:        id,
-					Status:    StatusPending,
-					CreatedAt: time.Now(),
-				}
+			recoveredParts[id] = append(recoveredParts[id], part.ID)
+		}
+	}
+
+	for id, pids := range recoveredParts {
+		sort.Slice(pids, func(i, j int) bool { return pids[i] < pids[j] })
+		participants := make([]Participant, 0, len(pids))
+		for _, pid := range pids {
+			participants = append(participants, PartitionParticipant{PartitionID: pid, PM: pm})
+		}
+		now := time.Now()
+		c.mu.Lock()
+		_, exists := c.transactions[id]
+		if !exists {
+			c.transactions[id] = &Transaction{
+				ID:           id,
+				Participants: participants,
+				Status:       StatusPending,
+				CreatedAt:    now,
 			}
-			c.mu.Unlock()
+		}
+		c.mu.Unlock()
+		if !exists {
+			if err := c.txLog.write(id, StatusPending, pids, now); err != nil {
+				slog.Warn("Failed to persist recovered WAL prepared transaction", "tx_id", id, "error", err)
+			}
 		}
 	}
 }
@@ -376,48 +426,54 @@ func releaseLocks(locks []*sync.Mutex) {
 // Begin starts a new distributed transaction.
 func (c *Coordinator) Begin(txID TxID, participants []Participant) (*Transaction, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	if _, exists := c.transactions[txID]; exists {
+		c.mu.Unlock()
 		return nil, fmt.Errorf("transaction %s already exists", txID)
 	}
 
-	// Inject the partition manager into any PartitionParticipant that lacks one.
-	// Callers (e.g. the gRPC TransactionService handler) build participants with
-	// only a PartitionID; without PM wired, Prepare/Commit silently write no WAL
-	// markers — a durable no-op. Centralizing the injection here makes every entry
-	// path correct.
+	// Copy participants slice and inject partition manager where missing.
+	wired := make([]Participant, len(participants))
+	copy(wired, participants)
 	if c.pm != nil {
-		for i, p := range participants {
+		for i, p := range wired {
 			if pp, ok := p.(PartitionParticipant); ok && pp.PM == nil {
 				pp.PM = c.pm
-				participants[i] = pp
+				wired[i] = pp
 			}
 		}
 	}
 
 	tx := &Transaction{
 		ID:           txID,
-		Participants: participants,
+		Participants: wired,
 		Status:       StatusPending,
 		CreatedAt:    time.Now(),
 	}
+	// Hold tx.mu while persisting outside c.mu so disk sync does not stall
+	// unrelated transactions and no concurrent Prepare/Commit/Abort can race
+	// before Begin finishes persisting.
+	tx.mu.Lock()
 	c.transactions[txID] = tx
+	c.mu.Unlock()
 
-	// Persist pending state
-	partitionIDs := extractPartitionIDs(participants)
+	partitionIDs := extractPartitionIDs(wired)
 	if err := c.txLog.write(txID, StatusPending, partitionIDs, tx.CreatedAt); err != nil {
+		c.mu.Lock()
+		delete(c.transactions, txID)
+		c.mu.Unlock()
+		tx.mu.Unlock()
 		return nil, fmt.Errorf("persist pending transaction: %w", err)
 	}
+	tx.mu.Unlock()
 
 	return tx, nil
 }
 
 // Prepare runs phase 1 (prepare) only and persists prepared state.
 func (c *Coordinator) Prepare(ctx context.Context, txID TxID) error {
-	c.mu.Lock()
+	c.mu.RLock()
 	tx, ok := c.transactions[txID]
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	if !ok {
 		return fmt.Errorf("transaction %s not found", txID)
 	}
@@ -425,8 +481,15 @@ func (c *Coordinator) Prepare(ctx context.Context, txID TxID) error {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+
+	c.mu.RLock()
+	participants := tx.Participants
+	c.mu.RUnlock()
+
 	// Acquire locks for all participant partitions.
-	locks, err := c.acquireLocks(tx.Participants)
+	locks, err := c.acquireLocks(participants)
 	if err != nil {
 		return fmt.Errorf("acquire locks: %w", err)
 	}
@@ -446,30 +509,30 @@ func (c *Coordinator) Prepare(ctx context.Context, txID TxID) error {
 		return fmt.Errorf("transaction %s already aborted", txID)
 	}
 
-	for _, p := range tx.Participants {
+	for _, p := range participants {
 		if err := p.Prepare(ctx, txID); err != nil {
-			_ = c.abortLocked(ctx, tx)
+			_ = c.abortLocked(ctx, tx, participants)
 			return fmt.Errorf("prepare failed: %w", err)
 		}
+	}
+
+	partitionIDs := extractPartitionIDs(participants)
+	if err := c.txLog.write(txID, StatusPrepared, partitionIDs, tx.CreatedAt); err != nil {
+		return fmt.Errorf("persist prepared transaction: %w", err)
 	}
 
 	c.mu.Lock()
 	tx.Status = StatusPrepared
 	c.mu.Unlock()
 
-	partitionIDs := extractPartitionIDs(tx.Participants)
-	if err := c.txLog.write(txID, StatusPrepared, partitionIDs, tx.CreatedAt); err != nil {
-		return fmt.Errorf("persist prepared transaction: %w", err)
-	}
-
 	return nil
 }
 
 // Commit runs two-phase commit.
 func (c *Coordinator) Commit(ctx context.Context, txID TxID) error {
-	c.mu.Lock()
+	c.mu.RLock()
 	tx, ok := c.transactions[txID]
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	if !ok {
 		return fmt.Errorf("transaction %s not found", txID)
 	}
@@ -477,47 +540,56 @@ func (c *Coordinator) Commit(ctx context.Context, txID TxID) error {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+
+	c.mu.RLock()
+	participants := tx.Participants
+	c.mu.RUnlock()
+
 	// Acquire locks for all participant partitions
-	locks, err := c.acquireLocks(tx.Participants)
+	locks, err := c.acquireLocks(participants)
 	if err != nil {
 		return fmt.Errorf("acquire locks: %w", err)
 	}
 	defer releaseLocks(locks)
 
-	c.mu.Lock()
+	c.mu.RLock()
 	status := tx.Status
-	c.mu.Unlock()
+	c.mu.RUnlock()
 
 	if status == StatusAborted {
 		return fmt.Errorf("transaction %s already aborted", txID)
 	}
 	if status == StatusCommitted {
-		return nil
+		// Ensure any leftover committed log record is cleaned up.
+		return c.txLog.delete(txID)
 	}
 	// Phase 1: Prepare (only if status is pending)
 	if status == StatusPending {
-		for _, p := range tx.Participants {
+		for _, p := range participants {
 			if err := p.Prepare(ctx, txID); err != nil {
-				c.abortLocked(ctx, tx)
+				_ = c.abortLocked(ctx, tx, participants)
 				return fmt.Errorf("prepare failed: %w", err)
 			}
+		}
+
+		// Persist prepared state before mutating in-memory status.
+		partitionIDs := extractPartitionIDs(participants)
+		if err := c.txLog.write(txID, StatusPrepared, partitionIDs, tx.CreatedAt); err != nil {
+			return fmt.Errorf("persist prepared transaction: %w", err)
 		}
 
 		c.mu.Lock()
 		tx.Status = StatusPrepared
 		c.mu.Unlock()
-
-		// Persist prepared state
-		partitionIDs := extractPartitionIDs(tx.Participants)
-		if err := c.txLog.write(txID, StatusPrepared, partitionIDs, tx.CreatedAt); err != nil {
-			return fmt.Errorf("persist prepared transaction: %w", err)
-		}
 	}
 	// StatusPrepared or StatusCommitting means Prepare already succeeded; skip
 	// to Phase 2.
 
 	// Persist the coordinator decision before any participant can commit.
-	if err := c.txLog.write(txID, StatusCommitting, extractPartitionIDs(tx.Participants), tx.CreatedAt); err != nil {
+	partitionIDs := extractPartitionIDs(participants)
+	if err := c.txLog.write(txID, StatusCommitting, partitionIDs, tx.CreatedAt); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -525,7 +597,7 @@ func (c *Coordinator) Commit(ctx context.Context, txID TxID) error {
 	c.mu.Unlock()
 	// Phase 2: Commit
 	var commitErr error
-	for _, p := range tx.Participants {
+	for _, p := range participants {
 		if err := p.Commit(ctx, txID); err != nil {
 			commitErr = err
 			// Log and continue — recovery will finish this
@@ -535,26 +607,24 @@ func (c *Coordinator) Commit(ctx context.Context, txID TxID) error {
 	if commitErr != nil {
 		// Partial failure: stay in Committing so recovery re-drives the commit.
 		// Do NOT transition to Committed or delete the log record yet.
-		c.mu.Lock()
-		tx.Status = StatusCommitting
-		c.mu.Unlock()
-
-		partitionIDs := extractPartitionIDs(tx.Participants)
 		if err := c.txLog.write(txID, StatusCommitting, partitionIDs, tx.CreatedAt); err != nil {
 			return fmt.Errorf("commit partially failed (%v) and could not persist committing state: %w", commitErr, err)
 		}
+		c.mu.Lock()
+		tx.Status = StatusCommitting
+		c.mu.Unlock()
 		return fmt.Errorf("commit partially failed: %w", commitErr)
 	}
 
-	// Full success: now safe to mark committed and remove the log.
-	c.mu.Lock()
-	tx.Status = StatusCommitted
-	c.mu.Unlock()
-
-	partitionIDs := extractPartitionIDs(tx.Participants)
+	// Full success: persist committed state before updating in-memory status, then remove the log.
 	if err := c.txLog.write(txID, StatusCommitted, partitionIDs, tx.CreatedAt); err != nil {
 		return fmt.Errorf("persist committed transaction: %w", err)
 	}
+	c.mu.Lock()
+	tx.Status = StatusCommitted
+	tx.completedAt = time.Now()
+	c.mu.Unlock()
+
 	if err := c.txLog.delete(txID); err != nil {
 		return fmt.Errorf("delete committed transaction log: %w", err)
 	}
@@ -563,9 +633,9 @@ func (c *Coordinator) Commit(ctx context.Context, txID TxID) error {
 
 // Abort aborts a transaction.
 func (c *Coordinator) Abort(ctx context.Context, txID TxID) error {
-	c.mu.Lock()
+	c.mu.RLock()
 	tx, ok := c.transactions[txID]
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	if !ok {
 		return fmt.Errorf("transaction %s not found", txID)
 	}
@@ -578,18 +648,25 @@ func (c *Coordinator) abortInternal(ctx context.Context, tx *Transaction) error 
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+
+	c.mu.RLock()
+	participants := tx.Participants
+	c.mu.RUnlock()
+
 	// Acquire locks for all participant partitions
-	locks, err := c.acquireLocks(tx.Participants)
+	locks, err := c.acquireLocks(participants)
 	if err != nil {
 		return fmt.Errorf("acquire locks: %w", err)
 	}
 	defer releaseLocks(locks)
 
-	return c.abortLocked(ctx, tx)
+	return c.abortLocked(ctx, tx, participants)
 }
 
-// abortLocked requires the participant locks to be held by the caller.
-func (c *Coordinator) abortLocked(ctx context.Context, tx *Transaction) error {
+// abortLocked requires tx.mu and the participant locks to be held by the caller.
+func (c *Coordinator) abortLocked(ctx context.Context, tx *Transaction, participants []Participant) error {
 	c.mu.RLock()
 	status := tx.Status
 	c.mu.RUnlock()
@@ -597,20 +674,28 @@ func (c *Coordinator) abortLocked(ctx context.Context, tx *Transaction) error {
 		return fmt.Errorf("transaction %s has a commit decision", tx.ID)
 	}
 	if status == StatusAborted {
-		return nil
+		return c.txLog.delete(tx.ID)
 	}
-	for _, p := range tx.Participants {
-		_ = p.Abort(ctx, tx.ID)
+	var abortErr error
+	for _, p := range participants {
+		if err := p.Abort(ctx, tx.ID); err != nil {
+			abortErr = err
+		}
+	}
+	if abortErr != nil {
+		// Retain the txLog record so recovery retries aborting failed participants.
+		return fmt.Errorf("abort partially failed: %w", abortErr)
 	}
 
-	c.mu.Lock()
-	tx.Status = StatusAborted
-	c.mu.Unlock()
-
-	partitionIDs := extractPartitionIDs(tx.Participants)
+	partitionIDs := extractPartitionIDs(participants)
 	if err := c.txLog.write(tx.ID, StatusAborted, partitionIDs, tx.CreatedAt); err != nil {
 		return fmt.Errorf("persist aborted transaction: %w", err)
 	}
+	c.mu.Lock()
+	tx.Status = StatusAborted
+	tx.completedAt = time.Now()
+	c.mu.Unlock()
+
 	if err := c.txLog.delete(tx.ID); err != nil {
 		return fmt.Errorf("delete aborted transaction log: %w", err)
 	}
@@ -694,20 +779,22 @@ func (c *Coordinator) recover() {
 				cancel()
 			}
 		case "prepared":
-			// A prepare vote is not a commit decision. Await an explicit decision.
-			continue
+			// A prepare vote is not a commit decision. Presume abort once the
+			// transaction exceeds timeout so crashed clients cannot orphan it.
+			if inMemStatus != StatusPrepared {
+				continue
+			}
+			if c.timeout > 0 && now.Sub(r.CreatedAt) > c.timeout {
+				ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+				err = c.Abort(ctx, txID)
+				cancel()
+			}
 		case "committing":
 			if inMemStatus != StatusCommitting && inMemStatus != StatusPrepared {
 				continue
 			}
-			// Re-run commit for transactions that were in the middle of commit
-			// when the process crashed. If the in-memory status is still
-			// Prepared, we advance it first so Commit can proceed normally.
-			if inMemStatus == StatusPrepared {
-				c.mu.Lock()
-				tx.Status = StatusCommitting
-				c.mu.Unlock()
-			}
+			// Re-run commit under tx.mu and participant locks (Commit accepts
+			// both StatusPrepared and StatusCommitting without racy pre-mutation).
 			ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
 			err = c.Commit(ctx, txID)
 			cancel()
@@ -715,18 +802,26 @@ func (c *Coordinator) recover() {
 			if inMemStatus != StatusCommitted {
 				continue // Already fully committed or deleted
 			}
-			// Re-run commit for partially committed transactions
-			ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
-			err = c.Commit(ctx, txID)
-			cancel()
+			// Clean up any leftover committed log record.
+			err = c.txLog.delete(txID)
+		case "aborted":
+			if inMemStatus != StatusAborted {
+				continue
+			}
+			err = c.txLog.delete(txID)
 		}
 
 		c.attemptsMu.Lock()
 		if err != nil {
 			attempts := c.failedAttempts[txID] + 1
 			c.failedAttempts[txID] = attempts
-			// Exponential backoff: 2^attempts seconds, capped at 5 minutes (300 seconds)
-			backoffSecs := int64(1) << attempts
+			// Exponential backoff: 2^attempts seconds, capped at 5 minutes (300 seconds).
+			// Cap the shift exponent first to avoid signed 64-bit overflow.
+			shift := attempts
+			if shift > 9 {
+				shift = 9
+			}
+			backoffSecs := int64(1) << shift
 			if backoffSecs > 300 {
 				backoffSecs = 300
 			}
@@ -738,11 +833,29 @@ func (c *Coordinator) recover() {
 		}
 		c.attemptsMu.Unlock()
 	}
+
+	c.pruneCompleted(now)
 }
 
-// Stop halts the recovery loop.
+// pruneCompleted evicts terminal transactions older than completedRetention so
+// Coordinator.transactions stays bounded in long-running processes.
+func (c *Coordinator) pruneCompleted(now time.Time) {
+	if c.completedRetention <= 0 {
+		return
+	}
+	c.mu.Lock()
+	for id, tx := range c.transactions {
+		if (tx.Status == StatusCommitted || tx.Status == StatusAborted) && !tx.completedAt.IsZero() && now.Sub(tx.completedAt) >= c.completedRetention {
+			delete(c.transactions, id)
+		}
+	}
+	c.mu.Unlock()
+}
+
+// Stop halts the recovery loop and waits for it to exit. Safe to call multiple times.
 func (c *Coordinator) Stop() {
-	close(c.quit)
+	c.quitOnce.Do(func() { close(c.quit) })
+	c.wg.Wait()
 }
 
 // parseStatus converts a string status back to a Status enum.

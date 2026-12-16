@@ -119,7 +119,7 @@ func TestDispatcher_NewDispatcherWithDLQ(t *testing.T) {
 	if d == nil {
 		t.Fatal("NewDispatcherWithDLQ should not return nil")
 	}
-	if d.dlq == nil {
+	if d.dlq.Load() == nil {
 		t.Error("dlq should be set")
 	}
 	d.Close()
@@ -378,7 +378,7 @@ func TestDispatcher_SetDLQ(t *testing.T) {
 
 	d.SetDLQ(dlq)
 
-	if d.dlq == nil {
+	if d.dlq.Load() == nil {
 		t.Error("dlq should be set")
 	}
 }

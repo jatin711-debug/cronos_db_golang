@@ -166,38 +166,42 @@ func DefaultConfig(bootstrapAddresses ...string) Config {
 func (c Config) withDefaults() Config {
 	out := c
 
-	if out.ConnectionsPerNode <= 0 {
+	if out.ConnectionsPerNode == 0 {
 		out.ConnectionsPerNode = defaultConnectionsPerNode
 	}
-	if out.DialTimeout <= 0 {
+	if out.DialTimeout == 0 {
 		out.DialTimeout = defaultDialTimeout
 	}
-	if out.RequestTimeout <= 0 {
+	if out.RequestTimeout == 0 {
 		out.RequestTimeout = defaultRequestTimeout
 	}
-	if out.KeepaliveTime <= 0 {
+	if out.KeepaliveTime == 0 {
 		out.KeepaliveTime = defaultKeepaliveTime
 	}
-	if out.KeepaliveTimeout <= 0 {
+	if out.KeepaliveTimeout == 0 {
 		out.KeepaliveTimeout = defaultKeepaliveTimeout
 	}
-	if out.MaxRecvMsgSize <= 0 {
+	if out.MaxRecvMsgSize == 0 {
 		out.MaxRecvMsgSize = defaultMaxRecvMsgSize
 	}
-	if out.MaxSendMsgSize <= 0 {
+	if out.MaxSendMsgSize == 0 {
 		out.MaxSendMsgSize = defaultMaxSendMsgSize
 	}
-	if out.ReadBufferSize <= 0 {
+	if out.ReadBufferSize == 0 {
 		out.ReadBufferSize = defaultReadBufferSize
 	}
-	if out.WriteBufferSize <= 0 {
+	if out.WriteBufferSize == 0 {
 		out.WriteBufferSize = defaultWriteBufferSize
 	}
-	if out.Metadata.TTL <= 0 {
+	if out.Metadata.TTL == 0 {
 		out.Metadata.TTL = defaultMetadataTTL
 	}
-	if out.Metadata.RefreshInterval <= 0 {
-		out.Metadata.RefreshInterval = defaultMetadataRefresh
+	if out.Metadata.RefreshInterval == 0 {
+		if out.Metadata.TTL > 0 && out.Metadata.TTL < defaultMetadataRefresh {
+			out.Metadata.RefreshInterval = out.Metadata.TTL
+		} else {
+			out.Metadata.RefreshInterval = defaultMetadataRefresh
+		}
 	}
 	if out.Security.BearerScheme == "" {
 		out.Security.BearerScheme = "Bearer"
@@ -208,7 +212,7 @@ func (c Config) withDefaults() Config {
 	if out.Hooks == nil {
 		out.Hooks = NopHooks{}
 	}
-	if out.CircuitBreaker.Timeout <= 0 {
+	if out.CircuitBreaker.Timeout == 0 {
 		out.CircuitBreaker.Timeout = 10 * time.Second
 	}
 

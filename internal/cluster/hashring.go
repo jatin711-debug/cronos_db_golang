@@ -158,35 +158,45 @@ func (h *HashRing) getNodesLocked(key string, n int) []string {
 	// For typical replication factors (n=3), linear scan is ~20x faster
 	// than map allocation + lookup.
 	nodes := make([]string, 0, n)
+	fallback := make([]string, 0, n)
 	usedRacks := make(map[string]struct{})
+
+	contains := func(list []string, target string) bool {
+		for _, existing := range list {
+			if existing == target {
+				return true
+			}
+		}
+		return false
+	}
 
 	for i := 0; i < len(h.ring) && len(nodes) < n; i++ {
 		nodeIdx := (idx + i) % len(h.ring)
 		nodeID := h.nodeMap[h.ring[nodeIdx]]
-		// Linear scan for dedup — faster than map for n <= ~10
-		found := false
-		for _, existing := range nodes {
-			if existing == nodeID {
-				found = true
-				break
-			}
-		}
-		if found {
+		if contains(nodes, nodeID) {
 			continue
 		}
 
-		// Topology-aware placement: avoid same rack if possible
+		// Topology-aware placement: prefer distinct racks first, and keep
+		// skipped same-rack nodes in ring order as fallback so we never drop
+		// replicas when len(distinctRacks) < n.
 		if topo, ok := h.topology[nodeID]; ok && topo.Rack != "" {
 			if _, used := usedRacks[topo.Rack]; used {
-				// Only skip same-rack if we have enough candidates left
-				remaining := len(h.nodes) - len(nodes)
-				if remaining > n-len(nodes) {
-					continue
+				if !contains(fallback, nodeID) {
+					fallback = append(fallback, nodeID)
 				}
+				continue
 			}
 			usedRacks[topo.Rack] = struct{}{}
 		}
 
+		nodes = append(nodes, nodeID)
+	}
+
+	for _, nodeID := range fallback {
+		if len(nodes) >= n {
+			break
+		}
 		nodes = append(nodes, nodeID)
 	}
 

@@ -10,7 +10,6 @@ import (
 	"math"
 	"math/rand"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,351 +41,6 @@ func newInstanceID() string {
 // error reconnects with. A subscription has no end of its own: a server ends
 // one when it shuts down or stops leading the partition.
 var errStreamEnded = errors.New("the server ended the subscription")
-
-// AckMode controls whether acknowledgements are sent automatically or manually.
-type AckMode string
-
-const (
-	// AckModeAuto acks successful handler returns without an explicit Ack call.
-	AckModeAuto AckMode = "auto"
-	// AckModeManual requires the handler to call Delivery.Ack* methods.
-	AckModeManual AckMode = "manual"
-)
-
-// CommitStrategy controls whether ack RPCs are flushed asynchronously or synchronously.
-type CommitStrategy string
-
-const (
-	// CommitStrategyAsync batches acks and flushes in the background.
-	CommitStrategyAsync CommitStrategy = "async"
-	// CommitStrategySync makes Delivery.Ack, AckSuccess and AckFailure return
-	// the server's answer: nil once it recorded the acknowledgement, otherwise
-	// its refusal, or an error when the stream ended or the context expired.
-	CommitStrategySync CommitStrategy = "sync"
-)
-
-// Assignment carries consumer assignment details for callback hooks.
-type Assignment struct {
-	// Topic is the subscribed topic.
-	Topic string
-	// ConsumerGroup is the consumer group ID.
-	ConsumerGroup string
-	// PartitionID is the partition this subscription is consuming.
-	PartitionID int32
-	// SubscriptionID is the client-generated or server-visible subscription identifier.
-	SubscriptionID string
-	// NodeAddress is the gRPC address of the node serving the stream.
-	NodeAddress string
-}
-
-// OffsetCheckpointStore persists a consumer group's progress on a partition for
-// resume across process restarts. The consumer saves only the completion floor
-// that the server reports in its answer to a successful acknowledgement: every
-// offset below it is complete. It does not save the offset after the last
-// acknowledged delivery, because events are delivered in schedule order, not
-// offset order.
-type OffsetCheckpointStore interface {
-	// LoadOffset returns the last saved floor, or a negative value (the
-	// consumer treats any negative value as "no checkpoint") when missing.
-	LoadOffset(ctx context.Context, consumerGroup string, topic string, partitionID int32) (int64, error)
-	// SaveOffset records the completion floor. The parameter is named
-	// nextOffset for compatibility. The consumer calls it only with values >= 0.
-	SaveOffset(ctx context.Context, consumerGroup string, topic string, partitionID int32, nextOffset int64) error
-}
-
-// Delivery wraps a server delivery payload for handler processing and ack control.
-type Delivery struct {
-	// Event is the single event when the server did not batch deliveries.
-	Event *types.Event
-	// Batch is a multi-event delivery payload when the server batches.
-	Batch []*types.Event
-	// DeliveryID is the server-assigned ID required for Ack RPCs.
-	DeliveryID string
-	// Attempt is the 1-based delivery attempt count from the server.
-	Attempt int32
-
-	acker *deliveryAcker // internal ack sender bound to this subscription stream
-}
-
-// LastOffset returns the offset of the last event in this delivery payload, or
-// -1 when it holds none. That is the highest offset unless the batch is out of
-// offset order, as servers up to v0.6.0 could send it.
-func (d Delivery) LastOffset() int64 {
-	if len(d.Batch) > 0 {
-		return d.Batch[len(d.Batch)-1].GetOffset()
-	}
-	if d.Event != nil {
-		return d.Event.GetOffset()
-	}
-	return -1
-}
-
-// AckSuccess commits successful processing for this delivery.
-func (d Delivery) AckSuccess(ctx context.Context) error {
-	return d.Ack(ctx, true, d.LastOffset()+1, nil)
-}
-
-// AckFailure marks this delivery failed for retry/dead-letter handling.
-func (d Delivery) AckFailure(ctx context.Context, processingErr error) error {
-	return d.Ack(ctx, false, d.LastOffset()+1, processingErr)
-}
-
-// Ack sends an acknowledgement for this delivery. A delivery is acknowledged
-// once: later calls return the result of the first. For success, nextOffset
-// must be the highest offset of the delivered events plus one; the server
-// refuses any other value (AckSuccess passes it). A failure acknowledgement's
-// nextOffset is not checked. With the default asynchronous CommitStrategy the
-// call returns once the acknowledgement is queued and a refusal is reported
-// only to an ErrorHook; with CommitStrategySync it returns the server's answer.
-func (d Delivery) Ack(ctx context.Context, success bool, nextOffset int64, processingErr error) error {
-	if d.acker == nil {
-		return fmt.Errorf("delivery ack is unavailable")
-	}
-	ack := &types.AckRequest{
-		DeliveryId: d.DeliveryID,
-		Success:    success,
-		NextOffset: nextOffset,
-	}
-	if processingErr != nil {
-		ack.Error = processingErr.Error()
-	}
-	return d.acker.send(ctx, ack)
-}
-
-// Decode decodes a single-event delivery payload using the provided codec.
-func (d Delivery) Decode(codec Codec, out any) error {
-	if d.Event == nil {
-		return fmt.Errorf("decode requires a single event delivery")
-	}
-	return DecodePayload(codec, d.Event.GetPayload(), out)
-}
-
-// MessageHandler is invoked by the consumer for each delivery.
-type MessageHandler func(context.Context, Delivery) error
-
-// ConsumerConfig controls consumer stream lifecycle, ack behavior, and reconnect policy.
-type ConsumerConfig struct {
-	// Topic is the topic to subscribe to (required).
-	Topic string
-	// ConsumerGroup is the consumer group ID used for offset tracking (required).
-	ConsumerGroup string
-	// SubscriptionID optionally labels this subscription; empty lets the client
-	// generate one that no other process uses. Two consumers of one group must
-	// not share an ID. The server sees it with a suffix that changes on every
-	// connection, so that a connection the server has not yet noticed is gone
-	// cannot stand in the way of the one that replaces it.
-	SubscriptionID string
-
-	// PartitionID pins the subscription to one partition. -1 consumes every
-	// partition of the cluster, one stream per partition: publishes are spread
-	// over partitions by message ID or partition key, so a single partition only
-	// carries part of a topic. The handler then runs concurrently across
-	// partitions and must be safe for concurrent use.
-	PartitionID int32
-	// StartOffset is the lowest log offset from which the server redelivers
-	// retained, unacknowledged events when the subscription opens. -1 (the
-	// default) uses the group's committed offset, or the start of the retained
-	// log for a new group. A value above the committed offset skips the events
-	// below it; a lower one has no effect. Use Replay to read older events
-	// again.
-	StartOffset int64
-
-	// MaxBufferSize is how many deliveries the server may have unacknowledged
-	// at once on this subscription (its credit limit; the server caps it at
-	// 50000). It must be positive.
-	MaxBufferSize int32
-	// WorkerConcurrency is how many handler goroutines process deliveries concurrently.
-	WorkerConcurrency int
-
-	// AutoAck is kept for backward compatibility. Prefer AckMode.
-	AutoAck bool
-	// AckMode selects automatic vs manual acknowledgements.
-	AckMode AckMode
-
-	// AckQueueSize is the capacity of the outbound ack queue.
-	AckQueueSize int
-	// AckBatchSize is the max acks coalesced per flush when using async commits.
-	AckBatchSize int
-	// AckFlushInterval is the max time between async ack flushes.
-	AckFlushInterval time.Duration
-	// CommitStrategy selects async batching vs sync ack RPCs.
-	CommitStrategy CommitStrategy
-	// CheckpointStore optionally persists the group's completion floor on each
-	// partition, as the server reports it in its answers to successful
-	// acknowledgements: every offset below it is complete (nil disables local
-	// checkpoints).
-	CheckpointStore OffsetCheckpointStore
-	// ResumeCheckpoint loads StartOffset from CheckpointStore when true, a
-	// checkpoint exists, StartOffset is negative and PartitionID is pinned
-	// (not -1).
-	ResumeCheckpoint bool
-	// MaxPayloadBytes skips deliveries whose payload is larger than this
-	// without calling the handler; with AckModeAuto they are acknowledged as
-	// failed, so the server retries them and finally dead-letters them.
-	// 0 uses the client's MaxRecvMsgSize.
-	MaxPayloadBytes int
-	// PreferredCodec is the default codec for Delivery.Decode helpers.
-	PreferredCodec Codec
-
-	// NodeAddress optionally pins the initial subscribe attempt to a specific node.
-	NodeAddress string
-
-	// ReconnectBackoff is the initial delay between subscribe reconnect attempts.
-	ReconnectBackoff time.Duration
-	// MaxReconnectBackoff caps exponential reconnect backoff.
-	MaxReconnectBackoff time.Duration
-	// ReconnectJitter is the fractional jitter applied to reconnect delays (e.g. 0.2 = ±20%).
-	ReconnectJitter float64
-	// MaxReconnectAttempts limits how many rounds of reconnecting may fail in
-	// a row (0 = unlimited until context cancel). A subscription that has
-	// received a delivery starts counting again. A subscription the server
-	// refuses (a group name longer than 255 bytes, or a partition that holds
-	// too many groups, for example) is retried like a lost connection, and the
-	// refusal reaches OnReconnect; without a limit, Subscribe does not return.
-	MaxReconnectAttempts int
-
-	// HeartbeatInterval is how often optional OnHeartbeat callbacks fire while connected.
-	HeartbeatInterval time.Duration
-	// OnJoin is called when a subscription successfully connects.
-	OnJoin func(context.Context, Assignment)
-	// OnLeave is called when a subscription disconnects cleanly or on shutdown.
-	OnLeave func(context.Context, Assignment)
-	// OnHeartbeat is called periodically while the stream is alive.
-	OnHeartbeat func(context.Context, Assignment)
-	// OnAssigned is called when a partition assignment is established.
-	OnAssigned func(context.Context, Assignment)
-	// OnRevoked is called when an assignment is lost (e.g. before reconnect).
-	OnRevoked func(context.Context, Assignment)
-	// OnReconnect is called before each reconnect attempt with attempt number and last error.
-	OnReconnect func(context.Context, int, error)
-}
-
-// DefaultConsumerConfig returns safe consumer defaults.
-func DefaultConsumerConfig(topic, consumerGroup string) ConsumerConfig {
-	return ConsumerConfig{
-		Topic:                topic,
-		ConsumerGroup:        consumerGroup,
-		PartitionID:          -1,
-		StartOffset:          -1,
-		MaxBufferSize:        1024,
-		WorkerConcurrency:    1,
-		AutoAck:              true,
-		AckMode:              AckModeAuto,
-		AckQueueSize:         4096,
-		AckBatchSize:         64,
-		AckFlushInterval:     50 * time.Millisecond,
-		CommitStrategy:       CommitStrategyAsync,
-		ResumeCheckpoint:     true,
-		PreferredCodec:       JSONCodec{},
-		ReconnectBackoff:     1 * time.Second,
-		MaxReconnectBackoff:  15 * time.Second,
-		ReconnectJitter:      0.2,
-		MaxReconnectAttempts: 0,
-		HeartbeatInterval:    3 * time.Second,
-	}
-}
-
-func (c ConsumerConfig) withDefaults() ConsumerConfig {
-	out := c
-	if out.PartitionID == 0 && c.PartitionID == 0 {
-		// Keep explicit partition 0 if user passed it.
-	}
-	if out.StartOffset == 0 && c.StartOffset == 0 {
-		// Keep explicit offset 0 if user passed it.
-	}
-	if out.MaxBufferSize <= 0 {
-		out.MaxBufferSize = 1024
-	}
-	if out.WorkerConcurrency <= 0 {
-		out.WorkerConcurrency = 1
-	}
-	if out.AckQueueSize <= 0 {
-		out.AckQueueSize = 4096
-	}
-	if out.AckBatchSize <= 0 {
-		out.AckBatchSize = 64
-	}
-	if out.AckFlushInterval <= 0 {
-		out.AckFlushInterval = 50 * time.Millisecond
-	}
-	if out.ReconnectBackoff <= 0 {
-		out.ReconnectBackoff = 1 * time.Second
-	}
-	if out.MaxReconnectBackoff <= 0 {
-		out.MaxReconnectBackoff = 15 * time.Second
-	}
-	if out.ReconnectJitter < 0 {
-		out.ReconnectJitter = 0
-	}
-	if out.HeartbeatInterval <= 0 {
-		out.HeartbeatInterval = 3 * time.Second
-	}
-	if out.SubscriptionID == "" {
-		out.SubscriptionID = fmt.Sprintf("client-%s-%d", clientInstance, subscriptionCounter.Add(1))
-	}
-	if out.AckMode == "" {
-		if c.AutoAck {
-			out.AckMode = AckModeAuto
-		} else {
-			out.AckMode = AckModeManual
-		}
-	}
-	if out.CommitStrategy == "" {
-		out.CommitStrategy = CommitStrategyAsync
-	}
-	if out.PreferredCodec == nil {
-		out.PreferredCodec = JSONCodec{}
-	}
-	return out
-}
-
-// Validate checks that required consumer settings are present and positive where required.
-func (c ConsumerConfig) Validate() error {
-	if c.Topic == "" {
-		return fmt.Errorf("topic is required")
-	}
-	if c.ConsumerGroup == "" {
-		return fmt.Errorf("consumer_group is required")
-	}
-	if c.WorkerConcurrency <= 0 {
-		return fmt.Errorf("worker_concurrency must be > 0")
-	}
-	if c.MaxBufferSize <= 0 {
-		return fmt.Errorf("max_buffer_size must be > 0")
-	}
-	switch c.AckMode {
-	case AckModeAuto, AckModeManual:
-	default:
-		return fmt.Errorf("ack_mode must be one of: %s, %s", AckModeAuto, AckModeManual)
-	}
-	switch c.CommitStrategy {
-	case CommitStrategyAsync, CommitStrategySync:
-	default:
-		return fmt.Errorf("commit_strategy must be one of: %s, %s", CommitStrategyAsync, CommitStrategySync)
-	}
-	if c.AckBatchSize <= 0 {
-		return fmt.Errorf("ack_batch_size must be > 0")
-	}
-	if c.AckFlushInterval <= 0 {
-		return fmt.Errorf("ack_flush_interval must be > 0")
-	}
-	if c.AckQueueSize <= 0 {
-		return fmt.Errorf("ack_queue_size must be > 0")
-	}
-	if c.HeartbeatInterval <= 0 {
-		return fmt.Errorf("heartbeat_interval must be > 0")
-	}
-	if c.MaxReconnectBackoff <= 0 {
-		return fmt.Errorf("max_reconnect_backoff must be > 0")
-	}
-	if c.ReconnectBackoff > c.MaxReconnectBackoff {
-		return fmt.Errorf("reconnect_backoff must be <= max_reconnect_backoff")
-	}
-	if c.ReconnectJitter < 0 || c.ReconnectJitter > 1 {
-		return fmt.Errorf("reconnect_jitter must be between 0 and 1")
-	}
-	return nil
-}
 
 type assignmentTracker struct {
 	mu       sync.Mutex
@@ -454,86 +108,6 @@ func (a *assignmentTracker) updateFromDelivery(ctx context.Context, delivery *ty
 	if !alreadyAssigned && partitionID >= 0 {
 		a.notifyAssigned(ctx)
 	}
-}
-
-type ackEnvelope struct {
-	req         *types.AckRequest
-	partitionID int32
-	topic       string
-	// done receives the server's answer to req with CommitStrategySync: nil
-	// when it took the acknowledgement, or why not. It is nil otherwise.
-	done chan error
-}
-
-// finish reports the outcome of the acknowledgement to whoever waits for it.
-func (e ackEnvelope) finish(err error) {
-	if e.done != nil {
-		e.done <- err
-	}
-}
-
-// sentAcks is the acknowledgements of one stream that have been sent and not
-// answered yet, in the order they were sent. The server answers each one, in
-// order.
-type sentAcks struct {
-	mu   sync.Mutex
-	acks []ackEnvelope
-}
-
-func (s *sentAcks) push(e ackEnvelope) {
-	s.mu.Lock()
-	s.acks = append(s.acks, e)
-	s.mu.Unlock()
-}
-
-func (s *sentAcks) pop() (ackEnvelope, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.acks) == 0 {
-		return ackEnvelope{}, false
-	}
-	e := s.acks[0]
-	s.acks[0] = ackEnvelope{}
-	s.acks = s.acks[1:]
-	return e, true
-}
-
-type deliveryAcker struct {
-	mu          sync.Mutex
-	sent        bool
-	sendErr     error
-	template    ackEnvelope
-	sendRequest func(context.Context, ackEnvelope) error
-}
-
-func (a *deliveryAcker) wasSent() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.sent
-}
-
-func (a *deliveryAcker) send(ctx context.Context, req *types.AckRequest) error {
-	if req == nil {
-		return fmt.Errorf("ack request is required")
-	}
-
-	a.mu.Lock()
-	if a.sent {
-		err := a.sendErr
-		a.mu.Unlock()
-		return err
-	}
-	a.sent = true
-	a.mu.Unlock()
-
-	env := a.template
-	env.req = req
-	err := a.sendRequest(ctx, env)
-
-	a.mu.Lock()
-	a.sendErr = err
-	a.mu.Unlock()
-	return err
 }
 
 // Consumer is a high-level subscribe runtime.
@@ -604,7 +178,14 @@ func (c *Consumer) Run(ctx context.Context) error {
 		cfg.SubscriptionID = fmt.Sprintf("%s-p%d", c.cfg.SubscriptionID, partitionID)
 		sub := &Consumer{client: c.client, cfg: cfg, handler: c.handler}
 		utils.GoSafe("consumer-partition", func() {
-			results <- sub.runPartition(ctx)
+			var runErr error
+			defer func() {
+				if r := recover(); r != nil {
+					runErr = c.wrapErr("consumer.run", ErrorKindInternal, fmt.Errorf("consumer partition panic: %v", r))
+				}
+				results <- runErr
+			}()
+			runErr = sub.runPartition(ctx)
 		})
 	}
 
@@ -680,7 +261,7 @@ func (c *Consumer) runPartition(ctx context.Context) error {
 			c.received.Store(false)
 			err := c.consumeFromNode(ctx, addr)
 			if ctx.Err() != nil {
-				return err
+				return ctx.Err()
 			}
 			if err == nil {
 				err = errStreamEnded
@@ -841,11 +422,12 @@ func (c *Consumer) consumeFromNode(ctx context.Context, addr string) error {
 	recvErr := c.recvLoop(subCtx, addr, subscribeStream, assignmentState, deliveries)
 	// A broken stream cannot drain ACKs. Stop its infrastructure before joining it;
 	// the outer reconnect loop will resume from the last confirmed checkpoint.
+	// Do not close ackQueue: manual-ack callers may still hold a Delivery after
+	// stream shutdown, and ackSender exits via subCtx cancellation.
 	cancel()
 
 	close(deliveries)
 	workerWG.Wait()
-	close(ackQueue)
 	infraWG.Wait()
 
 	finalAssignment := assignmentState.assignment()
@@ -900,273 +482,90 @@ func (c *Consumer) recvLoop(
 
 func (c *Consumer) worker(ctx context.Context, deliveries <-chan *types.Delivery, ackQueue chan<- ackEnvelope) {
 	for delivery := range deliveries {
-		d := Delivery{
-			Event:      delivery.GetEvent(),
-			Batch:      delivery.GetBatch(),
-			DeliveryID: delivery.GetDeliveryId(),
-			Attempt:    delivery.GetAttempt(),
+		if ctx.Err() != nil {
+			return
 		}
+		c.processDelivery(ctx, delivery, deliveries, ackQueue)
+	}
+}
 
-		defaultAck := c.buildDefaultAck(delivery, nil)
-		streamCtx := ctx
-		d.acker = &deliveryAcker{
-			template: defaultAck,
-			sendRequest: func(ctx context.Context, env ackEnvelope) error {
-				// With CommitStrategySync the acknowledgement returns the
-				// server's answer. It used to return once it was queued.
-				if c.cfg.CommitStrategy == CommitStrategySync {
-					env.done = make(chan error, 1)
-				}
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case ackQueue <- env:
-					c.observeState(len(deliveries), len(ackQueue))
-				}
-				if env.done == nil {
-					return nil
-				}
-				// The caller's context need not end with the stream, and an
-				// acknowledgement queued after the sender stopped is never
-				// answered.
+func (c *Consumer) processDelivery(ctx context.Context, delivery *types.Delivery, deliveries <-chan *types.Delivery, ackQueue chan<- ackEnvelope) {
+	d := Delivery{
+		Event:      delivery.GetEvent(),
+		Batch:      delivery.GetBatch(),
+		DeliveryID: delivery.GetDeliveryId(),
+		Attempt:    delivery.GetAttempt(),
+	}
+
+	defaultAck := c.buildDefaultAck(delivery, nil)
+	streamCtx := ctx
+	d.acker = &deliveryAcker{
+		template: defaultAck,
+		sendRequest: func(ctx context.Context, env ackEnvelope) error {
+			if streamCtx.Err() != nil {
+				return errAckStreamClosed
+			}
+			// With CommitStrategySync the acknowledgement returns the
+			// server's answer. It used to return once it was queued.
+			if c.cfg.CommitStrategy == CommitStrategySync {
+				env.done = make(chan error, 1)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-streamCtx.Done():
+				return errAckStreamClosed
+			case ackQueue <- env:
+				c.observeState(len(deliveries), len(ackQueue))
+			}
+			if env.done == nil {
+				return nil
+			}
+			// The caller's context need not end with the stream, and an
+			// acknowledgement queued after the sender stopped is never
+			// answered.
+			select {
+			case err := <-env.done:
+				return err
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-streamCtx.Done():
 				select {
 				case err := <-env.done:
 					return err
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-streamCtx.Done():
-					select {
-					case err := <-env.done:
-						return err
-					default:
-						return errAckStreamClosed
-					}
+				default:
+					return errAckStreamClosed
 				}
-			},
-		}
-		if c.cfg.MaxPayloadBytes > 0 && deliveryPayloadBytes(delivery) > c.cfg.MaxPayloadBytes {
-			if c.cfg.AckMode == AckModeAuto {
-				guardErr := fmt.Errorf("delivery payload exceeds max_payload_bytes")
-				ack := c.buildDefaultAck(delivery, guardErr)
-				_ = d.acker.send(ctx, ack.req)
 			}
-			continue
+		},
+	}
+	if c.cfg.MaxPayloadBytes > 0 && deliveryPayloadBytes(delivery) > c.cfg.MaxPayloadBytes {
+		if c.cfg.AckMode == AckModeAuto {
+			guardErr := fmt.Errorf("delivery payload exceeds max_payload_bytes")
+			ack := c.buildDefaultAck(delivery, guardErr)
+			_ = d.acker.send(ctx, ack.req)
 		}
-
-		err := c.handler(ctx, d)
-		if c.cfg.AckMode != AckModeAuto {
-			continue
-		}
-		if d.acker.wasSent() {
-			continue
-		}
-		ack := c.buildDefaultAck(delivery, err)
-		_ = d.acker.send(ctx, ack.req)
-	}
-}
-
-func (c *Consumer) buildDefaultAck(delivery *types.Delivery, handlerErr error) ackEnvelope {
-	if delivery == nil {
-		return ackEnvelope{}
+		return
 	}
 
-	// The server takes an acknowledgement for the offset after the highest
-	// one delivered, and refuses any other. Servers up to v0.6.0 could send a
-	// batch out of offset order, so its last event is not taken for the
-	// highest.
-	nextOffset := int64(0)
-	for _, event := range delivery.GetBatch() {
-		nextOffset = max(nextOffset, event.GetOffset()+1)
-	}
-	if event := delivery.GetEvent(); event != nil {
-		nextOffset = max(nextOffset, event.GetOffset()+1)
-	}
-
-	partitionID, topic := deliveryPartitionTopic(delivery)
-	ack := &types.AckRequest{
-		DeliveryId: delivery.GetDeliveryId(),
-		Success:    handlerErr == nil,
-		NextOffset: nextOffset,
-	}
-	if handlerErr != nil {
-		ack.Error = handlerErr.Error()
-	}
-	return ackEnvelope{
-		req:         ack,
-		partitionID: partitionID,
-		topic:       topic,
-	}
-}
-
-// ackSender sends acks as the workers produce them. Async acks are held for a
-// batch only while more are on their way: while deliveries wait in the
-// buffer, their acks follow shortly. Once the buffer is empty (idle reports
-// true) an ack is sent at once. Holding it for the flush interval then only
-// keeps the server's credits taken, and a subscription whose credit window is
-// smaller than a batch could take no more than one window per interval.
-func (c *Consumer) ackSender(
-	ctx context.Context,
-	addr string,
-	stream grpc.BidiStreamingClient[types.AckRequest, types.AckResponse],
-	acks <-chan ackEnvelope,
-	sent *sentAcks,
-	idle func() bool,
-) {
-	batch := make([]ackEnvelope, 0, c.cfg.AckBatchSize)
-	timer := time.NewTimer(c.cfg.AckFlushInterval)
-	defer timer.Stop()
-	// Whoever waits for an acknowledgement that cannot be sent any more is
-	// told so when the stream ends.
-	defer func() {
-		for _, ack := range batch {
-			ack.finish(errAckStreamClosed)
-		}
-		for {
-			select {
-			case ack, ok := <-acks:
-				if !ok {
-					return
-				}
-				ack.finish(errAckStreamClosed)
-			default:
-				return
+	var err error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("consumer handler panic: %v", r)
+				c.client.observeError("consumer.worker", ErrorKindInternal, err)
 			}
-		}
+		}()
+		err = c.handler(ctx, d)
 	}()
-
-	flush := func() bool {
-		for i, ack := range batch {
-			if ack.req == nil {
-				continue
-			}
-			sync := c.cfg.CommitStrategy == CommitStrategySync
-			if !sync {
-				// Noted before it is sent: its answer can arrive first.
-				sent.push(ack)
-			}
-			start := time.Now()
-			err := stream.Send(ack.req)
-			c.client.observeRequest("event.ack.send", addr, start, err)
-			if err != nil {
-				ack.finish(wrapError("consumer.ack", ErrorKindTransport, err))
-				batch = batch[i+1:]
-				return false
-			}
-
-			if sync {
-				start = time.Now()
-				resp, recvErr := stream.Recv()
-				c.client.observeRequest("event.ack.recv", addr, start, recvErr)
-				if recvErr != nil {
-					ack.finish(wrapError("consumer.ack", ErrorKindTransport, recvErr))
-					batch = batch[i+1:]
-					return false
-				}
-				ack.finish(c.ackAnswered(ctx, ack, resp))
-			}
-		}
-		batch = batch[:0]
-		c.observeState(0, len(acks))
-		return true
+	if c.cfg.AckMode != AckModeAuto {
+		return
 	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			_ = flush()
-			return
-		case ack, ok := <-acks:
-			if !ok {
-				_ = flush()
-				return
-			}
-			if ack.req == nil {
-				continue
-			}
-			batch = append(batch, ack)
-			c.observeState(0, len(acks))
-			// Someone waits for the answer, or nothing else is coming soon:
-			// it is not held for a batch.
-			if len(batch) >= c.cfg.AckBatchSize || ack.done != nil || (len(acks) == 0 && idle != nil && idle()) {
-				if !flush() {
-					return
-				}
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				timer.Reset(c.cfg.AckFlushInterval)
-			}
-		case <-timer.C:
-			if len(batch) > 0 && !flush() {
-				return
-			}
-			timer.Reset(c.cfg.AckFlushInterval)
-		}
+	if d.acker.wasSent() {
+		return
 	}
-}
-
-func (c *Consumer) drainAckResponses(
-	ctx context.Context,
-	addr string,
-	stream grpc.BidiStreamingClient[types.AckRequest, types.AckResponse],
-	sent *sentAcks,
-) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		start := time.Now()
-		resp, err := stream.Recv()
-		c.client.observeRequest("event.ack.recv", addr, start, err)
-		if err != nil {
-			return
-		}
-		ack, ok := sent.pop()
-		if !ok {
-			if resp != nil && !resp.GetSuccess() {
-				c.ackRefused(nil, resp)
-			}
-			continue
-		}
-		_ = c.ackAnswered(ctx, ack, resp)
-	}
-}
-
-// errAckStreamClosed is the outcome of an acknowledgement that was not sent,
-// or not answered, before its stream ended.
-var errAckStreamClosed = wrapError("consumer.ack", ErrorKindTransport, errors.New("the acknowledgement stream ended before the server answered"))
-
-// ackAnswered handles the server's answer to an acknowledgement: it saves the
-// group's progress the answer reports, or reports a refusal, which it returns.
-func (c *Consumer) ackAnswered(ctx context.Context, ack ackEnvelope, resp *types.AckResponse) error {
-	if resp == nil {
-		return wrapError("consumer.ack", ErrorKindTransport, errors.New("empty acknowledgement response"))
-	}
-	if !resp.GetSuccess() {
-		c.ackRefused(ack.req, resp)
-		return wrapError("consumer.ack", ErrorKindValidation, fmt.Errorf("acknowledgement of %s refused: %s", ack.req.GetDeliveryId(), resp.GetError()))
-	}
-	c.persistCheckpoint(ctx, ack, resp.GetCommittedOffset())
-	return nil
-}
-
-// ackRefused reports an acknowledgement the server did not take. The delivery
-// stays in flight on the server and is delivered again when it times out, so
-// nothing is lost, but a consumer whose acknowledgements are all refused stops
-// receiving once its credits are used up; this is how it can find out. req is
-// nil when the answer comes back without saying which request it was for.
-func (c *Consumer) ackRefused(req *types.AckRequest, resp *types.AckResponse) {
-	err := fmt.Errorf("acknowledgement refused: %s", resp.GetError())
-	if req != nil {
-		err = fmt.Errorf("acknowledgement of %s refused: %s", req.GetDeliveryId(), resp.GetError())
-	}
-	c.client.observeError("consumer.ack", ErrorKindValidation, err)
+	ack := c.buildDefaultAck(delivery, err)
+	_ = d.acker.send(ctx, ack.req)
 }
 
 func (c *Consumer) wrapErr(op string, kind ErrorKind, err error) error {
@@ -1231,66 +630,4 @@ func (c *Consumer) resolveStartOffset(ctx context.Context) int64 {
 		return c.cfg.StartOffset
 	}
 	return offset
-}
-
-// persistCheckpoint saves the group's completion floor on a partition, as the
-// server reports it in the answer to an acknowledgement: every offset below
-// it is complete. A consumer that resumes from a checkpoint asks for nothing
-// below it.
-//
-// It used to save the offset after the acknowledged delivery, as soon as the
-// acknowledgement was sent, or when the server reported a floor of 0. Events
-// are delivered in the order of their schedule, not of their offsets, so that
-// offset was routinely past unfinished events, and the server does not
-// redeliver below the offset a subscription asks to start from: they were
-// skipped. A floor of 0 is a floor like any other; a negative one says that
-// nothing is complete and is not saved.
-func (c *Consumer) persistCheckpoint(ctx context.Context, ack ackEnvelope, floor int64) {
-	if c.cfg.CheckpointStore == nil || ack.partitionID < 0 || ack.topic == "" || floor < 0 {
-		return
-	}
-	if ack.req == nil || !ack.req.GetSuccess() {
-		return
-	}
-	_ = c.cfg.CheckpointStore.SaveOffset(ctx, c.cfg.ConsumerGroup, ack.topic, ack.partitionID, floor)
-}
-
-func deliveryPayloadBytes(d *types.Delivery) int {
-	if d == nil {
-		return 0
-	}
-	if d.GetEvent() != nil {
-		return len(d.GetEvent().GetPayload())
-	}
-	total := 0
-	for _, event := range d.GetBatch() {
-		total += len(event.GetPayload())
-	}
-	return total
-}
-
-func deliveryPartitionTopic(delivery *types.Delivery) (int32, string) {
-	if delivery == nil {
-		return -1, ""
-	}
-	if event := delivery.GetEvent(); event != nil {
-		return event.GetPartitionId(), event.GetTopic()
-	}
-	if batch := delivery.GetBatch(); len(batch) > 0 {
-		last := batch[len(batch)-1]
-		return last.GetPartitionId(), last.GetTopic()
-	}
-	return parsePartitionID(delivery.GetDeliveryId()), ""
-}
-
-func parsePartitionID(deliveryID string) int32 {
-	parts := strings.Split(deliveryID, ":")
-	if len(parts) < 2 {
-		return -1
-	}
-	pid, err := strconv.ParseInt(parts[1], 10, 32)
-	if err != nil {
-		return -1
-	}
-	return int32(pid)
 }

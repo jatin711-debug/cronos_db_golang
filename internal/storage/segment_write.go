@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"math"
 	"os"
 
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
@@ -238,7 +239,7 @@ func (s *Segment) buildEventRecord(event *types.Event) ([]byte, error) {
 	for k, v := range event.Meta {
 		metaEntrySize := 2 + len(k) + 2 + len(v)
 		// Check for integer overflow
-		if size > (1<<63-1)-metaEntrySize {
+		if size > math.MaxInt-metaEntrySize {
 			return nil, fmt.Errorf("event record too large: overflow in size calculation")
 		}
 		size += metaEntrySize

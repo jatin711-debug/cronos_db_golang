@@ -25,6 +25,7 @@ type Worker struct {
 	batchSize     int32
 	processing    bool
 	quit          chan struct{}
+	wg            sync.WaitGroup
 
 	// Atomic stats — no lock needed for read/write
 	statsDispatched atomic.Int64
@@ -34,6 +35,9 @@ type Worker struct {
 
 // NewWorker creates a delivery worker that batches up to batchSize events per dispatch.
 func NewWorker(dispatcher *Dispatcher, batchSize int32) *Worker {
+	if batchSize <= 0 {
+		batchSize = 100
+	}
 	return &Worker{
 		dispatcher:    dispatcher,
 		readyQueue:    make([]*types.Event, 0),
@@ -113,20 +117,34 @@ func (w *Worker) Start() {
 		return
 	}
 
+	quit := make(chan struct{})
+	w.quit = quit
 	w.processing = true
-	utils.GoSafe("delivery-worker", w.loop)
+	w.wg.Add(1)
+	utils.GoSafe("delivery-worker", func() {
+		defer w.wg.Done()
+		w.loop(quit)
+	})
 	w.signal()
 }
 
 // loop is the main worker loop
-func (w *Worker) loop() {
+func (w *Worker) loop(quit <-chan struct{}) {
 	for {
 		select {
 		case <-w.notify:
-			for w.processBatch() {
+			for {
+				select {
+				case <-quit:
+					return
+				default:
+				}
+				if !w.processBatch() {
+					break
+				}
 			}
 
-		case <-w.quit:
+		case <-quit:
 			return
 		}
 	}
@@ -172,17 +190,19 @@ func (w *Worker) processBatch() bool {
 	return true
 }
 
-// Stop signals the processing loop to exit. It is a no-op if not running.
+// Stop signals the processing loop to exit and waits for it to finish.
+// It is a no-op if not running.
 func (w *Worker) Stop() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-
 	if !w.processing {
+		w.mu.Unlock()
 		return
 	}
-
 	close(w.quit)
 	w.processing = false
+	w.mu.Unlock()
+
+	w.wg.Wait()
 }
 
 // GetStats returns a snapshot of dispatch counters and queue depth.

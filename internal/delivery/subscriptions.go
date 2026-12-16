@@ -1,0 +1,209 @@
+package delivery
+
+import (
+	"fmt"
+	"log"
+	"sync/atomic"
+)
+
+// Subscribe registers a subscription, initializes credits and circuit breaker,
+// and indexes it under its partition for O(1) dispatch lookups.
+func (d *Dispatcher) Subscribe(sub *Subscription) error {
+	return d.SubscribeWithInit(sub, nil)
+}
+
+// SubscribeWithInit prepares consumer state before exposing a subscription to
+// dispatch. Duplicate IDs are rejected before initialize runs. The callback
+// runs under the subscription shard's registration lock and must not call back
+// into the dispatcher.
+func (d *Dispatcher) SubscribeWithInit(sub *Subscription, initialize func() error) error {
+	shard := d.getShard(sub.ID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	if _, exists := shard.subscriptions[sub.ID]; exists {
+		return fmt.Errorf("subscription %s already exists", sub.ID)
+	}
+	if initialize != nil {
+		if err := initialize(); err != nil {
+			return err
+		}
+	}
+
+	if sub.MaxCredits == 0 {
+		sub.MaxCredits = d.config.MaxDeliveryCredits
+	}
+	atomic.StoreInt32(&sub.Credits, sub.MaxCredits)
+
+	// Initialize circuit breaker if enabled
+	if sub.circuitBreaker == nil {
+		sub.circuitBreaker = NewCircuitBreaker()
+	}
+
+	shard.subscriptions[sub.ID] = sub
+
+	d.partitionsMu.Lock()
+	d.partitionSubs[sub.Partition.ID] = append(d.partitionSubs[sub.Partition.ID], sub)
+	d.partitionsMu.Unlock()
+
+	return nil
+}
+
+// Unsubscribe removes a subscription and abandons its in-flight deliveries.
+func (d *Dispatcher) Unsubscribe(subscriptionID string) error {
+	shard := d.getShard(subscriptionID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	sub, exists := shard.subscriptions[subscriptionID]
+	if !exists {
+		return fmt.Errorf("subscription %s not found", subscriptionID)
+	}
+
+	partitionID := sub.Partition.ID
+
+	var abandoned OffsetRanges
+	for deliveryID, active := range shard.activeDeliveries {
+		if active.Subscription != nil && active.Subscription.ID == subscriptionID {
+			if err := d.decInFlight(1); err != nil {
+				log.Printf("[DISPATCHER] in-flight underflow: %v", err)
+			}
+			events := deliveryEvents(active.Delivery)
+			d.releasePending(sub.ConsumerGroup, events)
+			abandoned.AddEvents(events...)
+			delete(shard.activeDeliveries, deliveryID)
+			shard.expiry.remove(deliveryID)
+		}
+	}
+	// So are the deliveries that timed out and wait to be sent to it again.
+	// They are in flight no longer, but their events are still marked as on
+	// their way to this subscriber.
+	d.retryMu.Lock()
+	waiting := d.retryHeap.Remove(func(active *ActiveDelivery) bool { return active.Subscription == sub })
+	d.retryMu.Unlock()
+	for _, entry := range waiting {
+		events := deliveryEvents(entry.active.Delivery)
+		d.releasePending(sub.ConsumerGroup, events)
+		abandoned.AddEvents(events...)
+	}
+	// Unacked work goes back to the group's remaining subscribers.
+	d.RequestRedriveRanges(sub.ConsumerGroup, abandoned.Take())
+
+	delete(shard.subscriptions, subscriptionID)
+
+	d.partitionsMu.Lock()
+	if subs := d.partitionSubs[partitionID]; subs != nil {
+		newSubs := make([]*Subscription, 0, len(subs))
+		for _, s := range subs {
+			if s.ID != subscriptionID {
+				newSubs = append(newSubs, s)
+			}
+		}
+		if len(newSubs) == 0 {
+			delete(d.partitionSubs, partitionID)
+		} else {
+			d.partitionSubs[partitionID] = newSubs
+		}
+	}
+	groupStillActive := false
+	for _, subs := range d.partitionSubs {
+		for _, s := range subs {
+			if s.ConsumerGroup == sub.ConsumerGroup {
+				groupStillActive = true
+				break
+			}
+		}
+		if groupStillActive {
+			break
+		}
+	}
+	d.partitionsMu.Unlock()
+
+	if !groupStillActive {
+		d.groupCursorMu.Lock()
+		delete(d.groupCursor, sub.ConsumerGroup)
+		d.groupCursorMu.Unlock()
+	}
+
+	return nil
+}
+
+// snapshotGroupCursors returns a snapshot of the current cursor position for
+// each group ID in groupIDs. The caller mutates the returned map locally
+// (per-event increment) without any locking, then commits the final positions
+// back via advanceGroupCursors.
+func (d *Dispatcher) snapshotGroupCursors(groupIDs []string) map[string]int {
+	d.groupCursorMu.Lock()
+	defer d.groupCursorMu.Unlock()
+	snapshot := make(map[string]int, len(groupIDs))
+	for _, gid := range groupIDs {
+		snapshot[gid] = d.groupCursor[gid]
+	}
+	return snapshot
+}
+
+// advanceGroupCursors commits the (locally incremented) cursor positions back
+// into the persistent store. Called once per batch, not per event.
+func (d *Dispatcher) advanceGroupCursors(snapshots map[string]int, numSubsByGroup map[string]int) {
+	if len(snapshots) == 0 {
+		return
+	}
+	d.groupCursorMu.Lock()
+	defer d.groupCursorMu.Unlock()
+	for gid, pos := range snapshots {
+		if numSubs, ok := numSubsByGroup[gid]; ok && numSubs > 0 {
+			d.groupCursor[gid] = pos % numSubs
+		} else {
+			d.groupCursor[gid] = pos
+		}
+	}
+}
+
+func groupSubscriptionsByConsumer(allSubs []*Subscription) map[string][]*Subscription {
+	consumerGroupSubs := acquireGroupSubsMap()
+
+	// Fast path: if all subs share the same consumer group, avoid appending.
+	if len(allSubs) > 0 {
+		firstGroup := allSubs[0].ConsumerGroup
+		allSame := true
+		for i := 1; i < len(allSubs); i++ {
+			if allSubs[i].ConsumerGroup != firstGroup {
+				allSame = false
+				break
+			}
+		}
+		if allSame {
+			consumerGroupSubs[firstGroup] = allSubs
+			return consumerGroupSubs
+		}
+	}
+
+	for _, sub := range allSubs {
+		consumerGroupSubs[sub.ConsumerGroup] = append(consumerGroupSubs[sub.ConsumerGroup], sub)
+	}
+	return consumerGroupSubs
+}
+
+func (d *Dispatcher) pickSubscriber(groupSubs []*Subscription, startIdx int) *Subscription {
+	for i := 0; i < len(groupSubs); i++ {
+		idx := (startIdx + i) % len(groupSubs)
+		candidate := groupSubs[idx]
+		// Skip subscribers with open circuit breakers
+		if candidate.circuitBreaker != nil && !candidate.circuitBreaker.CanTry() {
+			continue
+		}
+		if d.tryConsumeCredit(candidate) {
+			return candidate
+		}
+	}
+	return nil
+}
+
+// subscribed reports whether sub is still registered.
+func (d *Dispatcher) subscribed(sub *Subscription) bool {
+	shard := d.getShard(sub.ID)
+	shard.mu.RLock()
+	current := shard.subscriptions[sub.ID]
+	shard.mu.RUnlock()
+	return current == sub
+}

@@ -21,7 +21,7 @@ exist:
 
 ## Key Files
 
-- [internal/replication/leader.go](../../../internal/replication/leader.go) — `Leader.Replicate`, `Leader.catchUpFollower`, `FollowerInfo` management, ISR/quorum accounting.
+- [internal/replication/leader.go](../../../internal/replication/leader.go) (and `leader_replicate.go`, `leader_quorum.go`, `leader_maintenance.go`) — `Leader.Replicate`, `Leader.catchUpFollower`, `FollowerInfo` management, ISR/quorum accounting.
 - [internal/replication/follower.go](../../../internal/replication/follower.go) — `Follower.InstallSnapshot`, `Follower.dialCredentials`, follower-side state.
 - [internal/replication/mtls.go](../../../internal/replication/mtls.go) — `MTLSConfig`, `BuildClientTLS` (client configuration that re-reads the certificate, key and CA when their files change), `BuildClientTLSConfig`, `BuildServerTLSConfig`.
 - [internal/replication/region.go](../../../internal/replication/region.go) — `CrossRegionReplicator`, per-region batched async push.
@@ -464,7 +464,7 @@ retry is published as new.
 ## Debug Pointers
 
 - Quorum / append errors: [internal/api/replication_server.go](../../../internal/api/replication_server.go) (`ReplicationServiceHandler.Append`)
-- Follower lag and ISR state: [internal/replication/leader.go](../../../internal/replication/leader.go) (`FollowerInfo`, `GetInSyncReplicas`, `GetHighWatermark`)
+- Follower lag and ISR state: [internal/replication/leader.go](../../../internal/replication/leader.go) (`FollowerInfo`) and [internal/replication/leader_quorum.go](../../../internal/replication/leader_quorum.go) (`GetInSyncReplicas`, `GetHighWatermark`)
 - Bulk install failure (CRC mismatch, atomic-swap error): [internal/replication/follower.go](../../../internal/replication/follower.go) (`InstallSnapshot`)
 - mTLS handshake failure: [internal/replication/mtls.go](../../../internal/replication/mtls.go) (`BuildClientTLS` / `BuildServerTLSConfig`)
 - New-node join flow: [internal/cluster/manager.go](../../../internal/cluster/manager.go) (`JoinCluster`)
