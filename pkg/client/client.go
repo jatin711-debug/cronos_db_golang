@@ -56,11 +56,20 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	pool, err := connpool.New(ctx, cfg.BootstrapAddresses, connpool.Config{
 		ConnectionsPerNode: cfg.ConnectionsPerNode,
 		DialTimeout:        cfg.DialTimeout,
-		ResolveDNS:         cfg.ResolveDNS,
-		DialOptions:        dialOpts,
+		// Expanding a DNS hostname to raw IP addresses breaks TLS SAN
+		// verification unless the caller explicitly pinned ServerName.
+		ResolveDNS:  cfg.ResolveDNS && (cfg.Security.Insecure || cfg.Security.ServerName != ""),
+		DialOptions: dialOpts,
 	})
 	if err != nil {
 		return nil, wrapError("client.pool_init", ErrorKindTransport, err)
+	}
+
+	c := &Client{
+		cfg:        cfg,
+		pool:       pool,
+		breakerMgr: circuitbreaker.NewManager(cfg.CircuitBreaker),
+		served:     make(map[int32]string),
 	}
 
 	metaManager := metadata.NewManager(pool, metadata.Config{
@@ -70,6 +79,7 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		NodeIDToAddress:      cfg.NodeIDToAddress,
 		StaticPartitionCount: cfg.PartitionCount,
 		OnRefresh:            cfg.Hooks.OnMetadataRefresh,
+		OnTopologyChange:     c.handleTopologyChange,
 	})
 
 	if err := metaManager.Refresh(ctx); err != nil {
@@ -80,14 +90,9 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	bgCtx, cancel := context.WithCancel(context.Background())
 	metaManager.Start(bgCtx)
 
-	return &Client{
-		cfg:        cfg,
-		pool:       pool,
-		metadata:   metaManager,
-		breakerMgr: circuitbreaker.NewManager(cfg.CircuitBreaker),
-		served:     make(map[int32]string),
-		bgCancel:   cancel,
-	}, nil
+	c.metadata = metaManager
+	c.bgCancel = cancel
+	return c, nil
 }
 
 // Close shuts down background workers and all pooled connections.
@@ -132,10 +137,10 @@ func (c *Client) PartitionForKey(key string) (int32, error) {
 // RouteForPartition returns routing candidates for a partition.
 func (c *Client) RouteForPartition(partitionID int32) (*Route, error) {
 	info, ok := c.metadata.GetPartitionInfo(partitionID)
-	if !ok {
+	if !ok || c.metadata.IsStaleOrExpired() {
 		ctx, cancel := context.WithTimeout(context.Background(), c.cfg.RequestTimeout)
-		defer cancel()
 		_ = c.metadata.EnsureFresh(ctx)
+		cancel()
 		info, ok = c.metadata.GetPartitionInfo(partitionID)
 		if !ok {
 			return nil, wrapError("client.route_for_partition", ErrorKindMetadataStale, fmt.Errorf("partition %d not in metadata", partitionID))
@@ -163,6 +168,31 @@ func (c *Client) RouteForPartition(partitionID int32) (*Route, error) {
 		PreferredAddress:   preferred,
 		CandidateAddresses: candidates,
 	}, nil
+}
+
+func (c *Client) handleTopologyChange(removedAddresses []string, changedPartitions []int32) {
+	if len(removedAddresses) == 0 && len(changedPartitions) == 0 {
+		return
+	}
+	var removed map[string]struct{}
+	if len(removedAddresses) > 0 {
+		removed = make(map[string]struct{}, len(removedAddresses))
+		for _, addr := range removedAddresses {
+			removed[addr] = struct{}{}
+		}
+	}
+	c.servedMu.Lock()
+	for _, pid := range changedPartitions {
+		delete(c.served, pid)
+	}
+	if len(removed) > 0 {
+		for pid, addr := range c.served {
+			if _, gone := removed[addr]; gone {
+				delete(c.served, pid)
+			}
+		}
+	}
+	c.servedMu.Unlock()
 }
 
 func (c *Client) servedBy(partitionID int32) string {

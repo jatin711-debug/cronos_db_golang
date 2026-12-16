@@ -2,7 +2,6 @@ package circuitbreaker
 
 import (
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -54,36 +53,51 @@ func DefaultConfig() Config {
 type CircuitBreaker struct {
 	cfg Config // trip thresholds and open timeout
 
-	state      atomic.Int32 // State enum stored as int32
-	failures   atomic.Int32 // consecutive failures in closed/open evaluation
-	successes  atomic.Int32 // consecutive successes while half-open
-	lastFailAt atomic.Int64 // unix nano of last recorded failure
+	mu               sync.Mutex
+	state            State
+	failures         int       // consecutive failures while closed
+	successes        int       // consecutive successes while half-open
+	halfOpenInFlight int       // bounded concurrent probes while half-open
+	lastFailAt       time.Time // wall time of last recorded failure
 }
 
 // New creates a circuit breaker.
 func New(cfg Config) *CircuitBreaker {
-	cb := &CircuitBreaker{cfg: cfg}
-	cb.state.Store(int32(StateClosed))
-	return cb
+	return &CircuitBreaker{
+		cfg:   cfg,
+		state: StateClosed,
+	}
+}
+
+func (cb *CircuitBreaker) halfOpenLimit() int {
+	if cb.cfg.SuccessThreshold > 0 {
+		return cb.cfg.SuccessThreshold
+	}
+	return 1
 }
 
 // Allow returns true if the request should proceed.
 func (cb *CircuitBreaker) Allow() bool {
-	switch State(cb.state.Load()) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	switch cb.state {
 	case StateClosed:
 		return true
 	case StateOpen:
-		lastFail := time.Unix(0, cb.lastFailAt.Load())
-		if time.Since(lastFail) > cb.cfg.Timeout {
-			// Try half-open
-			if cb.state.CompareAndSwap(int32(StateOpen), int32(StateHalfOpen)) {
-				cb.failures.Store(0)
-				cb.successes.Store(0)
-			}
+		if time.Since(cb.lastFailAt) > cb.cfg.Timeout {
+			cb.state = StateHalfOpen
+			cb.failures = 0
+			cb.successes = 0
+			cb.halfOpenInFlight = 1
 			return true
 		}
 		return false
 	case StateHalfOpen:
+		if cb.halfOpenInFlight >= cb.halfOpenLimit() {
+			return false
+		}
+		cb.halfOpenInFlight++
 		return true
 	default:
 		return true
@@ -92,43 +106,57 @@ func (cb *CircuitBreaker) Allow() bool {
 
 // RecordSuccess marks a successful call.
 func (cb *CircuitBreaker) RecordSuccess() {
-	switch State(cb.state.Load()) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	switch cb.state {
 	case StateHalfOpen:
-		if cb.successes.Add(1) >= int32(cb.cfg.SuccessThreshold) {
-			cb.state.Store(int32(StateClosed))
-			cb.failures.Store(0)
-			cb.successes.Store(0)
+		if cb.halfOpenInFlight > 0 {
+			cb.halfOpenInFlight--
+		}
+		cb.successes++
+		if cb.successes >= cb.halfOpenLimit() {
+			cb.state = StateClosed
+			cb.failures = 0
+			cb.successes = 0
+			cb.halfOpenInFlight = 0
 		}
 	case StateClosed:
-		cb.failures.Store(0)
+		cb.failures = 0
 	}
 }
 
 // RecordFailure marks a failed call.
 func (cb *CircuitBreaker) RecordFailure() {
-	// A non-positive FailureThreshold disables the breaker. Previously the trip
-	// condition `failures >= FailureThreshold` was satisfied on the very first
-	// failure when the threshold was 0 (the documented "disabled" default), so the
-	// breaker opened immediately — the inverse of the intended behavior.
+	// A non-positive FailureThreshold disables the breaker.
 	if cb.cfg.FailureThreshold <= 0 {
 		return
 	}
 
-	cb.lastFailAt.Store(time.Now().UnixNano())
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
 
-	switch State(cb.state.Load()) {
+	cb.lastFailAt = time.Now()
+
+	switch cb.state {
 	case StateHalfOpen:
-		cb.state.Store(int32(StateOpen))
+		cb.state = StateOpen
+		cb.successes = 0
+		cb.halfOpenInFlight = 0
 	case StateClosed:
-		if cb.failures.Add(1) >= int32(cb.cfg.FailureThreshold) {
-			cb.state.Store(int32(StateOpen))
+		cb.failures++
+		if cb.failures >= cb.cfg.FailureThreshold {
+			cb.state = StateOpen
+			cb.halfOpenInFlight = 0
 		}
 	}
 }
 
-// State returns current state (for observability).
+// CurrentState returns current state (for observability).
 func (cb *CircuitBreaker) CurrentState() State {
-	return State(cb.state.Load())
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	return cb.state
 }
 
 // Manager holds per-address circuit breakers.

@@ -40,10 +40,11 @@ type nodeState struct {
 type Pool struct {
 	cfg Config // dial and pool sizing settings
 
-	mu     sync.RWMutex          // guards nodes, order, closed
-	nodes  map[string]*nodeState // address → connection set
-	order  []string              // insertion-ordered addresses for iteration
-	closed bool                  // true after Close; AddNode rejects new dials
+	mu      sync.RWMutex             // guards nodes, order, dialing, closed
+	nodes   map[string]*nodeState    // address → connection set
+	order   []string                 // insertion-ordered addresses for iteration
+	dialing map[string]chan struct{} // in-flight per-address dials (singleflight)
+	closed  bool                     // true after Close; AddNode rejects new dials
 }
 
 // New creates a connection pool from bootstrap addresses.
@@ -59,9 +60,10 @@ func New(ctx context.Context, bootstrap []string, cfg Config) (*Pool, error) {
 	}
 
 	p := &Pool{
-		cfg:   cfg,
-		nodes: make(map[string]*nodeState),
-		order: make([]string, 0),
+		cfg:     cfg,
+		nodes:   make(map[string]*nodeState),
+		order:   make([]string, 0),
+		dialing: make(map[string]chan struct{}),
 	}
 
 	expanded := p.expandBootstrap(ctx, bootstrap)
@@ -138,43 +140,84 @@ func (p *Pool) expandBootstrap(ctx context.Context, bootstrap []string) []string
 	return result
 }
 
-// AddNode adds a node and creates pooled gRPC connections.
+// AddNode adds a node and creates pooled gRPC connections without holding the
+// global pool lock across network dials.
 func (p *Pool) AddNode(ctx context.Context, addr string) error {
 	addr = strings.TrimSpace(addr)
 	if addr == "" {
 		return fmt.Errorf("node address is empty")
 	}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	for {
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return fmt.Errorf("pool is closed")
+		}
+		if _, exists := p.nodes[addr]; exists {
+			p.mu.Unlock()
+			return nil
+		}
+		if waitCh, inFlight := p.dialing[addr]; inFlight {
+			p.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		waitCh := make(chan struct{})
+		p.dialing[addr] = waitCh
+		p.mu.Unlock()
 
-	if p.closed {
-		return fmt.Errorf("pool is closed")
-	}
-	if _, exists := p.nodes[addr]; exists {
+		conns := make([]*grpc.ClientConn, 0, p.cfg.ConnectionsPerNode)
+		for i := 0; i < p.cfg.ConnectionsPerNode; i++ {
+			if ctx.Err() != nil {
+				break
+			}
+			dialCtx, cancel := context.WithTimeout(ctx, p.cfg.DialTimeout)
+			opts := append([]grpc.DialOption{}, p.cfg.DialOptions...)
+			opts = append(opts, grpc.WithBlock())
+			conn, err := grpc.DialContext(dialCtx, addr, opts...)
+			cancel()
+			if err != nil {
+				continue
+			}
+			conns = append(conns, conn)
+		}
+
+		p.mu.Lock()
+		delete(p.dialing, addr)
+		close(waitCh)
+
+		if len(conns) == 0 {
+			p.mu.Unlock()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return fmt.Errorf("failed to dial node %s", addr)
+		}
+		if p.closed {
+			p.mu.Unlock()
+			for _, conn := range conns {
+				_ = conn.Close()
+			}
+			return fmt.Errorf("pool is closed")
+		}
+		if _, exists := p.nodes[addr]; exists {
+			p.mu.Unlock()
+			for _, conn := range conns {
+				_ = conn.Close()
+			}
+			return nil
+		}
+
+		p.nodes[addr] = &nodeState{conns: conns}
+		p.order = append(p.order, addr)
+		p.mu.Unlock()
 		return nil
 	}
-
-	conns := make([]*grpc.ClientConn, 0, p.cfg.ConnectionsPerNode)
-	for i := 0; i < p.cfg.ConnectionsPerNode; i++ {
-		dialCtx, cancel := context.WithTimeout(ctx, p.cfg.DialTimeout)
-		opts := append([]grpc.DialOption{}, p.cfg.DialOptions...)
-		opts = append(opts, grpc.WithBlock())
-		conn, err := grpc.DialContext(dialCtx, addr, opts...)
-		cancel()
-		if err != nil {
-			continue
-		}
-		conns = append(conns, conn)
-	}
-
-	if len(conns) == 0 {
-		return fmt.Errorf("failed to dial node %s", addr)
-	}
-
-	p.nodes[addr] = &nodeState{conns: conns}
-	p.order = append(p.order, addr)
-	return nil
 }
 
 // Addresses returns currently known node addresses.
