@@ -33,16 +33,23 @@ const (
 )
 
 var (
-	binaryOnce sync.Once
-	binaryPath string
-	binaryDir  string
-	binaryErr  error
+	binaryOnce      sync.Once
+	binaryPath      string
+	binaryDir       string
+	binaryErr       error
+	adminBinaryOnce sync.Once
+	adminBinaryPath string
+	adminBinaryDir  string
+	adminBinaryErr  error
 )
 
 func TestMain(m *testing.M) {
 	code := m.Run()
 	if binaryDir != "" {
 		_ = os.RemoveAll(binaryDir)
+	}
+	if adminBinaryDir != "" {
+		_ = os.RemoveAll(adminBinaryDir)
 	}
 	os.Exit(code)
 }
