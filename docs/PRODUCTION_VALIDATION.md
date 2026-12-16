@@ -70,6 +70,28 @@ the two hours and the other two stayed flat, which only a longer run can tell
 apart from growth that levels off. The gate asks for 24 to 72 hours; this was
 two, in one data center, over SSH tunnels.
 
+## v0.16.0 — 2026-12-16
+
+CI (`production-checks`) on PR #66 (run 49779139519 on `a4bc82c`) passed all 6
+jobs: `go` (Rust `cargo test --locked`, `go test -race` with `CGO_ENABLED=1`,
+pure-Go `CGO_ENABLED=0`, 5-platform release cross-builds), `fault-campaign`
+(including `TestProducerHedgingAndFailoverAcrossLeaderStepDown`,
+`TestConsumerReconnectCheckpointResumeAndSyncManualAckAcrossLeaderStepDown`,
+and `TestSchemaRegistryHTTPAdminAndCLIEndToEnd`), `dashboard-and-chart`,
+`go-security` (`govulncheck` + `cargo audit`), `production-chart-startup`
+(Trivy image scan, `TestNetworkPartitions`,
+`TestRestartInContainersWithABacklogLargerThanTheirMemory`, and Kubernetes kind
+smoke test), and `GitGuardian`.
+
+Local Linux WSL (`go1.26.12`, `cargo 1.95.0`) runs additionally passed
+`cargo test --locked`, `CGO_ENABLED=1 go test -race -count=1` across all 18
+touched packages with zero data races, `CGO_ENABLED=0` builds and tests, and
+all 3 new acceptance tests; Windows `amd64`/`386` runs passed vet, builds,
+all 18 touched package suites, `TestLeaderReplacedByAnEmptyNode`, and all 3
+new acceptance tests.
+
+This does not close the gates below: every run was on one host.
+
 ## v0.15.0 — 2026-12-15
 
 CI (`production-checks`) on the release code (PR #64, run 49669339008 on

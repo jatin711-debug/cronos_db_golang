@@ -1,5 +1,27 @@
 # Production release requirements
 
+**v0.16.0 hardens the Go SDK and core distributed subsystems, adds the Schema
+Registry HTTP Admin API and `cronos-admin schema` CLI, automates Docker Hub
+`:latest` tagging, and expands fault-injection acceptance coverage**: `pkg/client`
+circuit breakers release half-open probes cleanly and never wedge recovering
+nodes, metadata refresh reacts immediately to topology changes, and
+delivery/scheduler/transaction/cluster internals receive concurrency, fencing,
+shutdown, and copy-on-write fixes alongside clean in-package splits of the
+largest core files. See the [v0.16.0 notes](RELEASE_V0.16.0.md).
+The release gates (a 24-hour soak, a soak on separate hosts, power-loss
+testing on real disks, production-sized drills) are still open.
+
+## v0.16.0 release
+
+The [v0.16.0 notes](RELEASE_V0.16.0.md) describe the changes and the tests
+that checked them. The chart and default image tag are `0.16.0`. The release
+workflow builds, scans and tests the images and publishes them to
+`ghcr.io/jatin711-debug/cronos-db` with attested provenance, an SBOM and a
+cosign signature; the same index is copied to `johnny711dock/cronos-db:0.16.0`
+and `:latest`. Publication status, checksums and the exact deployment digest
+are on the [release page](https://github.com/jatin711-debug/cronos_db_golang/releases/tag/v0.16.0).
+This release makes no new capacity claim.
+
 **v0.15.0 delivers full Draft-07 / Draft 2020-12 JSON Schema validation,
 follower DLQ compaction propagation, long-run RSS/off-heap memory hardening,
 and WAL/snapshot durability and fencing fixes**: consumer offset stores use
