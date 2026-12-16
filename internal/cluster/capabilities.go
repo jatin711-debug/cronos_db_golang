@@ -36,7 +36,7 @@ var LifecycleRequirement = []string{CapabilityLifecycleRecords, CapabilityLifecy
 
 // LocalCapabilities returns the capabilities this build implements.
 func LocalCapabilities() []string {
-	return []string{CapabilityLifecycleRecords, CapabilityTermStart, CapabilityLifecycleReplication}
+	return []string{CapabilityLifecycleRecords, CapabilityTermStart, CapabilityLifecycleReplication, CapabilitySchemaRegistry}
 }
 
 func (m *Manager) enableLifecycleRequirements() {
@@ -183,19 +183,20 @@ func (m *Manager) noteRefusedPlacement(partitionID int32, refused, requires []st
 
 // admitsVoter reports whether a node may be added to the Raft group: once a
 // partition requires capabilities, every voter has to advertise them, since
-// a voter may become the Raft leader and place partitions.
+// a voter may become the Raft leader and place partitions. Once the cluster
+// holds schemas, every voter has to keep them (CapabilitySchemaRegistry).
 func (m *Manager) admitsVoter(node *Node) bool {
 	missing := missingCapabilities(node.Capabilities, m.requiredCapabilities())
 	if len(missing) == 0 {
 		return true
 	}
-	log.Printf("[CLUSTER] Not adding node %s to Raft: partitions of this cluster require %s, which it does not advertise",
+	log.Printf("[CLUSTER] Not adding node %s to Raft: this cluster requires %s of its voters, which it does not advertise",
 		node.ID, strings.Join(missing, ", "))
 	return false
 }
 
 // requiredCapabilities returns every capability some committed partition
-// requires.
+// requires, and CapabilitySchemaRegistry once the cluster holds schemas.
 func (m *Manager) requiredCapabilities() []string {
 	m.mu.RLock()
 	store := m.assignments
@@ -206,6 +207,9 @@ func (m *Manager) requiredCapabilities() []string {
 	var all []string
 	for _, info := range store.Partitions() {
 		all = append(all, info.Requires...)
+	}
+	if schemas, ok := store.(schemaStore); ok && schemas.HasSchemas() {
+		all = append(all, CapabilitySchemaRegistry)
 	}
 	return normalizeCapabilities(all)
 }

@@ -58,6 +58,9 @@ type AdminServiceHandler struct {
 	// schemaRegistry is the topic schema registry. May be nil if the server
 	// was started without schema support; schema RPCs will return empty/unimplemented.
 	schemaRegistry *schema.Registry
+	// schemaWriter commits schema changes: on this node alone by default, or
+	// through the cluster metadata log (SetSchemaWriter).
+	schemaWriter SchemaWriter
 
 	// tenantAccountant tracks per-tenant resource usage. May be nil if the
 	// server was started without tenant quotas; usage RPCs return zero values.
@@ -104,6 +107,10 @@ func NewAdminServiceHandler(
 		logger.Warn("admin handler constructed without cluster manager; running in standalone mode",
 			slog.String("local_node_id", localNodeID))
 	}
+	var writer SchemaWriter
+	if schemaRegistry != nil {
+		writer = localSchemaWriter{registry: schemaRegistry}
+	}
 	return &AdminServiceHandler{
 		pm:               pm,
 		cluster:          clusterMgr,
@@ -111,9 +118,16 @@ func NewAdminServiceHandler(
 		localNodeID:      localNodeID,
 		dataDir:          dataDir,
 		schemaRegistry:   schemaRegistry,
+		schemaWriter:     writer,
 		tenantAccountant: tenantAccountant,
 		logger:           logger,
 	}
+}
+
+// SetSchemaWriter makes schema changes go through w, as a node in a cluster
+// that replicates schemas does (ClusterSchemas).
+func (h *AdminServiceHandler) SetSchemaWriter(w SchemaWriter) {
+	h.schemaWriter = w
 }
 
 // checkAdmin enforces admin authorization at the handler level.
@@ -776,7 +790,8 @@ func (h *AdminServiceHandler) GetSchema(
 }
 
 // RegisterSchema compiles, checks compatibility against any existing version,
-// and durably registers a schema on this node's local schema registry.
+// and durably registers a schema: in a cluster, for every node, through the
+// cluster metadata log; otherwise on this node.
 func (h *AdminServiceHandler) RegisterSchema(
 	ctx context.Context,
 	topic string,
@@ -787,7 +802,7 @@ func (h *AdminServiceHandler) RegisterSchema(
 	if err := h.checkAdmin(ctx); err != nil {
 		return 0, "", err
 	}
-	if h.schemaRegistry == nil {
+	if h.schemaRegistry == nil || h.schemaWriter == nil {
 		return 0, "", status.Error(codes.Unimplemented, "schema registry not available")
 	}
 	if topic == "" {
@@ -796,17 +811,7 @@ func (h *AdminServiceHandler) RegisterSchema(
 	if err := schema.ValidateDefinition(schemaType, definition); err != nil {
 		return 0, "", status.Errorf(codes.InvalidArgument, "invalid schema definition: %v", err)
 	}
-	if err := h.schemaRegistry.ValidateRegistration(topic, schemaType, definition, compatMode); err != nil {
-		return 0, "", status.Errorf(codes.InvalidArgument, "%v", err)
-	}
-	if compatMode != "" {
-		h.schemaRegistry.SetCompatibility(topic, compatMode)
-	}
-	version, err := h.schemaRegistry.Register(topic, schemaType, definition)
-	if err != nil {
-		return 0, "", status.Errorf(codes.InvalidArgument, "register schema: %v", err)
-	}
-	return version, h.schemaRegistry.Compatibility(topic), nil
+	return h.schemaWriter.RegisterSchema(ctx, topic, schemaType, definition, compatMode)
 }
 
 // ValidateSchema dry-run validates a schema definition, optional compatibility
@@ -836,8 +841,9 @@ func (h *AdminServiceHandler) ValidateSchema(
 	return nil
 }
 
-// SetSchemaCompatibility sets the evolution compatibility mode for topic on
-// this node's schema registry.
+// SetSchemaCompatibility sets the evolution compatibility mode for topic: in a
+// cluster, for every node, through the cluster metadata log; otherwise on
+// this node.
 func (h *AdminServiceHandler) SetSchemaCompatibility(
 	ctx context.Context,
 	topic string,
@@ -846,7 +852,7 @@ func (h *AdminServiceHandler) SetSchemaCompatibility(
 	if err := h.checkAdmin(ctx); err != nil {
 		return err
 	}
-	if h.schemaRegistry == nil {
+	if h.schemaRegistry == nil || h.schemaWriter == nil {
 		return status.Error(codes.Unimplemented, "schema registry not available")
 	}
 	if topic == "" {
@@ -855,8 +861,7 @@ func (h *AdminServiceHandler) SetSchemaCompatibility(
 	if compatMode == "" {
 		return status.Error(codes.InvalidArgument, "compatibility_mode is required")
 	}
-	h.schemaRegistry.SetCompatibility(topic, compatMode)
-	return nil
+	return h.schemaWriter.SetSchemaCompatibility(ctx, topic, compatMode)
 }
 
 // GetTenantUsage returns current usage and configured limits for a tenant.
