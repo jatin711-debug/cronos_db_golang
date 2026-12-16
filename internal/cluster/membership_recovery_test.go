@@ -100,7 +100,7 @@ func TestMembership_APauseIsNotTakenForEveryoneElseFailing(t *testing.T) {
 	m.detectFailures()
 	m.mu.Lock()
 	m.lastDetect = time.Now().Add(-long)
-	other.UpdatedAt = time.Now().Add(-long)
+	m.nodes["node-b"].UpdatedAt = time.Now().Add(-long)
 	m.mu.Unlock()
 	m.detectFailures()
 	if !alive(m, "node-b") {
@@ -109,7 +109,7 @@ func TestMembership_APauseIsNotTakenForEveryoneElseFailing(t *testing.T) {
 
 	// A node that then stays silent is suspected as usual.
 	m.mu.Lock()
-	other.UpdatedAt = time.Now().Add(-long)
+	m.nodes["node-b"].UpdatedAt = time.Now().Add(-long)
 	m.mu.Unlock()
 	m.detectFailures()
 	if alive(m, "node-b") {

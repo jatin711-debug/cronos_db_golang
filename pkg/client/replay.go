@@ -79,6 +79,10 @@ func (c *Client) Replay(ctx context.Context, req ReplayRequest, handler ReplayHa
 		return wrapError("client.replay", ErrorKindValidation, fmt.Errorf("partition_id is required"))
 	}
 
+	if ctx.Err() != nil {
+		return wrapError("client.replay", ErrorKindTimeout, ctx.Err())
+	}
+
 	protoReq := req.toProto()
 	route, err := c.RouteForPartition(req.PartitionID)
 	if err != nil {
@@ -87,6 +91,9 @@ func (c *Client) Replay(ctx context.Context, req ReplayRequest, handler ReplayHa
 
 	var lastErr error
 	for _, addr := range route.CandidateAddresses {
+		if ctx.Err() != nil {
+			return wrapError("client.replay", ErrorKindTimeout, ctx.Err())
+		}
 		eventClient, clientErr := c.eventClientForAddress(addr)
 		if clientErr != nil {
 			lastErr = clientErr
@@ -99,16 +106,20 @@ func (c *Client) Replay(ctx context.Context, req ReplayRequest, handler ReplayHa
 		c.observeRequest("event.replay.open", addr, start, streamErr)
 		if streamErr != nil {
 			cancel()
+			if ctx.Err() != nil {
+				return wrapError("client.replay", ErrorKindTimeout, ctx.Err())
+			}
 			lastErr = streamErr
 			if errs.IsLeaderRelated(streamErr) {
 				c.MarkMetadataStale()
 			}
-			if errs.IsRetryable(streamErr) {
+			if errs.IsLeaderRelated(streamErr) || errs.IsRetryable(streamErr) {
 				continue
 			}
-			return wrapError("client.replay", ErrorKindTransport, streamErr)
+			return wrapError("client.replay", publishRPCErrorKind(streamErr), streamErr)
 		}
 
+		delivered := false
 		for {
 			start = time.Now()
 			replayEvent, recvErr := stream.Recv()
@@ -119,13 +130,31 @@ func (c *Client) Replay(ctx context.Context, req ReplayRequest, handler ReplayHa
 			}
 			if recvErr != nil {
 				cancel()
+				if ctx.Err() != nil {
+					return wrapError("client.replay", ErrorKindTimeout, ctx.Err())
+				}
 				lastErr = recvErr
 				if errs.IsLeaderRelated(recvErr) {
 					c.MarkMetadataStale()
 				}
-				break
+				// Never silently restart replay from the beginning on another
+				// candidate once events have already been delivered to handler.
+				if delivered {
+					kind := publishRPCErrorKind(recvErr)
+					if errs.IsLeaderRelated(recvErr) {
+						kind = ErrorKindLeaderChange
+					} else if errs.IsRetryable(recvErr) {
+						kind = ErrorKindUnavailable
+					}
+					return wrapError("client.replay", kind, recvErr)
+				}
+				if errs.IsLeaderRelated(recvErr) || errs.IsRetryable(recvErr) {
+					break
+				}
+				return wrapError("client.replay", publishRPCErrorKind(recvErr), recvErr)
 			}
 			if handler != nil {
+				delivered = true
 				if handlerErr := handler(ctx, ReplayEvent{
 					Event:        replayEvent.GetEvent(),
 					ReplayOffset: replayEvent.GetReplayOffset(),
@@ -143,7 +172,11 @@ func (c *Client) Replay(ctx context.Context, req ReplayRequest, handler ReplayHa
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no replay route candidates available")
 	}
-	return wrapError("client.replay", ErrorKindUnavailable, lastErr)
+	kind := ErrorKindUnavailable
+	if errs.IsLeaderRelated(lastErr) {
+		kind = ErrorKindLeaderChange
+	}
+	return wrapError("client.replay", kind, lastErr)
 }
 
 // ReplayByOffsetRange replays events from [startOffset, endOffset].
@@ -221,6 +254,9 @@ func (c *Client) SeekTimestamp(ctx context.Context, topic string, partitionID in
 // replayReq.PartitionID, and when liveCfg.StartOffset is negative it starts
 // after the last replayed offset.
 func (c *Client) ReplayToLive(ctx context.Context, replayReq ReplayRequest, liveCfg ConsumerConfig, handler MessageHandler) error {
+	if handler == nil {
+		return wrapError("client.replay_to_live", ErrorKindValidation, fmt.Errorf("handler is required"))
+	}
 	var resumeOffset int64 = replayReq.StartOffset
 	if resumeOffset < 0 {
 		resumeOffset = 0
@@ -263,6 +299,9 @@ func (c *Client) getPartitionInfo(ctx context.Context, partitionID int32) (*type
 	}
 	var lastErr error
 	for _, addr := range route.CandidateAddresses {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		partitionClient, clientErr := c.partitionClientForAddress(addr)
 		if clientErr != nil {
 			lastErr = clientErr
@@ -295,6 +334,9 @@ func (c *Client) getWALStatus(ctx context.Context, partitionID int32) (*types.WA
 	}
 	var lastErr error
 	for _, addr := range route.CandidateAddresses {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		partitionClient, clientErr := c.partitionClientForAddress(addr)
 		if clientErr != nil {
 			lastErr = clientErr

@@ -17,23 +17,34 @@ import (
 	"github.com/jatin711-debug/cronos_db_golang/pkg/client"
 )
 
-// adminBinary builds the administration tool, which restores backups.
+// adminBinary builds the administration tool once per test binary run and
+// caches it in adminBinaryDir (cleaned up in TestMain, matching serverBinary).
 func adminBinary(t *testing.T) string {
 	t.Helper()
-	root, err := repoRoot()
-	if err != nil {
-		t.Fatal(err)
+	adminBinaryOnce.Do(func() {
+		root, err := repoRoot()
+		if err != nil {
+			adminBinaryErr = err
+			return
+		}
+		if adminBinaryDir, err = os.MkdirTemp("", "cronos-acceptance-admin-"); err != nil {
+			adminBinaryErr = err
+			return
+		}
+		adminBinaryPath = filepath.Join(adminBinaryDir, "cronos-admin")
+		if runtime.GOOS == "windows" {
+			adminBinaryPath += ".exe"
+		}
+		build := exec.Command("go", "build", "-o", adminBinaryPath, "./cmd/admin")
+		build.Dir = root
+		if out, err := build.CombinedOutput(); err != nil {
+			adminBinaryErr = fmt.Errorf("build the administration tool: %v\n%s", err, out)
+		}
+	})
+	if adminBinaryErr != nil {
+		t.Fatal(adminBinaryErr)
 	}
-	path := filepath.Join(t.TempDir(), "cronos-admin")
-	if runtime.GOOS == "windows" {
-		path += ".exe"
-	}
-	build := exec.Command("go", "build", "-o", path, "./cmd/admin")
-	build.Dir = root
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build the administration tool: %v\n%s", err, out)
-	}
-	return path
+	return adminBinaryPath
 }
 
 // backupAfter waits until the node has a backup whose logs were cut after

@@ -124,7 +124,15 @@ func (s *Scheduler) reserveEarlier(e *types.Event) bool {
 			if delErr := s.coldStore.Delete(later.Offset, later.ScheduleTs); delErr != nil {
 				log.Printf("[SCHEDULER] Partition %d: offset %d fired while it was returned to the cold store, and its cold copy could not be removed; it may be delivered twice: %v", s.partitionID, later.Offset, delErr)
 			}
-			return false
+			// later is no longer on the wheel (already expired / in readyQueue).
+			// Remove it from retainedOrder so subsequent iterations can evict
+			// actual wheel timers behind it, while keeping its budget reservation
+			// until GetReadyEvents releases it.
+			if item, ok := s.retainedEvents[later.Offset]; ok {
+				s.retainedOrder.remove(item)
+				delete(s.retainedEvents, later.Offset)
+			}
+			continue
 		}
 		s.releaseEvent(later.Offset)
 	}
@@ -186,7 +194,7 @@ func (s *Scheduler) ScheduleBatch(events []*types.Event) error {
 			break
 		}
 	}
-	if err := s.scheduleBatchUnbudgeted(hot); err != nil {
+	if err := s.scheduleHotBatch(hot, now); err != nil {
 		// No hot timers were installed. Keeping these reservations would
 		// make a retry silently skip the corresponding log offsets.
 		for _, event := range hot {

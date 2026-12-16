@@ -198,6 +198,9 @@ func NewScheduler(dataDir string, partitionID int32, tickMs int32, wheelSize int
 
 	// Recover state if exists
 	if err := scheduler.recover(); err != nil {
+		if coldStore != nil {
+			_ = coldStore.Close()
+		}
 		return nil, fmt.Errorf("recover scheduler: %w", err)
 	}
 
@@ -243,6 +246,46 @@ func (s *Scheduler) scheduleUnbudgeted(event *types.Event) error {
 		s.timingWheel.PutTimer(timer)
 		return err
 	}
+	return nil
+}
+
+// scheduleHotBatch installs pre-budgeted hot events into the ready queue or
+// timing wheel without re-routing them to the cold store (which could otherwise
+// happen if wall clock stepped backward after budget reservation).
+func (s *Scheduler) scheduleHotBatch(events []*types.Event, now int64) error {
+	if len(events) == 0 {
+		return nil
+	}
+
+	readyEvents := acquireEventSlice()
+	defer releaseEventSlice(readyEvents)
+	var wheelTimers []*Timer
+
+	for _, event := range events {
+		if event.GetScheduleTs() <= now {
+			readyEvents = append(readyEvents, event)
+			continue
+		}
+		timer := s.timingWheel.GetTimerFast(event.GetOffset(), event, now)
+		wheelTimers = append(wheelTimers, timer)
+	}
+
+	if len(wheelTimers) > 0 {
+		if err := s.timingWheel.AddTimers(wheelTimers); err != nil {
+			for _, t := range wheelTimers {
+				s.timingWheel.PutTimer(t)
+			}
+			return err
+		}
+	}
+
+	if len(readyEvents) > 0 {
+		s.readyMu.Lock()
+		s.readyQueue = append(s.readyQueue, readyEvents...)
+		s.readyMu.Unlock()
+		s.notifyReady()
+	}
+
 	return nil
 }
 
@@ -426,6 +469,7 @@ func (s *Scheduler) Start() {
 		return
 	}
 
+	s.workerDone = make(chan struct{})
 	s.active = true
 	s.wg.Add(3)
 	utils.GoSafe("scheduler-worker", func() {
@@ -509,15 +553,16 @@ func (s *Scheduler) checkpointLoop() {
 	for {
 		select {
 		case <-ticker.C:
-			s.checkpoint()
+			s.checkpoint(false)
 		case <-s.workerDone:
 			return
 		}
 	}
 }
 
-// checkpoint saves scheduler state
-func (s *Scheduler) checkpoint() {
+// checkpoint saves scheduler state. When force is true it writes regardless of
+// the periodic throttle interval (used during shutdown).
+func (s *Scheduler) checkpoint(force bool) {
 	now := time.Now().UnixMilli()
 
 	s.mu.RLock()
@@ -529,7 +574,7 @@ func (s *Scheduler) checkpoint() {
 	s.readyMu.Unlock()
 	twStats := s.timingWheel.GetStats()
 
-	if now-lastCheckpointTS < 10000 {
+	if !force && now-lastCheckpointTS < 10000 {
 		return
 	}
 
@@ -570,10 +615,13 @@ func (s *Scheduler) hydratorLoop() {
 	}
 
 	partitionLabel := fmt.Sprintf("%d", s.partitionID)
-	timer := time.NewTimer(s.hydratorInterval)
+	s.mu.RLock()
+	interval := s.hydratorInterval
+	s.mu.RUnlock()
+	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	// next is when the timer fires; lastPass is when the last pass ended.
-	next := time.Now().Add(s.hydratorInterval)
+	next := time.Now().Add(interval)
 	var lastPass time.Time
 
 	for {
@@ -588,12 +636,12 @@ func (s *Scheduler) hydratorLoop() {
 			schedulerHydratorScanDuration.WithLabelValues(partitionLabel).Observe(scanDuration.Seconds())
 
 			// Adaptive interval adjustment
-			s.adaptHydratorInterval(hydrated, scanDuration)
-			schedulerHydratorInterval.WithLabelValues(partitionLabel).Set(float64(s.hydratorInterval.Milliseconds()))
+			interval = s.adaptHydratorInterval(hydrated, scanDuration)
+			schedulerHydratorInterval.WithLabelValues(partitionLabel).Set(float64(interval.Milliseconds()))
 
 			lastPass = time.Now()
-			next = lastPass.Add(s.hydratorInterval)
-			timer.Reset(s.hydratorInterval)
+			next = lastPass.Add(interval)
+			timer.Reset(interval)
 		case <-s.hydratorWake:
 			// A wake brings the next pass forward, but no closer than
 			// hydratorWakeGap to the last one.
@@ -612,7 +660,7 @@ func (s *Scheduler) hydratorLoop() {
 //   - Zero hydration → longer interval (save I/O)
 //   - Cold store growing → shorter interval (prevent backlog)
 //   - Scan taking too long → shorter interval (don't fall behind)
-func (s *Scheduler) adaptHydratorInterval(hydrated int, scanDuration time.Duration) {
+func (s *Scheduler) adaptHydratorInterval(hydrated int, scanDuration time.Duration) time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -656,6 +704,7 @@ func (s *Scheduler) adaptHydratorInterval(hydrated int, scanDuration time.Durati
 	}
 
 	s.hydratorInterval = interval
+	return interval
 }
 
 // GetReadyQueueDepth returns the number of events in the ready queue.
@@ -746,7 +795,7 @@ func (s *Scheduler) Stop() {
 		s.wg.Wait()
 
 		// Final checkpoint after loops have stopped.
-		s.checkpoint()
+		s.checkpoint(true)
 	}
 
 	// Close cold store if present. This must happen even when the scheduler was
@@ -794,7 +843,7 @@ func (s *Scheduler) GetNextEventTime() time.Time {
 	defer s.mu.RUnlock()
 
 	nextTick := s.timingWheel.GetCurrentTick() + 1
-	nextTime := time.UnixMilli(nextTick * int64(s.timingWheel.tickMs))
+	nextTime := time.UnixMilli(s.startTimeMs + nextTick*int64(s.timingWheel.tickMs))
 	return nextTime
 }
 

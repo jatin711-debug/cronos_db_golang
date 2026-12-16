@@ -775,6 +775,90 @@ func (h *AdminServiceHandler) GetSchema(
 	}, nil
 }
 
+// RegisterSchema compiles, checks compatibility against any existing version,
+// and durably registers a schema on this node's local schema registry.
+func (h *AdminServiceHandler) RegisterSchema(
+	ctx context.Context,
+	topic string,
+	schemaType schema.Type,
+	definition string,
+	compatMode schema.CompatibilityMode,
+) (int, schema.CompatibilityMode, error) {
+	if err := h.checkAdmin(ctx); err != nil {
+		return 0, "", err
+	}
+	if h.schemaRegistry == nil {
+		return 0, "", status.Error(codes.Unimplemented, "schema registry not available")
+	}
+	if topic == "" {
+		return 0, "", status.Error(codes.InvalidArgument, "topic is required")
+	}
+	if err := schema.ValidateDefinition(schemaType, definition); err != nil {
+		return 0, "", status.Errorf(codes.InvalidArgument, "invalid schema definition: %v", err)
+	}
+	if err := h.schemaRegistry.ValidateRegistration(topic, schemaType, definition, compatMode); err != nil {
+		return 0, "", status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	if compatMode != "" {
+		h.schemaRegistry.SetCompatibility(topic, compatMode)
+	}
+	version, err := h.schemaRegistry.Register(topic, schemaType, definition)
+	if err != nil {
+		return 0, "", status.Errorf(codes.InvalidArgument, "register schema: %v", err)
+	}
+	return version, h.schemaRegistry.Compatibility(topic), nil
+}
+
+// ValidateSchema dry-run validates a schema definition, optional compatibility
+// against this node's registered schema for topic, and an optional sample payload.
+func (h *AdminServiceHandler) ValidateSchema(
+	ctx context.Context,
+	topic string,
+	schemaType schema.Type,
+	definition string,
+	compatMode schema.CompatibilityMode,
+	payload []byte,
+) error {
+	if err := h.checkAdmin(ctx); err != nil {
+		return err
+	}
+	if h.schemaRegistry == nil {
+		return status.Error(codes.Unimplemented, "schema registry not available")
+	}
+	if err := h.schemaRegistry.ValidateRegistration(topic, schemaType, definition, compatMode); err != nil {
+		return status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	if len(payload) > 0 {
+		if err := schema.ValidatePayload(schemaType, definition, payload); err != nil {
+			return status.Errorf(codes.InvalidArgument, "sample payload failed validation: %v", err)
+		}
+	}
+	return nil
+}
+
+// SetSchemaCompatibility sets the evolution compatibility mode for topic on
+// this node's schema registry.
+func (h *AdminServiceHandler) SetSchemaCompatibility(
+	ctx context.Context,
+	topic string,
+	compatMode schema.CompatibilityMode,
+) error {
+	if err := h.checkAdmin(ctx); err != nil {
+		return err
+	}
+	if h.schemaRegistry == nil {
+		return status.Error(codes.Unimplemented, "schema registry not available")
+	}
+	if topic == "" {
+		return status.Error(codes.InvalidArgument, "topic is required")
+	}
+	if compatMode == "" {
+		return status.Error(codes.InvalidArgument, "compatibility_mode is required")
+	}
+	h.schemaRegistry.SetCompatibility(topic, compatMode)
+	return nil
+}
+
 // GetTenantUsage returns current usage and configured limits for a tenant.
 // An empty tenant_id aggregates usage across all known tenants.
 func (h *AdminServiceHandler) GetTenantUsage(

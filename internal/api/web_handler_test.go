@@ -10,6 +10,7 @@ import (
 
 	"github.com/jatin711-debug/cronos_db_golang/internal/auth"
 	"github.com/jatin711-debug/cronos_db_golang/internal/partition"
+	"github.com/jatin711-debug/cronos_db_golang/internal/schema"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 )
 
@@ -289,5 +290,98 @@ func TestWebHandler_JSONProxy_GRPCErrorMapping(t *testing.T) {
 	}
 	if _, ok := resp["error"]; !ok {
 		t.Errorf("expected error key in body, got %v", resp)
+	}
+}
+
+func TestWebHandler_SchemaRegisterValidateAndCompatibility(t *testing.T) {
+	dataDir := t.TempDir()
+	reg, err := schema.NewRegistry(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &types.Config{
+		NodeID:           "test-node",
+		DataDir:          dataDir,
+		PartitionCount:   1,
+		TickMS:           10,
+		WheelSize:        100,
+		SegmentSizeBytes: 1024 * 1024,
+		IndexInterval:    1,
+		FsyncMode:        "periodic",
+		FlushIntervalMS:  100,
+		DedupTTLHours:    1,
+		BloomCapacity:    1000,
+	}
+	pm := partition.NewPartitionManager("test-node", cfg)
+	admin := NewAdminServiceHandler(pm, nil, nil, "test-node", dataDir, reg, nil)
+	h := NewWebHandler(admin, nil)
+	mux := http.NewServeMux()
+	h.Register(mux)
+
+	// 1. Register v1
+	v1Body := `{"topic":"orders","type":"json","definition":"{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":2}}}"}`
+	req := httptest.NewRequest("POST", "/api/admin/schemas", strings.NewReader(v1Body))
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST /api/admin/schemas status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	var regResp struct {
+		Topic   string `json:"topic"`
+		Version int    `json:"version"`
+		Mode    string `json:"compatibility_mode"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &regResp); err != nil {
+		t.Fatal(err)
+	}
+	if regResp.Topic != "orders" || regResp.Version != 1 || regResp.Mode != "BACKWARD" {
+		t.Fatalf("unexpected register response: %+v", regResp)
+	}
+
+	// 2. Dry-run validate compatible v2 with valid payload
+	valOK := `{"topic":"orders","type":"json","definition":"{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":2},\"note\":{\"type\":\"string\"}}}","payload":"{\"id\":\"ord-1\"}"}`
+	req = httptest.NewRequest("POST", "/api/admin/schema/validate", strings.NewReader(valOK))
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST /api/admin/schema/validate valid case status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+
+	// 3. Dry-run validate with failing payload returns 400
+	valBadPayload := `{"topic":"orders","type":"json","definition":"{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\",\"minLength\":2}}}","payload":"{\"id\":\"x\"}"}`
+	req = httptest.NewRequest("POST", "/api/admin/schema/validate", strings.NewReader(valBadPayload))
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for failing sample payload, got %d (%s)", rr.Code, rr.Body.String())
+	}
+
+	// 4. Breaking v2 fails under BACKWARD
+	v2Break := `{"topic":"orders","type":"json","definition":"{\"type\":\"object\",\"required\":[\"id\",\"amount\"],\"properties\":{\"id\":{\"type\":\"string\"},\"amount\":{\"type\":\"integer\"}}}"}`
+	req = httptest.NewRequest("POST", "/api/admin/schemas", strings.NewReader(v2Break))
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for incompatible schema under BACKWARD, got %d (%s)", rr.Code, rr.Body.String())
+	}
+
+	// 5. Switch compatibility mode to NONE and register v2
+	req = httptest.NewRequest("PUT", "/api/admin/schema/compatibility", strings.NewReader(`{"topic":"orders","compatibility_mode":"NONE"}`))
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PUT /api/admin/schema/compatibility status = %d (%s)", rr.Code, rr.Body.String())
+	}
+	req = httptest.NewRequest("POST", "/api/admin/schemas", strings.NewReader(v2Break))
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 after setting NONE compatibility, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &regResp); err != nil {
+		t.Fatal(err)
+	}
+	if regResp.Version != 2 {
+		t.Fatalf("expected version 2, got %d", regResp.Version)
 	}
 }

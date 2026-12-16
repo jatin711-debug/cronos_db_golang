@@ -2,11 +2,8 @@ package client
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash/fnv"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,187 +18,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// Message is a single producer payload submitted via Send / SendAsync / SendBatch.
-// Prefer Payload for raw bytes, or Value+Codec for structured encoding.
-type Message struct {
-	// MessageID is the idempotency key; the server refuses a second publish of
-	// the same ID on the same topic within its dedup TTL. When empty and
-	// AutoMessageID is true, the producer derives one ("auto-" and a hash) from
-	// the topic, PartitionKey, schedule time and payload, so identical messages
-	// get the same ID. The server limits an ID to 128 bytes.
-	MessageID string
-	// Topic is the destination topic name (required).
-	Topic string
-	// Payload is the raw event body. Used when non-empty; otherwise Value is encoded via Codec.
-	Payload []byte
-	// Value is an optional structured value encoded with Codec when Payload is empty.
-	Value any
-	// Codec serializes Value; defaults to ProducerConfig.Codec when nil.
-	Codec Codec
-
-	// ScheduleTS is the trigger time as Unix milliseconds. When zero, ScheduleAt is used.
-	ScheduleTS int64
-	// ScheduleAt is an alternative to ScheduleTS; converted to Unix ms when ScheduleTS is zero.
-	ScheduleAt time.Time
-
-	// Meta is optional event metadata key/value pairs sent to the server.
-	Meta map[string]string
-	// PartitionKey is hashed by the server to select a partition; empty uses MessageID.
-	PartitionKey string
-	// PartitionID selects the client route when non-nil. It must match the
-	// server's hash of PartitionKey (or MessageID when PartitionKey is empty).
-	PartitionID *int32
-
-	// AllowDuplicate permits republishing an existing message_id (server-side testing / overrides).
-	AllowDuplicate bool
-}
-
-// SendResult contains publish result metadata for a successfully accepted message.
-type SendResult struct {
-	// MessageID is the message identifier that was published (generated or caller-supplied).
-	MessageID string
-	// Topic is the topic the message was published to.
-	Topic string
-	// PartitionID is the partition that accepted the write.
-	PartitionID int32
-	// Offset is the durable log offset assigned by the server.
-	Offset int64
-	// Term, with Offset, fences an event reference against log offset reuse.
-	// For SendBatch results it is set only with ProducerConfig.ReturnReferences.
-	Term int64
-	// ScheduleTS is the effective schedule timestamp (Unix ms) after server processing.
-	ScheduleTS int64
-	// NodeAddress is the gRPC address of the node that handled the publish.
-	NodeAddress string
-	// LeaderID is the leader node ID when known from routing metadata.
-	LeaderID string
-}
-
-// BatchSendResult aggregates outcomes from a multi-message SendBatch call.
-type BatchSendResult struct {
-	// Results holds an entry for every message of a partition group that a node
-	// answered, whether or not the event was accepted, so it is not a list of
-	// successes: check ErrorCount and DuplicateCount. Offset is set only when
-	// every message of its group was accepted, or, with ReturnReferences, from
-	// the event's reference. Messages that failed client-side validation or
-	// routing have no entry.
-	Results []*SendResult
-	// PublishedCount is how many events the server accepted as new publishes.
-	PublishedCount int32
-	// DuplicateCount is how many events were detected as duplicates.
-	DuplicateCount int32
-	// ErrorCount is how many events failed on the client or the server:
-	// validation (including a schema validation failure), a node at capacity,
-	// a tenant quota or publish-rate limit, or a failed write.
-	ErrorCount int32
-	// Error is the first reason given for an event counted in ErrorCount,
-	// by the server or by the client; empty when ErrorCount is zero.
-	Error string
-}
-
-// noteError keeps the first reason an event of the batch failed.
-func (r *BatchSendResult) noteError(reason string) {
-	if r.Error == "" {
-		r.Error = reason
-	}
-}
-
-// DeliveryCallback is invoked for async sends after completion (success or error).
-type DeliveryCallback func(*SendResult, error)
-
-// Partitioner maps a partition key to a partition ID given the current partition count.
-type Partitioner interface {
-	// Partition returns the partition ID for key, or an error if partitionCount is invalid.
-	Partition(key string, partitionCount int) (int32, error)
-}
-
-// defaultPartitioner uses the same FNV-based hash as the server (utils.HashToPartitionID).
-type defaultPartitioner struct{}
-
-// Partition implements Partitioner using the server-compatible FNV partition hash.
-func (defaultPartitioner) Partition(key string, partitionCount int) (int32, error) {
-	if partitionCount <= 0 {
-		return 0, fmt.Errorf("partition count must be > 0")
-	}
-	return utils.HashToPartitionID(key, partitionCount), nil
-}
-
-// ProducerConfig controls producer routing, retries, payload limits, and async queue behavior.
-type ProducerConfig struct {
-	// Partitioner selects partitions from keys; nil uses the default server-compatible hasher.
-	Partitioner Partitioner
-	// DefaultAllowDuplicate is applied to messages that do not set AllowDuplicate explicitly.
-	DefaultAllowDuplicate bool
-	// RetryPolicy governs retries on transient/leader-change errors.
-	RetryPolicy RetryPolicy
-	// AutoMessageID derives a MessageID when the message leaves it empty. The ID
-	// is a hash of the topic, PartitionKey, schedule time and payload, not a
-	// random value: publishing the same message twice yields the same ID, and the
-	// server refuses the second as a duplicate.
-	AutoMessageID bool
-	// Codec is the default encoder for Message.Value when Message.Codec is nil.
-	Codec Codec
-	// MaxPayloadBytes rejects messages whose encoded payload exceeds this size (0 → client MaxSendMsgSize).
-	// The server refuses payloads above 4 MiB whatever this is set to.
-	MaxPayloadBytes int
-
-	// AsyncQueueSize is the buffered channel capacity for SendAsync requests.
-	AsyncQueueSize int
-	// AsyncWorkers is the number of goroutines draining the async queue.
-	AsyncWorkers int
-	// BlockOnQueueFull blocks SendAsync when the queue is full; if false, returns an error.
-	BlockOnQueueFull bool
-	// MaxInFlight caps concurrent in-flight sync/async publish operations.
-	MaxInFlight int
-	// MaxQueuedBytes caps total payload bytes waiting in the async queue.
-	MaxQueuedBytes int64
-	// CircuitBreaker is reserved and currently unused. Configure
-	// client.Config.CircuitBreaker for publish gates instead.
-	CircuitBreaker CircuitBreakerConfig
-	// Hedging optionally issues parallel hedged requests after a delay (see HedgingPolicy).
-	Hedging HedgingPolicy
-	// ReturnReferences asks the server for each batch event's term, so that
-	// SendBatch results give complete event references (SendResult.Reference)
-	// for cancel and reschedule. Off by default; single sends always get one.
-	ReturnReferences bool
-}
-
-// DefaultProducerConfig returns safe producer defaults.
-func DefaultProducerConfig() ProducerConfig {
-	return ProducerConfig{
-		DefaultAllowDuplicate: false,
-		RetryPolicy:           retry.DefaultPolicy(),
-		AutoMessageID:         true,
-		Codec:                 JSONCodec{},
-		AsyncQueueSize:        4096,
-		AsyncWorkers:          2,
-		BlockOnQueueFull:      true,
-		MaxInFlight:           1024,
-		MaxQueuedBytes:        256 * 1024 * 1024, // 256MB async queue cap
-		CircuitBreaker: circuitbreaker.Config{
-			FailureThreshold: 0, // disabled by default
-			SuccessThreshold: 2,
-			Timeout:          5 * time.Second,
-		},
-		Hedging: hedging.DefaultPolicy(),
-	}
-}
-
-// Reference returns the event reference for GetEventState, CancelEvent and
-// RescheduleEvent. Store it with your record of the event. A SendBatch result
-// has a complete reference only with ProducerConfig.ReturnReferences.
-func (r *SendResult) Reference() EventReference {
-	return EventReference{Topic: r.Topic, PartitionID: r.PartitionID, Offset: r.Offset, Term: r.Term, MessageID: r.MessageID}
-}
-
-// asyncSendRequest is a unit of work queued for async producer workers.
-type asyncSendRequest struct {
-	ctx      context.Context  // request context for cancellation
-	msg      Message          // message to publish
-	callback DeliveryCallback // optional completion callback
-	future   *DeliveryFuture  // optional future completed on finish
-	sizeHint int64            // approximate payload size for MaxQueuedBytes accounting
-}
+// ErrCircuitOpen indicates producer circuit breaker is open.
+var ErrCircuitOpen = errors.New("producer circuit breaker is open")
 
 // Producer implements sync and async publish APIs against a CronosDB Client.
 type Producer struct {
@@ -211,13 +29,15 @@ type Producer struct {
 
 	queue       chan asyncSendRequest // async work queue
 	inFlight    chan struct{}         // semaphore of size MaxInFlight
+	stopCh      chan struct{}         // closed before closeMu.Lock to unblock blocked enqueuers
 	closed      atomic.Bool           // true after Close begins
 	queuedBytes atomic.Int64          // current queued payload bytes
-	wg          sync.WaitGroup        // waits for async workers to exit
+	workerCtx   context.Context       // canceled when CloseWithContext times out
+	workerStop  context.CancelCauseFunc
+	wg          sync.WaitGroup // waits for async workers to exit
 	// closeMu guards the queue-channel lifecycle: enqueue paths take RLock, Close
-	// takes the write lock before close(queue). This makes a send on the closed
-	// channel impossible (the closed.Load() check alone left a TOCTOU window where
-	// Close could close the channel between the check and the send → panic).
+	// takes the write lock before close(queue). stopCh is closed before taking
+	// the write lock so blocked enqueuers release RLock without deadlocking.
 	closeMu sync.RWMutex
 }
 
@@ -251,12 +71,16 @@ func NewProducer(client *Client, cfg ProducerConfig) (*Producer, error) {
 		cfg.CircuitBreaker.Timeout = 5 * time.Second
 	}
 
+	workerCtx, workerStop := context.WithCancelCause(context.Background())
 	p := &Producer{
 		client:      client,
 		cfg:         cfg,
 		partitioner: cfg.Partitioner,
 		queue:       make(chan asyncSendRequest, cfg.AsyncQueueSize),
 		inFlight:    make(chan struct{}, cfg.MaxInFlight),
+		stopCh:      make(chan struct{}),
+		workerCtx:   workerCtx,
+		workerStop:  workerStop,
 	}
 	for i := 0; i < cfg.AsyncWorkers; i++ {
 		p.wg.Add(1)
@@ -297,11 +121,16 @@ func (p *Producer) Send(ctx context.Context, msg Message) (*SendResult, error) {
 
 	var lastErr error
 	for attempt := 0; attempt < p.cfg.RetryPolicy.MaxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return nil, p.wrapErr("producer.send", ErrorKindTimeout, ctx.Err())
+		}
 		if attempt > 0 {
+			timer := time.NewTimer(p.cfg.RetryPolicy.Backoff(attempt))
 			select {
 			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(p.cfg.RetryPolicy.Backoff(attempt)):
+				timer.Stop()
+				return nil, p.wrapErr("producer.send", ErrorKindTimeout, ctx.Err())
+			case <-timer.C:
 			}
 		}
 
@@ -314,8 +143,9 @@ func (p *Producer) Send(ctx context.Context, msg Message) (*SendResult, error) {
 		event := toProtoEvent(msg, partitionID)
 		allowDuplicate := p.cfg.DefaultAllowDuplicate || msg.AllowDuplicate
 		shouldRetry := false
+		startIdx := 0
 
-		// Hedging: on first attempt with multiple addresses, try candidates in parallel
+		// Hedging: on first attempt with multiple addresses, try candidates in parallel.
 		if attempt == 0 && p.cfg.Hedging.Enabled && len(route.CandidateAddresses) > 1 {
 			type hedgeResult struct {
 				resp *types.PublishResponse
@@ -328,44 +158,82 @@ func (p *Producer) Send(ctx context.Context, msg Message) (*SendResult, error) {
 					return hedgeResult{}, fmt.Errorf("exhausted hedge candidates")
 				}
 				addr := route.CandidateAddresses[idx]
-				resp, innerErr, _ := p.tryPublishWithBreaker(hctx, addr, event, allowDuplicate)
-				return hedgeResult{resp: resp, addr: addr}, innerErr
+				resp, innerErr, breakerRejected := p.tryPublishWithBreaker(hctx, addr, event, allowDuplicate)
+				if breakerRejected {
+					return hedgeResult{addr: addr}, innerErr
+				}
+				if innerErr != nil {
+					if !errs.IsOverloaded(innerErr) && hctx.Err() == nil {
+						p.client.noteRefused(partitionID, addr)
+					}
+					if errs.IsLeaderRelated(innerErr) {
+						p.client.MarkMetadataStale()
+					}
+					return hedgeResult{addr: addr}, innerErr
+				}
+				if resp == nil {
+					return hedgeResult{addr: addr}, fmt.Errorf("nil publish response from %s", addr)
+				}
+				if !resp.GetSuccess() {
+					if isLeaderRelatedMessage(resp.GetError()) {
+						p.client.noteRefused(partitionID, addr)
+						p.client.MarkMetadataStale()
+					}
+					return hedgeResult{resp: resp, addr: addr}, &hedgeRefusalError{resp: resp, addr: addr}
+				}
+				return hedgeResult{resp: resp, addr: addr}, nil
 			})
-			if hedgeErr == nil && hedgeRes.resp != nil {
-				if hedgeRes.resp.GetSuccess() {
-					p.client.noteServed(partitionID, hedgeRes.addr)
-					return &SendResult{
-						MessageID:   msg.MessageID,
-						Topic:       msg.Topic,
-						PartitionID: hedgeRes.resp.GetPartitionId(),
-						Offset:      hedgeRes.resp.GetOffset(),
-						Term:        hedgeRes.resp.GetTerm(),
-						ScheduleTS:  hedgeRes.resp.GetScheduleTs(),
-						NodeAddress: hedgeRes.addr,
-						LeaderID:    route.LeaderID,
-					}, nil
+			if hedgeErr == nil && hedgeRes.resp != nil && hedgeRes.resp.GetSuccess() {
+				p.client.noteServed(partitionID, hedgeRes.addr)
+				return &SendResult{
+					MessageID:   msg.MessageID,
+					Topic:       msg.Topic,
+					PartitionID: hedgeRes.resp.GetPartitionId(),
+					Offset:      hedgeRes.resp.GetOffset(),
+					Term:        hedgeRes.resp.GetTerm(),
+					ScheduleTS:  hedgeRes.resp.GetScheduleTs(),
+					NodeAddress: hedgeRes.addr,
+					LeaderID:    route.LeaderID,
+				}, nil
+			}
+			if ctx.Err() != nil {
+				return nil, p.wrapErr("producer.send", ErrorKindTimeout, ctx.Err())
+			}
+			var refusal *hedgeRefusalError
+			if errors.As(hedgeErr, &refusal) {
+				lastErr = errors.New(refusal.resp.GetError())
+				if !isLeaderRelatedMessage(refusal.resp.GetError()) {
+					return nil, p.wrapErr("producer.send", publishResponseKind(refusal.resp), lastErr)
 				}
-				lastErr = errors.New(hedgeRes.resp.GetError())
-				if isLeaderRelatedMessage(hedgeRes.resp.GetError()) {
-					p.client.MarkMetadataStale()
-					shouldRetry = true
-				} else {
-					return nil, p.wrapErr("producer.send", publishResponseKind(hedgeRes.resp), lastErr)
-				}
+				p.client.MarkMetadataStale()
+				shouldRetry = true
 			} else if hedgeErr != nil {
 				lastErr = hedgeErr
-				if errs.IsLeaderRelated(hedgeErr) {
+				if errs.IsOverloaded(hedgeErr) {
+					return nil, p.wrapErr("producer.send", ErrorKindOverloaded, hedgeErr)
+				}
+				elsewhere := errs.IsLeaderRelated(hedgeErr)
+				if elsewhere {
 					p.client.MarkMetadataStale()
-					shouldRetry = true
 				}
-				if errs.IsRetryable(hedgeErr) {
+				if elsewhere || errs.IsRetryable(hedgeErr) || errors.Is(hedgeErr, ErrCircuitOpen) {
 					shouldRetry = true
+				} else {
+					return nil, p.wrapErr("producer.send", publishRPCErrorKind(hedgeErr), hedgeErr)
 				}
+			}
+			// Do not re-hit candidates already attempted during hedging.
+			startIdx = int(addrIdx.Load())
+			if startIdx > len(route.CandidateAddresses) {
+				startIdx = len(route.CandidateAddresses)
 			}
 		}
 
-		// Normal sequential retry through candidates
-		for _, addr := range route.CandidateAddresses {
+		// Normal sequential retry through remaining untried candidates.
+		for _, addr := range route.CandidateAddresses[startIdx:] {
+			if ctx.Err() != nil {
+				return nil, p.wrapErr("producer.send", ErrorKindTimeout, ctx.Err())
+			}
 			resp, err, breakerRejected := p.tryPublishWithBreaker(ctx, addr, event, allowDuplicate)
 			if breakerRejected {
 				lastErr = err
@@ -373,6 +241,9 @@ func (p *Producer) Send(ctx context.Context, msg Message) (*SendResult, error) {
 				continue
 			}
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, p.wrapErr("producer.send", ErrorKindTimeout, ctx.Err())
+				}
 				lastErr = err
 				if errs.IsOverloaded(err) {
 					// The node that leads the partition has no room. No other
@@ -433,18 +304,39 @@ func (p *Producer) Send(ctx context.Context, msg Message) (*SendResult, error) {
 	kind := ErrorKindUnavailable
 	if errs.IsLeaderRelated(lastErr) {
 		kind = ErrorKindLeaderChange
+	} else if errors.Is(lastErr, context.DeadlineExceeded) || errors.Is(lastErr, context.Canceled) || status.Code(lastErr) == codes.DeadlineExceeded {
+		kind = ErrorKindTimeout
 	}
 	return nil, p.wrapErr("producer.send", kind, lastErr)
 }
 
+type hedgeRefusalError struct {
+	resp *types.PublishResponse
+	addr string
+}
+
+func (e *hedgeRefusalError) Error() string {
+	if e == nil || e.resp == nil {
+		return "publish refused"
+	}
+	return e.resp.GetError()
+}
+
 func publishRPCErrorKind(err error) ErrorKind {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return ErrorKindTimeout
+	}
 	switch status.Code(err) {
+	case codes.DeadlineExceeded, codes.Canceled:
+		return ErrorKindTimeout
 	case codes.Internal, codes.DataLoss:
 		return ErrorKindInternal
 	case codes.Unauthenticated, codes.PermissionDenied:
 		return ErrorKindAuth
 	case codes.InvalidArgument, codes.OutOfRange:
 		return ErrorKindValidation
+	case codes.ResourceExhausted:
+		return ErrorKindOverloaded
 	default:
 		return ErrorKindTransport
 	}
@@ -494,20 +386,35 @@ func (p *Producer) tryPublishWithBreaker(ctx context.Context, addr string, event
 	if cb != nil && !cb.Allow() {
 		return nil, p.breakerOpenError(addr), true
 	}
+	recorded := false
+	if cb != nil {
+		defer func() {
+			if !recorded {
+				cb.ReleaseProbe()
+			}
+		}()
+	}
 	resp, err := p.tryPublish(ctx, addr, event, allowDuplicate)
 	if err != nil {
-		// A node that answers that it does not lead the partition is healthy.
-		// Counting that against it would close it off for the moment it takes
-		// the partition over. A node that answers that it has no room is
-		// healthy too; with its breaker open the publishes that follow went
-		// to the other nodes and came back as "not the leader".
-		if cb != nil && !errors.Is(err, context.Canceled) && !errs.IsLeaderRelated(err) && !errs.IsOverloaded(err) {
-			cb.RecordFailure()
+		// A node that answers that it does not lead the partition or has no
+		// room is reachable and healthy. Counting that as a failure would lock
+		// it out, while neither succeeding nor releasing the probe would wedge
+		// a half-open breaker permanently.
+		if cb != nil {
+			switch {
+			case errs.IsLeaderRelated(err) || errs.IsOverloaded(err):
+				cb.RecordSuccess()
+				recorded = true
+			case ctx.Err() == nil && !errors.Is(err, context.Canceled):
+				cb.RecordFailure()
+				recorded = true
+			}
 		}
 		return resp, err, false
 	}
 	if cb != nil {
 		cb.RecordSuccess()
+		recorded = true
 	}
 	return resp, nil, false
 }
@@ -585,12 +492,25 @@ func (p *Producer) SendBatch(ctx context.Context, msgs []Message) (*BatchSendRes
 	}
 
 	for _, group := range groups {
+		if ctx.Err() != nil {
+			return result, p.wrapErr("producer.send_batch", ErrorKindTimeout, ctx.Err())
+		}
 		// An answer that says what became of the events is authoritative.
 		// PublishBatch returns counts for logical duplicates and validation
 		// failures; those results must not be converted into N single-event
 		// RPCs. Retrying the whole batch here used to turn one duplicate into a
 		// throughput collapse.
-		resp, servedBy := p.publishBatchTo(ctx, group.partitionID, group.candidates, group.events, group.allowDuplicate)
+		resp, servedBy, fatalErr := p.publishBatchTo(ctx, group.partitionID, group.candidates, group.events, group.allowDuplicate)
+		if fatalErr != nil {
+			if ctx.Err() != nil {
+				return result, p.wrapErr("producer.send_batch", ErrorKindTimeout, ctx.Err())
+			}
+			// Non-retryable error (overload, auth, invalid argument): do not
+			// fan out into N single-event RPCs.
+			result.ErrorCount += int32(len(group.msgs))
+			result.noteError(fatalErr.Error())
+			continue
+		}
 		if resp == nil {
 			// No node took the batch. Sent one by one, its messages wait for
 			// a leader and are retried.
@@ -619,11 +539,26 @@ func (p *Producer) SendBatch(ctx context.Context, msgs []Message) (*BatchSendRes
 		// case the server returns a contiguous range [FirstOffset, LastOffset]
 		// for the events in request order.
 		allPublished := resp.GetPublishedCount() == int32(len(group.msgs))
-		references := make(map[string]*types.EventReference, len(resp.GetReferences()))
+		type batchRefKey struct {
+			topic     string
+			messageID string
+		}
+		references := make(map[batchRefKey][]*types.EventReference, len(resp.GetReferences()))
 		for _, ref := range resp.GetReferences() {
 			if ref.GetPartitionId() == group.partitionID {
-				references[ref.GetMessageId()] = ref
+				k := batchRefKey{topic: ref.GetTopic(), messageID: ref.GetMessageId()}
+				references[k] = append(references[k], ref)
 			}
+		}
+		popRef := func(topic, messageID string) (*types.EventReference, bool) {
+			for _, k := range []batchRefKey{{topic: topic, messageID: messageID}, {topic: "", messageID: messageID}} {
+				if q := references[k]; len(q) > 0 {
+					ref := q[0]
+					references[k] = q[1:]
+					return ref, true
+				}
+			}
+			return nil, false
 		}
 		var baseOffset int64
 		if allPublished {
@@ -641,7 +576,7 @@ func (p *Producer) SendBatch(ctx context.Context, msgs []Message) (*BatchSendRes
 			if allPublished {
 				sr.Offset = baseOffset + int64(i)
 			}
-			if ref, ok := references[msg.MessageID]; ok {
+			if ref, ok := popRef(msg.Topic, msg.MessageID); ok {
 				sr.Offset, sr.Term = ref.GetOffset(), ref.GetTerm()
 			}
 			result.Results = append(result.Results, sr)
@@ -652,47 +587,101 @@ func (p *Producer) SendBatch(ctx context.Context, msgs []Message) (*BatchSendRes
 }
 
 // publishBatchTo offers one partition's batch to the candidates in turn. It
-// returns the first answer that says what became of the events, and the
-// address it came from, or nil when no node gave one.
+// returns the first answer that says what became of the events and the address
+// it came from; a non-nil fatalErr when a node returned a non-retryable error
+// (overload, auth, validation, or caller context cancellation); or (nil, "", nil)
+// when no candidate could take the batch for retryable/leadership reasons.
 //
 // A node that does not lead the partition refuses the batch as a whole,
 // before it has looked at a single event, so the next node is asked. With
 // three replicas on three nodes every node holds every partition and two of
 // them answer this way.
-func (p *Producer) publishBatchTo(ctx context.Context, partitionID int32, candidates []string, events []*types.Event, allowDuplicate bool) (*types.PublishBatchResponse, string) {
+func (p *Producer) publishBatchTo(ctx context.Context, partitionID int32, candidates []string, events []*types.Event, allowDuplicate bool) (*types.PublishBatchResponse, string, error) {
 	for _, addr := range candidates {
 		if ctx.Err() != nil {
-			break
+			return nil, "", ctx.Err()
 		}
-		client, err := p.client.eventClientForAddress(addr)
-		if err != nil {
+		cb := p.breakerForAddress(addr)
+		if cb != nil && !cb.Allow() {
 			continue
 		}
-		reqCtx, cancel := p.client.requestContext(ctx)
-		start := time.Now()
-		resp, err := client.PublishBatch(reqCtx, &types.PublishBatchRequest{
-			Events:           events,
-			AllowDuplicate:   allowDuplicate,
-			ReturnReferences: p.cfg.ReturnReferences,
-		})
-		cancel()
-		p.client.observeRequest("event.publish_batch", addr, start, err)
+		resp, err, skip := p.publishBatchCandidate(ctx, cb, addr, events, allowDuplicate)
+		if skip {
+			continue
+		}
+		if err != nil && ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
 
 		switch {
 		case err == nil && resp != nil && !refusedAsAWhole(resp):
 			if resp.GetPublishedCount() > 0 {
 				p.client.noteServed(partitionID, addr)
 			}
-			return resp, addr
+			return resp, addr, nil
+		case err != nil && errs.IsOverloaded(err):
+			// Healthy leader is at capacity; do not forget it or fan out.
+			return nil, "", err
 		case err != nil && !errs.IsLeaderRelated(err) && !errs.IsRetryable(err):
-			// Another node would say the same.
-			p.client.noteRefused(partitionID, addr)
-			return nil, ""
+			// Another node would say the same; do not fan out.
+			return nil, "", err
 		}
 		p.client.noteRefused(partitionID, addr)
 		p.client.MarkMetadataStale()
 	}
-	return nil, ""
+	return nil, "", nil
+}
+
+func (p *Producer) publishBatchCandidate(ctx context.Context, cb *circuitbreaker.CircuitBreaker, addr string, events []*types.Event, allowDuplicate bool) (*types.PublishBatchResponse, error, bool) {
+	recorded := false
+	if cb != nil {
+		defer func() {
+			if !recorded {
+				cb.ReleaseProbe()
+			}
+		}()
+	}
+	client, err := p.client.eventClientForAddress(addr)
+	if err != nil {
+		if cb != nil {
+			cb.RecordFailure()
+			recorded = true
+		}
+		return nil, err, true
+	}
+	if err := p.acquireInFlight(ctx); err != nil {
+		return nil, err, false
+	}
+	reqCtx, cancel := p.client.requestContext(ctx)
+	start := time.Now()
+	resp, err := client.PublishBatch(reqCtx, &types.PublishBatchRequest{
+		Events:           events,
+		AllowDuplicate:   allowDuplicate,
+		ReturnReferences: p.cfg.ReturnReferences,
+	})
+	if err != nil && reqCtx.Err() != nil {
+		err = reqCtx.Err()
+	}
+	cancel()
+	p.releaseInFlight()
+	p.client.observeRequest("event.publish_batch", addr, start, err)
+
+	if err != nil {
+		if cb != nil {
+			switch {
+			case errs.IsLeaderRelated(err) || errs.IsOverloaded(err):
+				cb.RecordSuccess()
+				recorded = true
+			case ctx.Err() == nil && !errors.Is(err, context.Canceled):
+				cb.RecordFailure()
+				recorded = true
+			}
+		}
+	} else if cb != nil {
+		cb.RecordSuccess()
+		recorded = true
+	}
+	return resp, err, false
 }
 
 // refusedAsAWhole reports whether a node turned a batch away because it does
@@ -702,117 +691,6 @@ func refusedAsAWhole(resp *types.PublishBatchResponse) bool {
 		resp.GetErrorCount() > 0 && isLeaderRelatedMessage(resp.GetError())
 }
 
-// SendAsync publishes asynchronously and returns a future.
-func (p *Producer) SendAsync(msg Message, callback DeliveryCallback) (*DeliveryFuture, error) {
-	return p.SendAsyncContext(context.Background(), msg, callback)
-}
-
-// SendAsyncContext publishes asynchronously and returns a future.
-func (p *Producer) SendAsyncContext(ctx context.Context, msg Message, callback DeliveryCallback) (*DeliveryFuture, error) {
-	if p.closed.Load() {
-		return nil, p.wrapErr("producer.send_async", ErrorKindValidation, fmt.Errorf("producer is closed"))
-	}
-
-	msg, err := normalizeMessage(msg, p.cfg)
-	if err != nil {
-		return nil, p.wrapErr("producer.send_async", ErrorKindValidation, err)
-	}
-	sizeHint := estimateMessageBytes(msg)
-	if err := p.reserveQueuedBytes(ctx, sizeHint); err != nil {
-		return nil, err
-	}
-
-	future := newDeliveryFuture()
-	req := asyncSendRequest{
-		ctx:      ctx,
-		msg:      msg,
-		callback: callback,
-		future:   future,
-		sizeHint: sizeHint,
-	}
-
-	// Hold the read lock across the enqueue so Close (which takes the write lock
-	// before close(queue)) cannot close the channel out from under us. Re-check
-	// closed under the lock to cover a Close that completed before we acquired it.
-	p.closeMu.RLock()
-	defer p.closeMu.RUnlock()
-	if p.closed.Load() {
-		p.releaseQueuedBytes(sizeHint)
-		return nil, p.wrapErr("producer.send_async", ErrorKindValidation, fmt.Errorf("producer is closed"))
-	}
-
-	if p.cfg.BlockOnQueueFull {
-		select {
-		case <-ctx.Done():
-			p.releaseQueuedBytes(sizeHint)
-			return nil, p.wrapErr("producer.send_async", ErrorKindTimeout, ctx.Err())
-		case p.queue <- req:
-			p.observeState()
-		}
-		return future, nil
-	}
-
-	select {
-	case p.queue <- req:
-		p.observeState()
-		return future, nil
-	default:
-		p.releaseQueuedBytes(sizeHint)
-		return nil, p.wrapErr("producer.send_async", ErrorKindUnavailable, fmt.Errorf("async queue is full"))
-	}
-}
-
-// Close flushes queued async work and stops workers. For a bounded drain,
-// use CloseWithContext instead.
-func (p *Producer) Close() error {
-	return p.CloseWithContext(context.Background())
-}
-
-// CloseWithContext flushes queued async work and stops workers. If the context
-// expires before the queue drains, remaining in-flight requests are abandoned
-// and workers are stopped as soon as possible.
-func (p *Producer) CloseWithContext(ctx context.Context) error {
-	if !p.closed.CompareAndSwap(false, true) {
-		return nil
-	}
-	// Take the write lock so no enqueue is mid-flight (they hold the read lock and
-	// re-check closed) before closing the channel — prevents a send-on-closed panic.
-	p.closeMu.Lock()
-	close(p.queue)
-	p.closeMu.Unlock()
-
-	done := make(chan struct{})
-	utils.GoSafe("producer-close-wait", func() {
-		defer close(done)
-		p.wg.Wait()
-	})
-
-	select {
-	case <-done:
-	case <-ctx.Done():
-		// Context expired: abandon remaining in-flight work. Workers will
-		// eventually exit once the queue is closed and drained.
-	}
-
-	p.observeState()
-	return nil
-}
-
-func (p *Producer) worker() {
-	defer p.wg.Done()
-	for req := range p.queue {
-		ctx, cancel := context.WithTimeout(req.ctx, p.client.cfg.RequestTimeout)
-		res, err := p.Send(ctx, req.msg)
-		cancel()
-		p.releaseQueuedBytes(req.sizeHint)
-		p.observeState()
-		req.future.complete(res, err)
-		if req.callback != nil {
-			req.callback(res, err)
-		}
-	}
-}
-
 func (p *Producer) resolveRouteForMessage(msg Message) (int32, *Route, error) {
 	if msg.PartitionID != nil {
 		route, err := p.client.RouteForPartition(*msg.PartitionID)
@@ -820,6 +698,9 @@ func (p *Producer) resolveRouteForMessage(msg Message) (int32, *Route, error) {
 	}
 
 	key := msg.PartitionKey
+	if key == "" {
+		key = msg.Meta["partition_key"]
+	}
 	if key == "" {
 		key = msg.MessageID
 	}
@@ -840,88 +721,6 @@ func (p *Producer) resolveRouteForMessage(msg Message) (int32, *Route, error) {
 	return partitionID, route, err
 }
 
-func validateMessage(msg Message) error {
-	if msg.MessageID == "" {
-		return fmt.Errorf("message_id is required")
-	}
-	if msg.Topic == "" {
-		return fmt.Errorf("topic is required")
-	}
-	if len(msg.Payload) == 0 {
-		return fmt.Errorf("payload is required")
-	}
-	if resolveScheduleTS(msg) <= 0 {
-		return fmt.Errorf("schedule_ts or schedule_at is required")
-	}
-	return nil
-}
-
-func normalizeMessage(msg Message, cfg ProducerConfig) (Message, error) {
-	if msg.Meta == nil {
-		msg.Meta = map[string]string{}
-	}
-
-	codec := msg.Codec
-	if codec == nil {
-		codec = cfg.Codec
-	}
-	if len(msg.Payload) == 0 && msg.Value != nil {
-		payload, codecName, err := encodeWithCodec(codec, msg.Value)
-		if err != nil {
-			return msg, err
-		}
-		msg.Payload = payload
-		if codecName != "" {
-			msg.Meta[MetaCodecNameKey] = codecName
-		}
-	}
-	if cfg.MaxPayloadBytes > 0 && len(msg.Payload) > cfg.MaxPayloadBytes {
-		return msg, fmt.Errorf("payload exceeds max_payload_bytes (%d > %d)", len(msg.Payload), cfg.MaxPayloadBytes)
-	}
-	if msg.MessageID == "" && cfg.AutoMessageID {
-		msg.MessageID = deterministicMessageID(msg)
-	}
-	return msg, nil
-}
-
-func deterministicMessageID(msg Message) string {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(msg.Topic))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(msg.PartitionKey))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(strconv.FormatInt(resolveScheduleTS(msg), 10)))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write(msg.Payload)
-	return "auto-" + hex.EncodeToString(h.Sum(nil))
-}
-
-func toProtoEvent(msg Message, partitionID int32) *types.Event {
-	meta := make(map[string]string, len(msg.Meta)+1)
-	for k, v := range msg.Meta {
-		meta[k] = v
-	}
-	if msg.PartitionKey != "" {
-		meta["partition_key"] = msg.PartitionKey
-	}
-
-	return &types.Event{
-		MessageId:   msg.MessageID,
-		ScheduleTs:  resolveScheduleTS(msg),
-		Payload:     msg.Payload,
-		Topic:       msg.Topic,
-		Meta:        meta,
-		PartitionId: partitionID,
-	}
-}
-
-func resolveScheduleTS(msg Message) int64 {
-	if msg.ScheduleTS > 0 {
-		return msg.ScheduleTS
-	}
-	return msg.ScheduleAt.UnixMilli()
-}
-
 func isLeaderRelatedMessage(message string) bool {
 	return errs.IsLeaderRelatedMessage(message)
 }
@@ -934,7 +733,7 @@ func (p *Producer) breakerForAddress(addr string) *circuitbreaker.CircuitBreaker
 }
 
 func (p *Producer) breakerOpenError(addr string) error {
-	return p.wrapErr("producer.send", ErrorKindUnavailable, fmt.Errorf("circuit breaker open for %s", addr))
+	return p.wrapErr("producer.send", ErrorKindUnavailable, fmt.Errorf("%w: %s", ErrCircuitOpen, addr))
 }
 
 func (p *Producer) wrapErr(op string, kind ErrorKind, err error) error {
@@ -968,116 +767,5 @@ func (p *Producer) releaseInFlight() {
 	case <-p.inFlight:
 		p.observeState()
 	default:
-	}
-}
-
-func (p *Producer) reserveQueuedBytes(ctx context.Context, n int64) error {
-	if n <= 0 || p.cfg.MaxQueuedBytes <= 0 {
-		return nil
-	}
-
-	tryReserve := func() bool {
-		for {
-			current := p.queuedBytes.Load()
-			next := current + n
-			if next > p.cfg.MaxQueuedBytes {
-				return false
-			}
-			if p.queuedBytes.CompareAndSwap(current, next) {
-				return true
-			}
-		}
-	}
-
-	if tryReserve() {
-		p.observeState()
-		return nil
-	}
-	if !p.cfg.BlockOnQueueFull {
-		return p.wrapErr("producer.send_async", ErrorKindUnavailable, fmt.Errorf("async queued bytes limit exceeded"))
-	}
-
-	ticker := time.NewTicker(2 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return p.wrapErr("producer.send_async", ErrorKindTimeout, ctx.Err())
-		case <-ticker.C:
-			if p.closed.Load() {
-				return p.wrapErr("producer.send_async", ErrorKindValidation, fmt.Errorf("producer is closed"))
-			}
-			if tryReserve() {
-				p.observeState()
-				return nil
-			}
-		}
-	}
-}
-
-func (p *Producer) releaseQueuedBytes(n int64) {
-	if n <= 0 || p.cfg.MaxQueuedBytes <= 0 {
-		return
-	}
-	for {
-		current := p.queuedBytes.Load()
-		next := current - n
-		if next < 0 {
-			next = 0
-		}
-		if p.queuedBytes.CompareAndSwap(current, next) {
-			p.observeState()
-			return
-		}
-	}
-}
-
-func estimateMessageBytes(msg Message) int64 {
-	size := int64(len(msg.MessageID) + len(msg.Topic) + len(msg.Payload) + len(msg.PartitionKey) + 16)
-	for k, v := range msg.Meta {
-		size += int64(len(k) + len(v))
-	}
-	return size
-}
-
-// ErrCircuitOpen indicates producer circuit breaker is open.
-var ErrCircuitOpen = errors.New("producer circuit breaker is open")
-
-type deliveryOutcome struct {
-	result *SendResult
-	err    error
-}
-
-// DeliveryFuture is returned by async sends for later awaiting.
-// DeliveryFuture is completed when an async Send finishes (success or error).
-// Wait blocks until completion or context cancellation.
-type DeliveryFuture struct {
-	once sync.Once            // ensures complete runs at most once
-	ch   chan deliveryOutcome // buffered outcome channel
-}
-
-func newDeliveryFuture() *DeliveryFuture {
-	return &DeliveryFuture{
-		ch: make(chan deliveryOutcome, 1),
-	}
-}
-
-func (f *DeliveryFuture) complete(result *SendResult, err error) {
-	f.once.Do(func() {
-		f.ch <- deliveryOutcome{result: result, err: err}
-		close(f.ch)
-	})
-}
-
-// Wait blocks until async send completion or context cancellation.
-func (f *DeliveryFuture) Wait(ctx context.Context) (*SendResult, error) {
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case out, ok := <-f.ch:
-		if !ok {
-			return nil, fmt.Errorf("delivery future closed")
-		}
-		return out.result, out.err
 	}
 }

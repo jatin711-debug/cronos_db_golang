@@ -83,6 +83,9 @@ func (cs *ColdStore) Store(offset int64, scheduleTS int64) error {
 
 // noteStored keeps the scan floor at or below a schedule time just stored.
 func (cs *ColdStore) noteStored(scheduleTS int64) {
+	if scheduleTS < 0 {
+		scheduleTS = 0
+	}
 	cs.floorMu.Lock()
 	if cs.floorSet && scheduleTS < cs.floor {
 		cs.floor = scheduleTS
@@ -177,7 +180,10 @@ func (cs *ColdStore) ScanRangeEntriesLimit(startTS, endTS int64, limit int) ([]C
 	cs.floorMu.Lock()
 	cs.scansActive--
 	if err == nil && canRaise && from <= endTS {
-		next := endTS + 1 // nothing in [from, endTS]
+		next := int64(math.MaxInt64) // nothing in [from, endTS]
+		if endTS < math.MaxInt64 {
+			next = endTS + 1
+		}
 		if found {
 			next = firstTS
 		}
@@ -325,8 +331,12 @@ func (cs *ColdStore) Close() error {
 }
 
 // buildKey encodes schedule_ts + offset as a sortable Pebble key.
-// Big-endian encoding preserves lexicographic sort order.
+// Negative schedule timestamps are clamped to 0 so they sort at the front
+// instead of after math.MaxInt64 in unsigned big-endian order.
 func (cs *ColdStore) buildKey(scheduleTS int64, offset int64) []byte {
+	if scheduleTS < 0 {
+		scheduleTS = 0
+	}
 	key := make([]byte, 16)
 	binary.BigEndian.PutUint64(key[0:8], uint64(scheduleTS))
 	binary.BigEndian.PutUint64(key[8:16], uint64(offset))

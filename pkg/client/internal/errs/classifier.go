@@ -2,6 +2,8 @@
 package errs
 
 import (
+	"context"
+	"errors"
 	"strings"
 
 	"google.golang.org/grpc/codes"
@@ -14,6 +16,9 @@ import (
 func IsRetryable(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
 	}
 	st, ok := status.FromError(err)
 	if !ok {
@@ -45,6 +50,9 @@ func IsOverloaded(err error) bool {
 func IsLeaderRelated(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
 	}
 	st, ok := status.FromError(err)
 	if ok && (st.Code() == codes.FailedPrecondition || st.Code() == codes.Unavailable) {

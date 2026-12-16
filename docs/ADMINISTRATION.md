@@ -223,6 +223,9 @@ certificate signed by the cluster's CA when the server runs with
 | `admin consumer-group-lag <group> <id>` | A group's committed offset, the partition's high watermark, and the lag between them. Check that consumers keep up | public | `admin` |
 | `admin schema-list` | Topics with a schema, their latest version and compatibility mode | public | `admin` |
 | `admin schema-get <topic> <version>` | One schema version; `0` is the latest | public | `admin` |
+| `schema validate` | Offline strict schema compilation and optional sample payload check | local | none |
+| `schema check-dir` | Offline audit of `<data-dir>/schemas` for legacy fallbacks or invalid files | local | none |
+| `schema register` | Register (or `--dry-run` validate) a schema via the node HTTP admin API | HTTP admin | `admin` |
 | `admin tenant-usage [<tenant>]` | In-flight and storage usage of one tenant, or of all | public | `admin` |
 | `admin retention-run` | Applies age or size retention once. Free disk now, or apply a limit once, without changing `--retention-max-age-hours` or `--retention-max-size-gb` | public | `admin` |
 | `admin compaction-run [--partition-id <id>]` | Removes finished log segments without waiting for `--compaction-interval`; `0` or omitted means every partition on this node | public | `admin` |
@@ -253,7 +256,7 @@ A command waits 5 seconds for an answer; `admin retention-run` and
 | `admin partition-health <id>` | Only partitions on this node; ID `0` is valid. `disk` always prints `0`; `partition info` shows disk usage |
 | `admin replication-lag [<id>]` | Omitted or `0`: every partition this node leads, with the follower lines merged and `hwm` summed. Only replicated partitions led here list followers; others print `hwm=0` |
 | `admin consumer-group-lag <group> <id>` | ID `0` is valid. `-1` means the partition is not on this node or the group has not committed there |
-| `admin schema-list`, `admin schema-get` | Schemas the node loaded from `<data-dir>/schemas` when it started. No RPC registers a schema, so the list is normally empty. A publish to a topic with a JSON schema is refused when the payload lacks a property the schema lists as `required`; `enum`, `pattern`, ranges and `additionalProperties` are not enforced |
+| `admin schema-list`, `admin schema-get`, `schema register` | Schemas live per node under `<data-dir>/schemas` and can be registered at runtime via `POST /api/admin/schemas` (or `cronos-admin schema register`). In a cluster, apply the same schema to every node. JSON Schemas enforce Draft-07 / Draft 2020-12 core keywords (`type`, `const`, `enum`, string/number/object/array constraints, combinators, local `$ref`); pre-v0.15.0 stored schemas that do not compile strictly fall back to `type`/`properties`/`required`/`items` with a startup warning (audit offline with `cronos-admin schema check-dir`) |
 | `admin tenant-usage [<tenant>]` | Omitted: the sum over all tenants, with `limits_configured=false`. A tenant is a JWT subject. Only subjects named in `--tenant-limits-file` have limits and usage counters; any other reports `limits_configured=false` and zero usage, as does every tenant on a node started without the file |
 | `partition list` | In a cluster, every partition in the cluster's metadata; standalone, the node's partitions. `watermark` always prints `0`; `partition info` shows the high watermark |
 | `partition info <id>` | Fields that are zero are left out of the JSON. In a cluster, a partition this node does not hold shows only its topic, leader and replicas |

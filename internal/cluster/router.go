@@ -48,6 +48,10 @@ type Router struct {
 	// there is one. Leadership reported by the router comes from it; the ring
 	// only decides placement.
 	committed func(partitionID int32) (PartitionInfo, bool)
+
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
 }
 
 // SetCommittedSource makes the router report committed leadership, and only
@@ -125,6 +129,7 @@ func NewRouter(membership MembershipService, numPartitions, replicationFactor, v
 		localNodeID:       membership.GetLocalNode().ID,
 		partitionAccessor: accessor,
 		assignments:       make(map[int32]*PartitionInfo),
+		stopCh:            make(chan struct{}),
 	}
 
 	// Initialize partition assignments
@@ -137,7 +142,21 @@ func NewRouter(membership MembershipService, numPartitions, replicationFactor, v
 // rebalance callbacks have been registered so that the first events are not
 // missed.
 func (r *Router) Start() {
-	go r.watchMembershipEvents()
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		r.watchMembershipEvents()
+	}()
+}
+
+// Stop terminates watchMembershipEvents and waits for it to exit. Safe to call multiple times.
+func (r *Router) Stop() {
+	r.stopOnce.Do(func() {
+		if r.stopCh != nil {
+			close(r.stopCh)
+		}
+	})
+	r.wg.Wait()
 }
 
 // SetOnRebalance registers a callback that is invoked after the router
@@ -200,6 +219,8 @@ func (r *Router) watchMembershipEvents() {
 	events := r.membership.Events()
 	for {
 		select {
+		case <-r.stopCh:
+			return
 		case event, ok := <-events:
 			if !ok {
 				return
@@ -413,12 +434,9 @@ func (r *Router) GetPartitionLeader(partitionID int32) (*Node, error) {
 	return r.membership.GetNode(info.LeaderID)
 }
 
-// GetPartitionReplicas returns all replica nodes for a partition
+// GetPartitionReplicas returns all replica nodes for a partition.
 func (r *Router) GetPartitionReplicas(partitionID int32) ([]*Node, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	info, exists := r.assignments[partitionID]
+	info, exists := r.lookup(partitionID)
 	if !exists {
 		return nil, fmt.Errorf("partition %d not found", partitionID)
 	}
@@ -483,37 +501,68 @@ func (r *Router) IsPartitionLeader(partitionID int32) bool {
 	return exists && info.LeaderID == r.localNodeID
 }
 
-// GetLocalPartitions returns partitions owned by this node
+// GetLocalPartitions returns partitions owned by this node (matching IsLocalPartition).
 func (r *Router) GetLocalPartitions() []int32 {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
+	ring := make(map[int32]PartitionInfo, len(r.assignments))
+	for id, info := range r.assignments {
+		if info != nil {
+			ring[id] = info.clone()
+		}
+	}
+	committed := r.committed
+	localID := r.localNodeID
+	r.mu.RUnlock()
 
 	partitions := make([]int32, 0)
-	for partitionID, info := range r.assignments {
+	for partitionID, info := range ring {
+		local := false
 		for _, nodeID := range info.Replicas {
-			if nodeID == r.localNodeID {
-				partitions = append(partitions, partitionID)
+			if nodeID == localID {
+				local = true
 				break
 			}
+		}
+		if !local && committed != nil {
+			if c, ok := committed(partitionID); ok {
+				if c.LeaderID == localID {
+					local = true
+				} else {
+					for _, nodeID := range c.Replicas {
+						if nodeID == localID {
+							local = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if local {
+			partitions = append(partitions, partitionID)
 		}
 	}
 	return partitions
 }
 
-// GetLeaderPartitions returns partitions where this node is leader
+// GetLeaderPartitions returns partitions where this node is leader.
+// Releases r.mu before invoking committed() to preserve lock ordering with Manager.mu.
 func (r *Router) GetLeaderPartitions() []int32 {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
+	ring := make(map[int32]PartitionInfo, len(r.assignments))
+	for id, info := range r.assignments {
+		if info != nil {
+			ring[id] = info.clone()
+		}
+	}
+	committed := r.committed
+	localID := r.localNodeID
+	r.mu.RUnlock()
 
 	partitions := make([]int32, 0)
-	for partitionID, info := range r.assignments {
-		leaderID := info.LeaderID
-		if r.committed != nil {
-			if c, ok := r.committed(partitionID); ok {
-				leaderID = c.LeaderID
-			}
-		}
-		if leaderID == r.localNodeID {
+	for partitionID, info := range ring {
+		info := info
+		eff, ok := r.effective(partitionID, &info, committed)
+		if ok && eff.LeaderID == localID {
 			partitions = append(partitions, partitionID)
 		}
 	}
@@ -638,16 +687,16 @@ func (r *Router) GetAllPartitions() map[int32]*PartitionInfo {
 	return result
 }
 
-// RouteRequest determines where to route a request
+// RouteRequest determines where to route a request.
 func (r *Router) RouteRequest(topic string) (*RouteInfo, error) {
 	partitionID := r.GetPartitionForTopic(topic)
 
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	info, exists := r.assignments[partitionID]
+	info, exists := r.lookup(partitionID)
 	if !exists {
 		return nil, fmt.Errorf("partition %d not found", partitionID)
+	}
+	if info.LeaderID == "" {
+		return nil, fmt.Errorf("partition %d has no leader", partitionID)
 	}
 
 	leaderNode, err := r.membership.GetNode(info.LeaderID)
@@ -660,7 +709,7 @@ func (r *Router) RouteRequest(topic string) (*RouteInfo, error) {
 		LeaderID:    info.LeaderID,
 		LeaderAddr:  leaderNode.Address,
 		IsLocal:     info.LeaderID == r.localNodeID,
-		Replicas:    info.Replicas,
+		Replicas:    append([]string(nil), info.Replicas...),
 	}, nil
 }
 

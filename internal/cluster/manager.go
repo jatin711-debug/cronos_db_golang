@@ -31,6 +31,9 @@ type Manager struct {
 	lifecycleRequested bool
 	// reconcileCh wakes the background loop when an assignment is committed.
 	reconcileCh chan struct{}
+	// syncCh coalesces rebalance-triggered Raft metadata sync requests so
+	// Router.watchMembershipEvents never blocks on slow Raft/RPC calls.
+	syncCh chan struct{}
 	// leadershipMu serializes the Raft leader's decisions about assignments.
 	// They are triggered from a ticker and from membership callbacks, and each
 	// decision must see the result of the one before it.
@@ -70,10 +73,14 @@ type Manager struct {
 	takenUp  map[int32]int64
 	heldBack map[int32]string
 
-	started bool
-	stopCh  chan struct{}
-	ctx     context.Context
-	cancel  context.CancelFunc
+	starting bool
+	started  bool
+	stopped  bool
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	bgWG     sync.WaitGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
 
 	// alive is the last reading of who is alive that seesEnoughReplicas took.
 	alive atomic.Pointer[aliveView]
@@ -109,6 +116,7 @@ func NewManager(cfg *Config) *Manager {
 		ClientTLS:                cfg.ClientTLS,
 		ClientTLSNow:             cfg.ClientTLSNow,
 		Bootstrap:                cfg.Bootstrap,
+		UseMemberlist:            cfg.UseMemberlist,
 		Rack:                     cfg.Rack,
 		Zone:                     cfg.Zone,
 		Region:                   cfg.Region,
@@ -146,6 +154,7 @@ func NewManager(cfg *Config) *Manager {
 		config:             config,
 		stopCh:             make(chan struct{}),
 		reconcileCh:        make(chan struct{}, 1),
+		syncCh:             make(chan struct{}, 1),
 		ctx:                ctx,
 		cancel:             cancel,
 	}
@@ -155,100 +164,161 @@ func NewManager(cfg *Config) *Manager {
 // begins background leader tasks. It is not safe to call more than once.
 func (m *Manager) Start() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if m.started {
+	if m.started || m.starting {
+		m.mu.Unlock()
 		return fmt.Errorf("already started")
+	}
+	if m.stopped {
+		m.mu.Unlock()
+		return fmt.Errorf("cluster manager stopped")
+	}
+	m.starting = true
+	m.mu.Unlock()
+
+	var (
+		raftNode   *RaftNode
+		membership MembershipService
+		rt         *Router
+	)
+	cleanupOnError := func() {
+		if rt != nil {
+			rt.Stop()
+		}
+		if membership != nil {
+			membership.Stop()
+		}
+		if raftNode != nil {
+			_ = raftNode.Shutdown()
+		}
+		m.mu.Lock()
+		m.starting = false
+		if m.raft == raftNode {
+			m.raft = nil
+			m.assignments = nil
+			m.metadata = nil
+		}
+		if m.membership == membership {
+			m.membership = nil
+		}
+		if m.router == rt {
+			m.router = nil
+		}
+		m.mu.Unlock()
 	}
 
 	log.Printf("[CLUSTER] Starting cluster manager for node %s", m.config.NodeID)
 	if err := checkTransportTLS(m.config); err != nil {
+		cleanupOnError()
 		return err
 	}
 
-	// Initialize Raft FIRST (if enabled) - needed before membership starts
+	// Initialize Raft FIRST (if enabled) - needed before membership starts.
+	// Release m.mu across blocking createsCluster/WaitForLeader calls so Stop()
+	// can cancel m.ctx and shut down cleanly without deadlocking.
 	if m.config.RaftAddr != "" {
-		raft, err := NewRaftNode(m.config)
+		rn, err := NewRaftNode(m.config)
 		if err != nil {
+			cleanupOnError()
 			return fmt.Errorf("initialize required Raft authority: %w", err)
+		}
+		raftNode = rn
+		m.mu.Lock()
+		if m.stopped {
+			m.mu.Unlock()
+			cleanupOnError()
+			return context.Canceled
+		}
+		m.raft = rn
+		m.assignments = rn
+		m.metadata = rn
+		m.mu.Unlock()
+
+		// React to committed assignments as they are applied instead of
+		// waiting for the next tick: a deposed leader steps down and a newly
+		// named one takes over within moments of the commit.
+		rn.SetOnPartitionChange(m.kickReconcile)
+		// A node that is removed is forgotten by every node, not only by
+		// the one that was asked to remove it.
+		rn.SetOnNodeRemoved(m.forgetNode)
+
+		// Create the cluster only if there is none; see bootstrap.go.
+		create, err := m.createsCluster(rn.HasState())
+		if err != nil {
+			cleanupOnError()
+			return err
+		}
+		if create {
+			log.Printf("[CLUSTER] Bootstrapping new Raft cluster")
+			if err := rn.Bootstrap(); err != nil {
+				cleanupOnError()
+				return fmt.Errorf("bootstrap Raft: %w", err)
+			}
+
+			// Wait for leader election (cancelable by Stop()).
+			if err := rn.WaitForLeaderContext(m.ctx, 30*time.Second); err != nil {
+				cleanupOnError()
+				return fmt.Errorf("wait for Raft authority: %w", err)
+			}
+		} else if rn.HasState() {
+			log.Printf("[CLUSTER] Continuing in the cluster this node has on disk")
 		} else {
-			m.raft = raft
-			m.assignments = raft
-			m.metadata = raft
-			// React to committed assignments as they are applied instead of
-			// waiting for the next tick: a deposed leader steps down and a newly
-			// named one takes over within moments of the commit.
-			raft.SetOnPartitionChange(m.kickReconcile)
-			// A node that is removed is forgotten by every node, not only by
-			// the one that was asked to remove it.
-			raft.SetOnNodeRemoved(m.forgetNode)
-
-			// Create the cluster only if there is none; see bootstrap.go.
-			create, err := m.createsCluster(raft.HasState())
-			if err != nil {
-				_ = m.raft.Shutdown()
-				m.raft = nil
-				return err
-			}
-			if create {
-				log.Printf("[CLUSTER] Bootstrapping new Raft cluster")
-				if err := m.raft.Bootstrap(); err != nil {
-					_ = m.raft.Shutdown()
-					m.raft = nil
-					return fmt.Errorf("bootstrap Raft: %w", err)
-				}
-
-				// Wait for leader election
-				if err := m.raft.WaitForLeader(30 * time.Second); err != nil {
-					_ = m.raft.Shutdown()
-					m.raft = nil
-					return fmt.Errorf("wait for Raft authority: %w", err)
-				}
-			} else if raft.HasState() {
-				log.Printf("[CLUSTER] Continuing in the cluster this node has on disk")
-			} else {
-				log.Printf("[CLUSTER] Will join existing Raft cluster via membership")
-			}
+			log.Printf("[CLUSTER] Will join existing Raft cluster via membership")
 		}
 	}
 
 	// Create membership (custom TCP or HashiCorp Memberlist)
-	var membership MembershipService
 	var err error
 	if m.config.UseMemberlist {
 		membership, err = NewMemberlistMembership(m.config)
 		if err != nil {
+			cleanupOnError()
 			return fmt.Errorf("create memberlist membership: %w", err)
 		}
 		log.Printf("[CLUSTER] Using HashiCorp Memberlist (SWIM) for cluster membership")
 	} else {
 		membership, err = NewMembership(m.config)
 		if err != nil {
+			cleanupOnError()
 			return fmt.Errorf("create membership: %w", err)
 		}
 		log.Printf("[CLUSTER] Using custom TCP gossip for cluster membership")
 	}
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		cleanupOnError()
+		return context.Canceled
+	}
 	m.membership = membership
-	if asked, ok := membership.(interface{ SetClusterFormed(func() bool) }); ok && m.raft != nil {
+	pa := m.partitionAccessor
+	m.mu.Unlock()
+
+	if asked, ok := membership.(interface{ SetClusterFormed(func() bool) }); ok && raftNode != nil {
 		// What this node answers when another asks whether a cluster exists.
-		asked.SetClusterFormed(m.raft.HasState)
+		asked.SetClusterFormed(raftNode.HasState)
 	}
 
 	// Set up membership callbacks to handle Raft cluster changes
 	m.noteMembershipChange()
-	m.membership.OnJoin(func(node *Node) {
+	membership.OnJoin(func(node *Node) {
 		m.noteMembershipChange()
 		// When a new node joins via gossip, add it to Raft if we're the leader
-		if m.raft != nil && m.raft.IsLeader() && node.RaftAddr != "" && m.admitsVoter(node) {
+		if raftNode != nil && raftNode.IsLeader() && node.RaftAddr != "" && m.admitsVoter(node) {
 			log.Printf("[CLUSTER] Adding node %s to Raft cluster at %s", node.ID, node.RaftAddr)
 			// Retry with exponential backoff — the target node may still be booting
 			var lastErr error
 			for attempt := 1; attempt <= 3; attempt++ {
-				if err := m.raft.Join(node.ID, node.RaftAddr); err != nil {
+				if err := raftNode.Join(node.ID, node.RaftAddr); err != nil {
 					lastErr = err
 					backoff := time.Duration(attempt) * time.Second
 					log.Printf("[CLUSTER] Raft join attempt %d/3 failed for %s: %v (retrying in %v)", attempt, node.ID, err, backoff)
-					time.Sleep(backoff)
+					timer := time.NewTimer(backoff)
+					select {
+					case <-m.ctx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
 					continue
 				}
 				log.Printf("[CLUSTER] Successfully added node %s to Raft cluster", node.ID)
@@ -260,86 +330,117 @@ func (m *Manager) Start() error {
 
 	// A node leaves the list of members when it is removed (RemoveNode), which
 	// has taken it out of Raft by then.
-	m.membership.OnLeave(func(node *Node) {
+	membership.OnLeave(func(node *Node) {
 		m.noteMembershipChange()
 	})
 
-	// Start membership (this starts the gossip listener)
-	if err := m.membership.Start(m.ctx); err != nil {
+	// Start membership (without holding m.mu so synchronous OnJoin callbacks
+	// in Memberlist cannot self-deadlock on m.mu).
+	if err := membership.Start(m.ctx); err != nil {
+		cleanupOnError()
 		return fmt.Errorf("start membership: %w", err)
 	}
 
 	// Create router
-	m.router = NewRouter(m.membership, m.config.NumPartitions, m.config.ReplicationFactor, m.config.VirtualNodes, m.partitionAccessor)
+	rt = NewRouter(membership, m.config.NumPartitions, m.config.ReplicationFactor, m.config.VirtualNodes, pa)
 	// Routing and metadata report the committed leader, not the ring's wish.
-	m.router.SetCommittedSource(m.committed)
-	// When membership changes rebalance partition assignments, immediately sync
-	// the new leader/replica mapping into Raft so metadata APIs don't return
-	// stale assignments (e.g. a node showing 0 leader partitions).
-	m.router.SetOnRebalance(func() {
-		if m.IsLeader() {
-			m.syncClusterState()
+	rt.SetCommittedSource(m.committed)
+	// Signal background syncCh non-blockingly so watchMembershipEvents never
+	// stalls behind slow Raft/RPC calls.
+	rt.SetOnRebalance(func() {
+		select {
+		case m.syncCh <- struct{}{}:
+		default:
 		}
 		m.kickReconcile()
 	})
-	m.router.Start()
+
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		cleanupOnError()
+		return context.Canceled
+	}
+	m.router = rt
+	m.starting = false
+	m.started = true
+	m.bgWG.Add(1)
+	m.mu.Unlock()
+
+	rt.Start()
 
 	// Start background tasks
-	go m.leaderTasks()
+	go func() {
+		defer m.bgWG.Done()
+		m.leaderTasks()
+	}()
 
-	m.started = true
 	log.Printf("[CLUSTER] Cluster manager started")
 
 	return nil
 }
 
-// Stop shuts down Raft, membership, and background tasks. Safe if already stopped.
+// Stop shuts down Raft, membership, router, and background tasks. Safe if already stopped
+// or called while Start() is waiting to bootstrap.
 func (m *Manager) Stop() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if !m.started {
-		return nil
-	}
-
-	// Cancel context
+	// Cancel context unconditionally before acquiring m.mu so any in-progress
+	// Start() blocked in createsCluster or WaitForLeaderContext unblocks immediately.
 	m.cancel()
-	close(m.stopCh)
+	m.stopOnce.Do(func() {
+		if m.stopCh != nil {
+			close(m.stopCh)
+		}
+	})
 
-	// Stop Raft
-	if m.raft != nil {
-		if err := m.raft.Shutdown(); err != nil {
+	m.mu.Lock()
+	wasStarted := m.started
+	m.started = false
+	m.stopped = true
+	rt := m.router
+	mem := m.membership
+	rn := m.raft
+	m.mu.Unlock()
+
+	// Wait for background goroutines before shutting down Raft/membership.
+	m.bgWG.Wait()
+
+	if rt != nil {
+		rt.Stop()
+	}
+	if mem != nil {
+		mem.Stop()
+	}
+	if rn != nil {
+		if err := rn.Shutdown(); err != nil {
 			log.Printf("[CLUSTER] Error shutting down Raft: %v", err)
 		}
 	}
 
-	// Stop membership
-	if m.membership != nil {
-		m.membership.Stop()
+	if wasStarted {
+		log.Printf("[CLUSTER] Cluster manager stopped")
 	}
-
-	m.started = false
-	log.Printf("[CLUSTER] Cluster manager stopped")
 
 	return nil
 }
 
-// GetPartitionNode returns the node that owns the given partition
+// GetPartitionNode returns the node that owns the given partition.
 func (m *Manager) GetPartitionNode(partitionID int32) *Node {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	rt := m.router
+	mem := m.membership
+	m.mu.RUnlock()
 
-	if m.router == nil {
+	if rt == nil || mem == nil {
 		return nil
 	}
 
-	info, err := m.router.GetPartitionInfo(partitionID)
+	info, err := rt.GetPartitionInfo(partitionID)
 	if err != nil || info == nil {
 		return nil
 	}
 
 	// Find node with matching ID
-	for _, node := range m.membership.GetNodes() {
+	for _, node := range mem.GetNodes() {
 		if node.ID == info.LeaderID {
 			return node
 		}
@@ -368,6 +469,10 @@ func (m *Manager) leaderTasks() {
 			return
 		case <-m.reconcileCh:
 			m.reconcileLocalLeadership()
+		case <-m.syncCh:
+			if m.IsLeader() {
+				m.syncClusterState()
+			}
 		case <-fast.C:
 			// Nothing is done on the committed assignments until they are
 			// current; the moment they are, this node takes up what they say.
@@ -439,7 +544,11 @@ func (m *Manager) performLeaderTasks() {
 // partitions it leads: which followers keep up is known to the leader alone,
 // and the cluster state does not record it.
 func (m *Manager) updateReplicaOffsets() {
-	if m.partitionAccessor == nil || m.router == nil {
+	m.mu.RLock()
+	pa := m.partitionAccessor
+	rt := m.router
+	m.mu.RUnlock()
+	if pa == nil || rt == nil {
 		return
 	}
 	if m.inSyncSeen == nil {
@@ -576,7 +685,13 @@ func (m *Manager) JoinCluster(leaderAddr string) error {
 		if len(membership.GetAliveNodes()) > 1 || time.Now().After(waitDeadline) {
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
+		timer := time.NewTimer(100 * time.Millisecond)
+		select {
+		case <-m.ctx.Done():
+			timer.Stop()
+			return m.ctx.Err()
+		case <-timer.C:
+		}
 	}
 
 	localPartitions := router.GetLocalPartitions()
@@ -653,23 +768,32 @@ func (m *Manager) copiesAtJoin(partitionID int32, leaderID string) bool {
 
 // GetMembership returns the membership manager
 func (m *Manager) GetMembership() MembershipService {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.membership
 }
 
 // GetRouter returns the partition router
 func (m *Manager) GetRouter() *Router {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.router
 }
 
 // GetRaft returns the Raft node
 func (m *Manager) GetRaft() *RaftNode {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.raft
 }
 
 // IsLeader returns true if this node is the cluster leader
 func (m *Manager) IsLeader() bool {
-	if m.raft != nil {
-		return m.raft.IsLeader()
+	m.mu.RLock()
+	rn := m.raft
+	m.mu.RUnlock()
+	if rn != nil {
+		return rn.IsLeader()
 	}
 	// Single node mode - always leader
 	return true
@@ -677,32 +801,50 @@ func (m *Manager) IsLeader() bool {
 
 // GetLeader returns the current leader
 func (m *Manager) GetLeader() *Node {
-	if m.raft != nil {
-		leaderAddr := m.raft.GetLeader()
+	m.mu.RLock()
+	rn := m.raft
+	mem := m.membership
+	m.mu.RUnlock()
+	if mem == nil {
+		return nil
+	}
+	if rn != nil {
+		leaderAddr := rn.GetLeader()
+		if leaderAddr == "" {
+			return nil
+		}
 		// Find node with this Raft address
-		for _, node := range m.membership.GetNodes() {
+		for _, node := range mem.GetNodes() {
 			if node.RaftAddr == leaderAddr {
 				return node
 			}
 		}
+		return nil
 	}
-	return m.membership.GetLocalNode()
+	return mem.GetLocalNode()
 }
 
 // AddNode adds a node to the cluster
 func (m *Manager) AddNode(node *Node) error {
+	m.mu.RLock()
+	mem := m.membership
+	rn := m.raft
+	m.mu.RUnlock()
+	if mem == nil {
+		return fmt.Errorf("membership not initialized")
+	}
 	// Add to membership
-	if err := m.membership.Join(node); err != nil {
+	if err := mem.Join(node); err != nil {
 		return err
 	}
 
 	// If Raft enabled and we're leader, add to Raft cluster
-	if m.raft != nil && m.raft.IsLeader() {
+	if rn != nil && rn.IsLeader() {
 		if !m.admitsVoter(node) {
 			return fmt.Errorf("node %s does not advertise the capabilities this cluster's partitions require", node.ID)
 		}
 		// Add node to Raft
-		if err := m.raft.Join(node.ID, node.RaftAddr); err != nil {
+		if err := rn.Join(node.ID, node.RaftAddr); err != nil {
 			return fmt.Errorf("add to raft: %w", err)
 		}
 
@@ -832,61 +974,121 @@ func (m *Manager) RemoveNodeAnywhere(ctx context.Context, nodeID string, forward
 
 // GetClusterState returns the current cluster state
 func (m *Manager) GetClusterState() *ClusterState {
-	if m.raft != nil {
-		return m.raft.GetState()
+	m.mu.RLock()
+	rn := m.raft
+	mem := m.membership
+	m.mu.RUnlock()
+	if rn != nil {
+		return rn.GetState()
 	}
-	return m.membership.GetClusterState()
+	if mem == nil {
+		return nil
+	}
+	return mem.GetClusterState()
 }
 
 // GetPartitionInfo returns partition information
 func (m *Manager) GetPartitionInfo(partitionID int32) (*PartitionInfo, error) {
-	if m.router == nil {
+	m.mu.RLock()
+	rt := m.router
+	m.mu.RUnlock()
+	if rt == nil {
 		return nil, fmt.Errorf("router not initialized")
 	}
-	return m.router.GetPartitionInfo(partitionID)
+	return rt.GetPartitionInfo(partitionID)
 }
 
 // GetAllPartitionInfo returns metadata for all partitions in the cluster view.
 func (m *Manager) GetAllPartitionInfo() map[int32]*PartitionInfo {
-	if m.router == nil {
+	m.mu.RLock()
+	rt := m.router
+	m.mu.RUnlock()
+	if rt == nil {
 		return map[int32]*PartitionInfo{}
 	}
-	return m.router.GetAllPartitions()
+	return rt.GetAllPartitions()
 }
 
 // RouteRequest routes a request to the correct partition
 func (m *Manager) RouteRequest(topic string) (*RouteInfo, error) {
-	return m.router.RouteRequest(topic)
+	m.mu.RLock()
+	rt := m.router
+	m.mu.RUnlock()
+	if rt == nil {
+		return nil, fmt.Errorf("router not initialized")
+	}
+	return rt.RouteRequest(topic)
 }
 
 // IsLocalPartition returns true if this node owns the partition
 func (m *Manager) IsLocalPartition(partitionID int32) bool {
-	return m.router.IsLocalPartition(partitionID)
+	m.mu.RLock()
+	rt := m.router
+	m.mu.RUnlock()
+	if rt == nil {
+		return false
+	}
+	return rt.IsLocalPartition(partitionID)
 }
 
 // IsPartitionLeader returns true if this node is the partition leader
 func (m *Manager) IsPartitionLeader(partitionID int32) bool {
-	return m.router.IsPartitionLeader(partitionID)
+	if m.leadershipIsCommitted() && !m.metadataCurrent() {
+		return false
+	}
+	m.mu.RLock()
+	rt := m.router
+	m.mu.RUnlock()
+	if rt == nil {
+		return false
+	}
+	return rt.IsPartitionLeader(partitionID)
 }
 
 // GetPartitionEpoch returns the cluster epoch for a partition.
 func (m *Manager) GetPartitionEpoch(partitionID int32) int64 {
-	return m.router.GetPartitionEpoch(partitionID)
+	m.mu.RLock()
+	rt := m.router
+	m.mu.RUnlock()
+	if rt == nil {
+		return 0
+	}
+	return rt.GetPartitionEpoch(partitionID)
 }
 
 // GetLocalPartitions returns partitions owned by this node
 func (m *Manager) GetLocalPartitions() []int32 {
-	return m.router.GetLocalPartitions()
+	m.mu.RLock()
+	rt := m.router
+	m.mu.RUnlock()
+	if rt == nil {
+		return nil
+	}
+	return rt.GetLocalPartitions()
 }
 
 // GetStats returns cluster statistics
 func (m *Manager) GetStats() *ClusterStats {
-	nodes := m.membership.GetNodes()
+	m.mu.RLock()
+	mem := m.membership
+	rt := m.router
+	m.mu.RUnlock()
+
+	var nodes []*Node
+	if mem != nil {
+		nodes = mem.GetNodes()
+	}
 	aliveCount := 0
 	for _, node := range nodes {
 		if node.State == NodeStateAlive {
 			aliveCount++
 		}
+	}
+
+	var localPartitions, leaderPartitions int
+	if rt != nil {
+		localPartitions = len(rt.GetLocalPartitions())
+		leaderPartitions = len(rt.GetLeaderPartitions())
 	}
 
 	return &ClusterStats{
@@ -896,8 +1098,8 @@ func (m *Manager) GetStats() *ClusterStats {
 		TotalNodes:       len(nodes),
 		AliveNodes:       aliveCount,
 		NumPartitions:    m.config.NumPartitions,
-		LocalPartitions:  len(m.router.GetLocalPartitions()),
-		LeaderPartitions: len(m.router.GetLeaderPartitions()),
+		LocalPartitions:  localPartitions,
+		LeaderPartitions: leaderPartitions,
 	}
 }
 

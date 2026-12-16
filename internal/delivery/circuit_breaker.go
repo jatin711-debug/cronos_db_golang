@@ -41,6 +41,12 @@ func (cb *CircuitBreaker) State() CircuitState {
 	return CircuitState(cb.state.Load())
 }
 
+// IsOpen reports whether the breaker is currently rejecting requests without
+// mutating its state (safe for metrics/stats reads).
+func (cb *CircuitBreaker) IsOpen() bool {
+	return cb.State() == CircuitOpen && time.Now().UnixMilli() < cb.openUntilTS.Load()
+}
+
 // CanTry returns true if the circuit allows a request through.
 // Closed: always true. Open: false until openDuration expires. HalfOpen: true for trial.
 func (cb *CircuitBreaker) CanTry() bool {

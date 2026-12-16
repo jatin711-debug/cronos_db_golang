@@ -3,7 +3,6 @@ package client
 import (
 	"context"
 	"fmt"
-	"io"
 	"time"
 
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
@@ -94,7 +93,7 @@ func (c *Client) DetectCapabilities(ctx context.Context) (Capabilities, error) {
 	// Send/Recv. Probe with an actual round-trip: CloseSend, then Recv, and treat
 	// codes.Unimplemented as "not supported". Any other outcome (EOF, a real
 	// response, or an unrelated error) means the method exists.
-	openCtx, cancel := context.WithCancel(ctx)
+	openCtx, cancel := c.requestContext(ctx)
 	start := time.Now()
 	subStream, subErr := eventClient.Subscribe(openCtx)
 	c.observeRequest("event.subscribe.open", addr, start, subErr)
@@ -105,7 +104,7 @@ func (c *Client) DetectCapabilities(ctx context.Context) (Capabilities, error) {
 	}
 	cancel()
 
-	openCtx, cancel = context.WithCancel(ctx)
+	openCtx, cancel = c.requestContext(ctx)
 	start = time.Now()
 	ackStream, ackErr := eventClient.Ack(openCtx)
 	c.observeRequest("event.ack.open", addr, start, ackErr)
@@ -174,5 +173,5 @@ func (c *Client) probeReplay(ctx context.Context, addr string, info *types.Parti
 	start = time.Now()
 	_, recvErr := stream.Recv()
 	c.observeRequest("event.replay.recv", addr, start, recvErr)
-	return recvErr == nil || recvErr == io.EOF
+	return !isUnimplemented(recvErr)
 }
