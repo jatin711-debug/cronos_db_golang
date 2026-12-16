@@ -942,3 +942,81 @@ func TestCheckpointStore_NoDelimiterCollisionAndConfigDefaults(t *testing.T) {
 		t.Fatal("expected negative ReconnectJitter to fail Validate()")
 	}
 }
+
+func TestProducer_HalfOpenBreakerDoesNotWedgeOnNotLeaderOrCancel(t *testing.T) {
+	var mode atomic.Int32 // 0=unavailable, 1=not-leader, 2=block-until-cancel, 3=ok
+	partSrv := &auditDynamicPartitionServer{
+		partitions: []*types.PartitionInfo{{PartitionId: 0, LeaderId: "node1"}},
+	}
+	eventSrv := &auditFuncEventServer{
+		publishFn: func(ctx context.Context, req *types.PublishRequest) (*types.PublishResponse, error) {
+			switch mode.Load() {
+			case 0:
+				return nil, status.Error(codes.Unavailable, "node down")
+			case 1:
+				return nil, status.Error(codes.FailedPrecondition, "partition 0 is local but this node is not the leader")
+			case 2:
+				<-ctx.Done()
+				return nil, ctx.Err()
+			default:
+				return &types.PublishResponse{Success: true, PartitionId: 0, Offset: 1, Term: 1}, nil
+			}
+		},
+	}
+	addr := startTestEventServer(t, eventSrv, partSrv)
+
+	cfg := DefaultConfig(addr)
+	cfg.CircuitBreaker = CircuitBreakerConfig{
+		FailureThreshold: 2,
+		SuccessThreshold: 2,
+		Timeout:          30 * time.Millisecond,
+	}
+	cl, err := Dial(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer cl.Close()
+
+	p, err := cl.NewProducer(ProducerConfig{
+		RetryPolicy: RetryPolicy{MaxAttempts: 1},
+	})
+	if err != nil {
+		t.Fatalf("NewProducer: %v", err)
+	}
+	defer p.Close()
+
+	msg := Message{
+		MessageID:  "m-breaker-recover",
+		Topic:      "orders",
+		Payload:    []byte("x"),
+		ScheduleTS: time.Now().Add(time.Minute).UnixMilli(),
+	}
+
+	// Trip the breaker open.
+	mode.Store(0)
+	_, _ = p.Send(context.Background(), msg)
+	_, _ = p.Send(context.Background(), msg)
+	if p.breakerForAddress(addr).Allow() {
+		t.Fatal("expected circuit breaker to be open after 2 Unavailable errors")
+	}
+
+	// Wait for half-open, then hit a caller-canceled RPC: must release the probe slot.
+	time.Sleep(45 * time.Millisecond)
+	mode.Store(2)
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	_, _ = p.Send(cancelCtx, msg)
+	cancel()
+
+	// Next two half-open probes hit "not leader" (healthy node): must close the
+	// breaker instead of leaking halfOpenInFlight and wedging forever.
+	mode.Store(1)
+	_, _ = p.Send(context.Background(), msg)
+	_, _ = p.Send(context.Background(), msg)
+
+	// Once the node takes leadership, publishes must succeed immediately.
+	mode.Store(3)
+	res, err := p.Send(context.Background(), msg)
+	if err != nil || res == nil || res.Offset != 1 {
+		t.Fatalf("expected publish to succeed after half-open recovery, got res=%+v err=%v", res, err)
+	}
+}

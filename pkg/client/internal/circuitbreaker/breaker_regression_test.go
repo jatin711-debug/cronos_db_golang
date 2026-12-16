@@ -52,3 +52,31 @@ func TestBreaker_HalfOpenLimitsConcurrentProbes(t *testing.T) {
 		t.Fatal("expected Allow() == true after closing")
 	}
 }
+
+func TestBreaker_ReleaseProbePreventsHalfOpenWedge(t *testing.T) {
+	cb := New(Config{
+		FailureThreshold: 1,
+		SuccessThreshold: 1,
+		Timeout:          20 * time.Millisecond,
+	})
+	cb.RecordFailure()
+	time.Sleep(35 * time.Millisecond)
+
+	if !cb.Allow() {
+		t.Fatal("expected first half-open probe to be allowed")
+	}
+	if cb.Allow() {
+		t.Fatal("expected second concurrent half-open probe to be rejected while first is in flight")
+	}
+
+	// Releasing a canceled/neutral probe must free the half-open slot so
+	// future requests are not permanently locked out.
+	cb.ReleaseProbe()
+	if !cb.Allow() {
+		t.Fatal("expected half-open probe to be allowed after ReleaseProbe()")
+	}
+	cb.RecordSuccess()
+	if cb.CurrentState() != StateClosed {
+		t.Fatalf("expected StateClosed after probe success, got %v", cb.CurrentState())
+	}
+}

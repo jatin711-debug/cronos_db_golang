@@ -386,20 +386,35 @@ func (p *Producer) tryPublishWithBreaker(ctx context.Context, addr string, event
 	if cb != nil && !cb.Allow() {
 		return nil, p.breakerOpenError(addr), true
 	}
+	recorded := false
+	if cb != nil {
+		defer func() {
+			if !recorded {
+				cb.ReleaseProbe()
+			}
+		}()
+	}
 	resp, err := p.tryPublish(ctx, addr, event, allowDuplicate)
 	if err != nil {
-		// A node that answers that it does not lead the partition is healthy.
-		// Counting that against it would close it off for the moment it takes
-		// the partition over. A node that answers that it has no room is
-		// healthy too; with its breaker open the publishes that follow went
-		// to the other nodes and came back as "not the leader".
-		if cb != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errs.IsLeaderRelated(err) && !errs.IsOverloaded(err) {
-			cb.RecordFailure()
+		// A node that answers that it does not lead the partition or has no
+		// room is reachable and healthy. Counting that as a failure would lock
+		// it out, while neither succeeding nor releasing the probe would wedge
+		// a half-open breaker permanently.
+		if cb != nil {
+			switch {
+			case errs.IsLeaderRelated(err) || errs.IsOverloaded(err):
+				cb.RecordSuccess()
+				recorded = true
+			case ctx.Err() == nil && !errors.Is(err, context.Canceled):
+				cb.RecordFailure()
+				recorded = true
+			}
 		}
 		return resp, err, false
 	}
 	if cb != nil {
 		cb.RecordSuccess()
+		recorded = true
 	}
 	return resp, nil, false
 }
@@ -590,36 +605,12 @@ func (p *Producer) publishBatchTo(ctx context.Context, partitionID int32, candid
 		if cb != nil && !cb.Allow() {
 			continue
 		}
-		client, err := p.client.eventClientForAddress(addr)
-		if err != nil {
-			if cb != nil {
-				cb.RecordFailure()
-			}
+		resp, err, skip := p.publishBatchCandidate(ctx, cb, addr, events, allowDuplicate)
+		if skip {
 			continue
 		}
-		if err := p.acquireInFlight(ctx); err != nil {
-			return nil, "", err
-		}
-		reqCtx, cancel := p.client.requestContext(ctx)
-		start := time.Now()
-		resp, err := client.PublishBatch(reqCtx, &types.PublishBatchRequest{
-			Events:           events,
-			AllowDuplicate:   allowDuplicate,
-			ReturnReferences: p.cfg.ReturnReferences,
-		})
-		if err != nil && reqCtx.Err() != nil {
-			err = reqCtx.Err()
-		}
-		cancel()
-		p.releaseInFlight()
-		p.client.observeRequest("event.publish_batch", addr, start, err)
-
-		if err != nil {
-			if cb != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errs.IsLeaderRelated(err) && !errs.IsOverloaded(err) {
-				cb.RecordFailure()
-			}
-		} else if cb != nil {
-			cb.RecordSuccess()
+		if err != nil && ctx.Err() != nil {
+			return nil, "", ctx.Err()
 		}
 
 		switch {
@@ -628,8 +619,6 @@ func (p *Producer) publishBatchTo(ctx context.Context, partitionID int32, candid
 				p.client.noteServed(partitionID, addr)
 			}
 			return resp, addr, nil
-		case err != nil && ctx.Err() != nil:
-			return nil, "", ctx.Err()
 		case err != nil && errs.IsOverloaded(err):
 			// Healthy leader is at capacity; do not forget it or fan out.
 			return nil, "", err
@@ -641,6 +630,58 @@ func (p *Producer) publishBatchTo(ctx context.Context, partitionID int32, candid
 		p.client.MarkMetadataStale()
 	}
 	return nil, "", nil
+}
+
+func (p *Producer) publishBatchCandidate(ctx context.Context, cb *circuitbreaker.CircuitBreaker, addr string, events []*types.Event, allowDuplicate bool) (*types.PublishBatchResponse, error, bool) {
+	recorded := false
+	if cb != nil {
+		defer func() {
+			if !recorded {
+				cb.ReleaseProbe()
+			}
+		}()
+	}
+	client, err := p.client.eventClientForAddress(addr)
+	if err != nil {
+		if cb != nil {
+			cb.RecordFailure()
+			recorded = true
+		}
+		return nil, err, true
+	}
+	if err := p.acquireInFlight(ctx); err != nil {
+		return nil, err, false
+	}
+	reqCtx, cancel := p.client.requestContext(ctx)
+	start := time.Now()
+	resp, err := client.PublishBatch(reqCtx, &types.PublishBatchRequest{
+		Events:           events,
+		AllowDuplicate:   allowDuplicate,
+		ReturnReferences: p.cfg.ReturnReferences,
+	})
+	if err != nil && reqCtx.Err() != nil {
+		err = reqCtx.Err()
+	}
+	cancel()
+	p.releaseInFlight()
+	p.client.observeRequest("event.publish_batch", addr, start, err)
+
+	if err != nil {
+		if cb != nil {
+			switch {
+			case errs.IsLeaderRelated(err) || errs.IsOverloaded(err):
+				cb.RecordSuccess()
+				recorded = true
+			case ctx.Err() == nil && !errors.Is(err, context.Canceled):
+				cb.RecordFailure()
+				recorded = true
+			}
+		}
+	} else if cb != nil {
+		cb.RecordSuccess()
+		recorded = true
+	}
+	return resp, err, false
 }
 
 // refusedAsAWhole reports whether a node turned a batch away because it does

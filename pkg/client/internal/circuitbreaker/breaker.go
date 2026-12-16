@@ -152,6 +152,17 @@ func (cb *CircuitBreaker) RecordFailure() {
 	}
 }
 
+// ReleaseProbe returns a half-open probe slot without changing breaker state
+// when an allowed request ends neutrally (for example, caller cancellation
+// before receiving a server answer).
+func (cb *CircuitBreaker) ReleaseProbe() {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.state == StateHalfOpen && cb.halfOpenInFlight > 0 {
+		cb.halfOpenInFlight--
+	}
+}
+
 // CurrentState returns current state (for observability).
 func (cb *CircuitBreaker) CurrentState() State {
 	cb.mu.Lock()
