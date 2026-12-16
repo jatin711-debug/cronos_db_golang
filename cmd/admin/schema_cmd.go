@@ -155,12 +155,13 @@ func schemaRegisterCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "register",
-		Short: "Register (or --dry-run validate) a schema on a node's HTTP admin API",
-		Long: "Registers a schema on the target node's local schema registry via\n" +
-			"POST /api/admin/schemas (or validates without persisting via\n" +
-			"POST /api/admin/schema/validate when --dry-run is set).\n\n" +
-			"Note: schema files are stored locally per node under <data-dir>/schemas;\n" +
-			"in a cluster, apply the same schema to every node.",
+		Short: "Register (or --dry-run validate) a schema via a node's HTTP admin API",
+		Long: "Registers a schema via POST /api/admin/schemas (or validates without\n" +
+			"persisting via POST /api/admin/schema/validate when --dry-run is set).\n\n" +
+			"In a cluster, any node forwards the change to the Raft leader, commits\n" +
+			"it to the cluster metadata log, and mirrors it under <data-dir>/schemas\n" +
+			"on every node once all voters support schema-registry/1. In standalone\n" +
+			"mode, the schema is stored locally under <data-dir>/schemas.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if topic == "" && !dryRun {
 				return fmt.Errorf("--topic is required")
