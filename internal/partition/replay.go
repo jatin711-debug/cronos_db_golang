@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/jatin711-debug/cronos_db_golang/internal/dedup"
@@ -14,15 +15,20 @@ import (
 	"github.com/jatin711-debug/cronos_db_golang/internal/storage"
 )
 
-// GetReplayError returns the last WAL replay error for this partition, if any.
+// GetReplayError says what this partition could not recover from its log, if
+// anything. It then takes no publish, follows no leader and does not lead
+// until a later attempt succeeds (see recoverAgain).
 func (p *Partition) GetReplayError() error {
-	if err := p.replayErr.Load(); err != nil {
-		return *err
+	for _, held := range [...]*atomic.Pointer[error]{&p.replayErr, &p.timersErr, &p.dedupErr} {
+		if err := held.Load(); err != nil {
+			return *err
+		}
 	}
 	return nil
 }
 
-// setReplayError stores the last WAL replay error.
+// setReplayError stores an error that has failed the log as well. It stays
+// until the node is restarted.
 func (p *Partition) setReplayError(err error) {
 	p.replayErr.Store(&err)
 }
@@ -35,11 +41,7 @@ func (p *Partition) setReplayError(err error) {
 // ones whose publish was accepted as they are, and skips events whose claim
 // has expired.
 func (pm *PartitionManager) recoverDedupFromWAL(partition *Partition) (retErr error) {
-	defer func() {
-		if retErr != nil {
-			partition.setReplayError(retErr)
-		}
-	}()
+	defer func() { pm.noteRecovery(partition, &partition.dedupErr, retErr) }()
 	if partition.DedupStore == nil || partition.Wal == nil {
 		return nil
 	}
@@ -169,18 +171,18 @@ const (
 // one. Queuing them here as well put the whole undelivered backlog in memory
 // at every start, where nothing bounded it: a node with more waiting on disk
 // than it has memory did not come back.
-func (pm *PartitionManager) replayWALTimers(partition *Partition) {
+func (pm *PartitionManager) replayWALTimers(partition *Partition) (retErr error) {
+	defer func() { pm.noteRecovery(partition, &partition.timersErr, retErr) }()
 	// Every event in the log is scheduled below, held or not.
 	partition.dropHeld()
 	// What was scheduled before goes first. It was read from the log as it
 	// was then, and the log may have been cut and written again since.
 	if err := partition.resetSchedule(); err != nil {
-		partition.setReplayError(err)
-		return
+		return err
 	}
 	lastOffset := partition.Wal.GetLastOffset()
 	if lastOffset < 0 {
-		return // Empty WAL, nothing to replay
+		return nil // Empty WAL, nothing to replay
 	}
 
 	startOffset := partition.Wal.GetFirstOffset()
@@ -196,9 +198,8 @@ func (pm *PartitionManager) replayWALTimers(partition *Partition) {
 		events, err := partition.Wal.ReadEventsWithin(batchStart, batchEnd, logWalkBytes)
 		if err != nil {
 			err = fmt.Errorf("WAL replay failed at offsets %d-%d: %w", batchStart, batchEnd, err)
-			partition.setReplayError(err)
 			slog.Warn("WAL replay failed", "partition", partition.ID, "start_offset", batchStart, "end_offset", batchEnd, "error", err)
-			return
+			return err
 		}
 		if len(events) == 0 {
 			batchStart = batchEnd + 1 // removed from the log meanwhile
@@ -225,6 +226,7 @@ func (pm *PartitionManager) replayWALTimers(partition *Partition) {
 
 	log.Printf("[Partition %d] WAL replay complete: %d future events re-scheduled, %d already due left in the log for subscriptions (offsets %d-%d)",
 		partition.ID, scheduledCount, maturedCount, startOffset, lastScheduled)
+	return nil
 }
 
 // RunCompaction prunes segments whose events have durable completion records

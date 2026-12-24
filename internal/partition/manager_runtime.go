@@ -27,8 +27,7 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 	// wait to come due were held in memory once for each of them.
 	snapshotMgr := NewSnapshotManager(partition.DataDir, partition.ID)
 	if !partition.replicated {
-		pm.replayWALTimers(partition)
-		if err := partition.GetReplayError(); err != nil {
+		if err := pm.replayWALTimers(partition); err != nil {
 			return err
 		}
 	} else {
@@ -36,7 +35,7 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 		// (which runs replayWALTimers). Clear any pre-crash cold-store entries
 		// left on disk so a follower's hydrator never loops over stale or
 		// compacted offsets.
-		if err := partition.resetSchedule(); err != nil {
+		if err := pm.clearSchedule(partition); err != nil {
 			return fmt.Errorf("clear stale schedule on replicated start: %w", err)
 		}
 	}
@@ -45,6 +44,9 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 	// missing; the WAL is the durable record of what was actually accepted.
 	if err := pm.recoverDedupFromWAL(partition); err != nil {
 		return err
+	}
+	if err := partition.GetReplayError(); err != nil {
+		return err // what was read has failed the log
 	}
 	partition.started = true
 
