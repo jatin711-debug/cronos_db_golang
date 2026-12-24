@@ -427,7 +427,7 @@ func (w *WAL) appendBatch(events []*types.Event, deferSync bool) (*PendingSync, 
 	w.mu.Lock()
 	// A writer before this one may have failed after reserving offsets it
 	// did not write. Appending behind it would leave a hole in the log.
-	if err := w.Failure(); err != nil {
+	if err := w.appendableLocked(); err != nil {
 		w.mu.Unlock()
 		w.advanceAppendTurn(endOffset)
 		return nil, err
@@ -512,6 +512,15 @@ func (w *WAL) appendBatch(events []*types.Event, deferSync bool) (*PendingSync, 
 	return nil, nil
 }
 
+// appendableLocked returns why the log takes no append, or nil. The caller
+// must hold w.mu, and append before it lets go of it.
+func (w *WAL) appendableLocked() error {
+	if w.closed {
+		return fmt.Errorf("partition %d: %w", w.partitionID, ErrLogClosed)
+	}
+	return w.Failure()
+}
+
 // returnBuffersToPool returns prepared record buffers to the sync.Pool if they
 // are small enough to be reused.
 func returnBuffersToPool(prepared []*PreparedRecord) {
@@ -568,7 +577,7 @@ func (w *WAL) AppendReplicatedBatch(events []*types.Event) error {
 	}
 
 	w.mu.Lock()
-	if err := w.Failure(); err != nil {
+	if err := w.appendableLocked(); err != nil {
 		w.mu.Unlock()
 		return err
 	}
