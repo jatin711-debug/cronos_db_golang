@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -179,7 +180,7 @@ func (p *Producer) send(ctx context.Context, msg Message, sent *sentRequests) (*
 			if ctx.Err() != nil {
 				break
 			}
-			outcome := p.publishTo(ctx, pub, addr)
+			outcome := p.publishTo(ctx, pub, addr, false)
 			if outcome.final() {
 				return outcome.result, outcome.err
 			}
@@ -209,40 +210,143 @@ func (p *Producer) backOff(ctx context.Context, attempt int) bool {
 }
 
 // publishHedged publishes to the first candidate and, while it does not answer,
-// to the next ones as HedgingPolicy says. It returns the outcome and the
-// candidates that were not asked.
+// to the other nodes that may lead the partition, as HedgingPolicy says. It
+// returns the outcome and the candidates that were not asked.
 func (p *Producer) publishHedged(ctx context.Context, pub *publication, candidates []string) (publishOutcome, []string) {
-	outcomes := make([]publishOutcome, len(candidates))
-	var next atomic.Int32
+	targets := newHedgeTargets(p.client, pub.partitionID, candidates)
+	var first atomic.Bool
+	first.Store(true)
+	// The first request went to the node that should lead the partition, so
+	// its reason counts when all of them have failed, unless another node
+	// holds the event.
+	var mu sync.Mutex
+	var failure publishOutcome
 	outcome, err := hedging.Do(ctx, p.cfg.Hedging, func(hctx context.Context) (publishOutcome, error) {
-		i := int(next.Add(1) - 1)
-		if i >= len(candidates) {
-			return publishOutcome{}, errNoHedgeCandidate
+		hedge := !first.Swap(false)
+		addr := candidates[0]
+		if hedge {
+			var ok bool
+			if addr, ok = targets.next(hctx); !ok {
+				return publishOutcome{}, errNoHedgeTarget
+			}
 		}
-		outcomes[i] = p.publishTo(hctx, pub, candidates[i])
-		if outcomes[i].final() {
+		outcome := p.publishTo(hctx, pub, addr, hedge)
+		if outcome.final() {
 			// Nothing another node could say would change it.
-			return outcomes[i], nil
+			return outcome, nil
 		}
-		return outcomes[i], outcomes[i].err
+		if !hedge {
+			targets.firstFailed()
+		}
+		mu.Lock()
+		if outcome.verdict == publishPending || (!hedge && failure.verdict != publishPending) {
+			failure = outcome
+		}
+		mu.Unlock()
+		return outcome, outcome.err
 	})
 	if err == nil {
 		return outcome, nil
 	}
-	// All requests have ended without settling it. The first one went to the
-	// node that should lead the partition, so its reason counts, unless
-	// another holds the event.
-	asked := min(int(next.Load()), len(candidates))
-	outcome = outcomes[0]
-	for _, other := range outcomes[1:asked] {
-		if other.verdict == publishPending {
-			outcome = other
-		}
-	}
-	return outcome, candidates[asked:]
+	mu.Lock()
+	defer mu.Unlock()
+	return failure, targets.rest()
 }
 
-var errNoHedgeCandidate = errors.New("no node left to hedge to")
+var errNoHedgeTarget = errors.New("no node to hedge to")
+
+// hedgeTargets chooses the nodes that the hedged requests of one publish go to.
+//
+// Only the leader of a partition takes publishes. A second request therefore
+// helps when the node asked first has stopped answering and another one leads
+// by now, and is wasted on a node that still follows. So it goes to the leader
+// the metadata names, if that is another node than the first, and otherwise to
+// a node that has not said within the last declineMemory that it does not lead.
+// A leader that is only slow is thus hedged against about once a second for
+// each partition and not with every publish.
+type hedgeTargets struct {
+	client      *Client
+	partitionID int32
+	candidates  []string
+
+	mu     sync.Mutex
+	asked  map[string]bool
+	failed chan struct{} // closed when the first request failed
+}
+
+func newHedgeTargets(client *Client, partitionID int32, candidates []string) *hedgeTargets {
+	return &hedgeTargets{
+		client:      client,
+		partitionID: partitionID,
+		candidates:  candidates,
+		asked:       map[string]bool{candidates[0]: true},
+		failed:      make(chan struct{}),
+	}
+}
+
+// firstFailed says that the first request has failed: the partition is led
+// elsewhere or by nobody, and what the other nodes said before is out of date.
+func (h *hedgeTargets) firstFailed() { close(h.failed) }
+
+// next returns the node to send the next hedged request to. When every node has
+// said lately that it does not lead, it waits until that is old enough to ask
+// again. It returns false when no node is left or ctx ends first.
+func (h *hedgeTargets) next(ctx context.Context) (string, bool) {
+	for {
+		addr, wait := h.pick()
+		if wait == 0 {
+			return addr, addr != ""
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", false
+		case <-h.failed:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
+
+// pick chooses a node and counts it as asked, or returns how long to wait for
+// one. It returns neither when all nodes have been asked.
+func (h *hedgeTargets) pick() (string, time.Duration) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if leader, ok := h.client.metadata.ResolveLeaderAddress(h.partitionID); ok && leader != "" && !h.asked[leader] {
+		h.asked[leader] = true
+		return leader, 0
+	}
+	failed := false
+	select {
+	case <-h.failed:
+		failed = true
+	default:
+	}
+	wait := time.Duration(0)
+	for _, addr := range h.candidates {
+		if h.asked[addr] {
+			continue
+		}
+		left := h.client.declineLeft(h.partitionID, addr)
+		if failed || left <= 0 {
+			h.asked[addr] = true
+			return addr, 0
+		}
+		if wait == 0 || left < wait {
+			wait = left
+		}
+	}
+	return "", wait
+}
+
+// rest returns the candidates that were not asked.
+func (h *hedgeTargets) rest() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(h.candidates), func(addr string) bool { return h.asked[addr] })
+}
 
 // publication is one message on its way to the leader of its partition.
 type publication struct {
@@ -319,8 +423,18 @@ func (o publishOutcome) final() bool {
 	return o.verdict == publishStored || o.verdict == publishRefused
 }
 
-// publishTo publishes an event to one node and says what came of it.
-func (p *Producer) publishTo(ctx context.Context, pub *publication, addr string) publishOutcome {
+// publishTo publishes an event to one node and says what came of it. hedge is
+// true for a request that goes to a node besides the one that should lead the
+// partition. Such a node saying that it does not lead is what the metadata has
+// said, so it is no reason to load it again.
+func (p *Producer) publishTo(ctx context.Context, pub *publication, addr string, hedge bool) publishOutcome {
+	elsewhere := func() {
+		p.client.noteRefused(pub.partitionID, addr)
+		p.client.noteDeclined(pub.partitionID, addr)
+		if !hedge {
+			p.client.MarkMetadataStale()
+		}
+	}
 	refused := func(kind ErrorKind, err error) publishOutcome {
 		return publishOutcome{verdict: publishRefused, err: p.wrapErr("producer.send", kind, err)}
 	}
@@ -340,16 +454,18 @@ func (p *Producer) publishTo(ctx context.Context, pub *publication, addr string)
 			// that this is why.
 			return refused(ErrorKindOverloaded, err)
 		}
+		if errs.IsLeaderRelated(err) {
+			// The next candidate may be the one that leads.
+			elsewhere()
+			return publishOutcome{err: err}
+		}
 		p.client.noteRefused(pub.partitionID, addr)
-		// A node that does not lead the partition says so, and the
-		// next candidate may be the one that does. A node that does
-		// not answer is about to lose the partition, if it has not
-		// yet.
-		elsewhere := errs.IsLeaderRelated(err)
-		if elsewhere || errs.IsTimeout(err) {
+		if errs.IsTimeout(err) && !hedge {
+			// A leader that does not answer is about to lose the
+			// partition, if it has not yet.
 			p.client.MarkMetadataStale()
 		}
-		if elsewhere || errs.IsRetryable(err) {
+		if errs.IsRetryable(err) {
 			return publishOutcome{err: err}
 		}
 		return refused(publishRPCErrorKind(err), err)
@@ -359,6 +475,11 @@ func (p *Producer) publishTo(ctx context.Context, pub *publication, addr string)
 	}
 	if resp.GetSuccess() {
 		p.client.noteServed(pub.partitionID, addr)
+		if leader, _ := p.client.metadata.ResolveLeaderAddress(pub.partitionID); hedge && leader != addr {
+			// Faster than the node that should lead could say that it no
+			// longer does.
+			p.client.MarkMetadataStale()
+		}
 		result := pub.result(addr)
 		result.PartitionID = resp.GetPartitionId()
 		result.Offset = resp.GetOffset()
@@ -369,8 +490,7 @@ func (p *Producer) publishTo(ctx context.Context, pub *publication, addr string)
 
 	err = errors.New(resp.GetError())
 	if isLeaderRelatedMessage(resp.GetError()) {
-		p.client.noteRefused(pub.partitionID, addr)
-		p.client.MarkMetadataStale()
+		elsewhere()
 		return publishOutcome{err: err}
 	}
 	// A duplicate of a request this very call made is the event it is meant to

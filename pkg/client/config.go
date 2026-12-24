@@ -37,9 +37,16 @@ type CircuitBreakerConfig = circuitbreaker.Config
 type RetryPolicy = retry.Policy
 
 // HedgingPolicy controls request hedging: when Enabled, a publish that has
-// not been answered after Delay is also sent to the next candidate node, up
-// to MaxHedges extra requests, and the first answer wins. It lowers tail
-// latency at the cost of extra requests. Off by default.
+// not been answered after Delay is also sent to up to MaxHedges other nodes,
+// and the first answer that settles it wins. Off by default.
+//
+// Only the leader of a partition takes publishes, so hedging does not make a
+// slow leader faster. It is for a leader that has stopped answering, because it
+// is frozen or cut off: the publish reaches the node that took over as soon as
+// there is one to ask, instead of after RequestTimeout. The extra requests go
+// to the leader the metadata names if the first one went elsewhere, and
+// otherwise to nodes that have not said within the last second that they do not
+// lead the partition.
 type HedgingPolicy = hedging.Policy
 
 // MetadataConfig controls how the client caches and refreshes cluster metadata.

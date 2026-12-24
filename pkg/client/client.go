@@ -40,10 +40,25 @@ type Client struct {
 	// address that just worked is the best lead to where the leader is.
 	servedMu sync.RWMutex
 	served   map[int32]string
+	// declined holds when a node last said that it does not lead a partition.
+	// Hedged publishes do not ask it again for declineMemory.
+	declined      map[partitionNode]time.Time
+	declineMemory time.Duration
 
 	bgCancel  context.CancelFunc // stops background metadata refresh
 	closeOnce sync.Once          // ensures Close is idempotent
 }
+
+// partitionNode is a partition together with the address of a node.
+type partitionNode struct {
+	partitionID int32
+	addr        string
+}
+
+// declineMemory is for how long a node that said it does not lead a partition
+// is taken at its word. If it is elected in the meantime, a hedged publish
+// reaches it at most this much later.
+const declineMemory = time.Second
 
 // Dial creates a client: it connects to all bootstrap addresses at once and
 // loads the partition metadata from the first node that answers. One node that
@@ -80,6 +95,9 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		pool:       pool,
 		breakerMgr: circuitbreaker.NewManager(cfg.CircuitBreaker),
 		served:     make(map[int32]string),
+
+		declined:      make(map[partitionNode]time.Time),
+		declineMemory: declineMemory,
 	}
 
 	metaManager := metadata.NewManager(pool, metadata.Config{
@@ -212,6 +230,11 @@ func (c *Client) handleTopologyChange(removedAddresses []string, changedPartitio
 	c.servedMu.Lock()
 	for _, pid := range changedPartitions {
 		delete(c.served, pid)
+		for node := range c.declined {
+			if node.partitionID == pid {
+				delete(c.declined, node)
+			}
+		}
 	}
 	if len(removed) > 0 {
 		for pid, addr := range c.served {
@@ -251,6 +274,26 @@ func (c *Client) noteRefused(partitionID int32, addr string) {
 		delete(c.served, partitionID)
 	}
 	c.servedMu.Unlock()
+}
+
+// noteDeclined records that the node at addr said that it does not lead the
+// partition.
+func (c *Client) noteDeclined(partitionID int32, addr string) {
+	c.servedMu.Lock()
+	defer c.servedMu.Unlock()
+	c.declined[partitionNode{partitionID, addr}] = time.Now()
+}
+
+// declineLeft returns for how much longer the node at addr counts as one that
+// does not lead the partition; zero or less when it does not.
+func (c *Client) declineLeft(partitionID int32, addr string) time.Duration {
+	c.servedMu.RLock()
+	defer c.servedMu.RUnlock()
+	at, ok := c.declined[partitionNode{partitionID, addr}]
+	if !ok {
+		return 0
+	}
+	return c.declineMemory - time.Since(at)
 }
 
 // RouteForKey resolves partition and route using a partition key.
