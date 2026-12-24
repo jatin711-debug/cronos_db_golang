@@ -785,9 +785,10 @@ The filter is rebuilt from the store, not just emptied. An empty filter would
 answer "definitely new" for every ID still within its TTL and let a retry of an
 accepted publish through (a defect before v0.10.0, when hourly maintenance
 emptied the filter and judged it full under ordinary traffic). The same rebuild
-runs at partition start, and drops claims that an earlier run abandoned before
-their publish reached the log (`rebuildBloom`, `refreshBloom`,
-`bloomSaturated` in `internal/dedup/bloom_store.go`).
+runs at partition start, while publishes are already accepted, and drops claims
+that an earlier run abandoned before their publish reached the log; a retry of
+such an ID that comes first replaces the claim (`rebuildBloom`,
+`refreshBloom`, `bloomSaturated` in `internal/dedup/bloom_store.go`).
 
 ---
 

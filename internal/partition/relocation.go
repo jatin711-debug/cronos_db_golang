@@ -31,8 +31,10 @@ func (p *Partition) terminalEvent(e *types.Event, accepted int64) bool {
 }
 
 // evacuateFuture moves only never-due work, keeping consumer completion tied
-// to its physical offsets. Called under pruneMu and lifecycleMu exclusively.
-func (p *Partition) evacuateFuture(ctx context.Context, opts storage.PruneOptions, eligible func(*types.Event) bool) error {
+// to its physical offsets. The caller holds pruneMu and none of the partition's
+// other locks: they are taken for each event that is moved (relocate), as a
+// mutation takes them, and publishes and deliveries go on in between.
+func (p *Partition) evacuateFuture(ctx context.Context, opts storage.PruneOptions, epoch int64, eligible func(*types.Event) bool) error {
 	if p.eventIndex() == nil || p.relocationBytes <= 0 || opts.BeforeTimestamp > 0 {
 		return nil
 	}
@@ -51,7 +53,7 @@ func (p *Partition) evacuateFuture(ctx context.Context, opts storage.PruneOption
 	}
 	end := first.GetLastOffset()
 	now := time.Now().UnixMilli()
-	accepted := p.AcceptedThrough()
+	accepted := p.acceptedAndIndexed()
 	walk := func(visit func(*types.Event) (bool, error)) error {
 		for from := first.GetFirstOffset(); from <= end; {
 			if err := ctx.Err(); err != nil {
@@ -77,15 +79,27 @@ func (p *Partition) evacuateFuture(ctx context.Context, opts storage.PruneOption
 		}
 		return nil
 	}
+	// The index answers for the log as this leader has it (see mayPrune).
+	lookup := func(e *types.Event) (active, terminal bool, err error) {
+		p.lifecycleMu.RLock()
+		defer p.lifecycleMu.RUnlock()
+		if err := p.mayPrune(epoch); err != nil {
+			return false, false, err
+		}
+		if active, err = p.eventIndex().Active(e); err != nil || active {
+			return active, false, err
+		}
+		return false, p.terminalEvent(e, accepted), nil
+	}
 	// Do not copy future work from a segment pinned by an unresolved mutation,
 	// an unaccepted append, or an unfinished due event.
 	blocked := false
 	if err := walk(func(e *types.Event) (bool, error) {
-		active, err := p.eventIndex().Active(e)
+		active, terminal, err := lookup(e)
 		if err != nil {
 			return false, err
 		}
-		if e.Offset > accepted || (!active && !p.terminalEvent(e, accepted)) || (active && e.ScheduleTs <= now && !eligible(e)) {
+		if e.Offset > accepted || (!active && !terminal) || (active && e.ScheduleTs <= now && !eligible(e)) {
 			blocked = true
 			return false, nil
 		}
@@ -98,7 +112,7 @@ func (p *Partition) evacuateFuture(ctx context.Context, opts storage.PruneOption
 	}
 	remaining := p.relocationBytes
 	return walk(func(e *types.Event) (bool, error) {
-		active, err := p.eventIndex().Active(e)
+		active, _, err := lookup(e)
 		if err != nil {
 			return false, err
 		}
@@ -119,21 +133,49 @@ func (p *Partition) evacuateFuture(ctx context.Context, opts storage.PruneOption
 				return false, err
 			}
 		}
-		if err = p.appendLifecycle(next, e); err != nil {
+		moved, err := p.relocate(e, next, epoch)
+		if err != nil {
 			return false, err
 		}
-		if p.Replicated() {
-			leader := p.replQuorum.Load()
-			if leader == nil {
-				p.HoldUnaccepted([]*types.Event{next}, false)
-				return false, fmt.Errorf("partition %d lost leadership while relocating offset %d", p.ID, e.Offset)
-			}
-			if err := leader.Replicate([]*types.Event{next}); err != nil {
-				p.HoldUnaccepted([]*types.Event{next}, false)
-				return false, fmt.Errorf("relocation of offset %d has an unknown outcome: %w", e.Offset, err)
-			}
+		if moved {
+			remaining -= cost
 		}
-		remaining -= cost
 		return remaining > 0, nil
 	})
+}
+
+// relocate appends next, the copy that replaces e. It reports false when e was
+// canceled, rescheduled or came due since it was looked at.
+func (p *Partition) relocate(e, next *types.Event, epoch int64) (bool, error) {
+	if p.Replicated() {
+		// Appended and replicated in offset order, as publishes and mutations.
+		p.ReplicateMu.Lock()
+		defer p.ReplicateMu.Unlock()
+	}
+	if moved, err := p.appendRelocated(e, next, epoch); err != nil || !moved || !p.Replicated() {
+		return moved, err
+	}
+	leader := p.replQuorum.Load()
+	if leader == nil {
+		p.HoldUnaccepted([]*types.Event{next}, false)
+		return false, fmt.Errorf("partition %d lost leadership while relocating offset %d", p.ID, e.Offset)
+	}
+	if err := leader.Replicate([]*types.Event{next}); err != nil {
+		p.HoldUnaccepted([]*types.Event{next}, false)
+		return false, fmt.Errorf("relocation of offset %d has an unknown outcome: %w", e.Offset, err)
+	}
+	return true, nil
+}
+
+func (p *Partition) appendRelocated(e, next *types.Event, epoch int64) (bool, error) {
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+	if err := p.mayPrune(epoch); err != nil {
+		return false, err
+	}
+	active, err := p.eventIndex().Active(e)
+	if err != nil || !active || e.ScheduleTs <= time.Now().UnixMilli() {
+		return false, err
+	}
+	return true, p.appendLifecycle(next, e)
 }

@@ -96,9 +96,9 @@ func (p *Partition) AcceptLeadership(epoch int64, leaderID string) error {
 			holder = p.epochLeader
 		}
 	}
-	// Leadership reconciliation re-asserts the current epoch on every tick while
-	// holding the manager lock. Only a change needs the fsynced write; repeating
-	// it stalls every publish on this node behind that lock.
+	// Leadership reconciliation re-asserts the current epoch on every tick, and
+	// publishes to the partition wait for it. Only a change needs the fsynced
+	// write.
 	if epoch > 0 && epoch == p.persistedEpoch && holder == p.persistedLeader {
 		p.epoch.Store(epoch)
 		p.epochLeader = holder
@@ -147,7 +147,7 @@ func (pm *PartitionManager) replicationTLSConfig() *replication.MTLSConfig {
 // SyncPartitionFromLeader syncs a partition from its leader via bulk snapshot
 // install over the internal replication gRPC channel.
 func (pm *PartitionManager) SyncPartitionFromLeader(partitionID int32, leaderAddr string) error {
-	pm.mu.RLock()
+	pm.rLockSettled(partitionID)
 	partition, exists := pm.partitions[partitionID]
 	pm.mu.RUnlock()
 
@@ -226,30 +226,42 @@ func (pm *PartitionManager) SyncPartitionFromLeader(partitionID int32, leaderAdd
 
 // PromoteToLeader promotes a local partition to leader and starts replication.
 func (pm *PartitionManager) PromoteToLeader(partitionID int32, epoch int64) error {
-	// Match incoming appends: ReplicateMu precedes pm.mu. This also serializes
-	// term-start appends with ordinary publishes on an already-running leader.
+	// Match incoming appends: ReplicateMu precedes the partition's mark and pm.mu.
+	// This also serializes term-start appends with ordinary publishes on an
+	// already-running leader.
 	p, err := pm.GetOrCreateInternalPartition(partitionID, fmt.Sprintf("partition-%d", partitionID))
 	if err != nil {
 		return err
 	}
 	p.ReplicateMu.Lock()
 	defer p.ReplicateMu.Unlock()
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-
-	partition, exists := pm.partitions[partitionID]
-	if !exists || partition != p || partition.stopping {
-		return fmt.Errorf("partition %d was released during promotion; retry", partitionID)
-	}
 	if epoch <= 0 {
 		return fmt.Errorf("leadership epoch must be positive")
 	}
-	if pm.termStartRequired != nil && pm.termStartRequired(partitionID) {
+	pm.lockSettled(partitionID)
+	if pm.partitions[partitionID] != p || p.stopping {
+		pm.mu.Unlock()
+		return fmt.Errorf("partition %d was released during promotion; retry", partitionID)
+	}
+	// It is not demoted, stopped or released, and takes no publish, before the
+	// mark is gone.
+	work := pm.settleLocked(partitionID)
+	pm.mu.Unlock()
+	defer pm.settled(partitionID, work)
+	return pm.promote(p, epoch)
+}
+
+// promote makes this node the leader of a partition. The caller holds the
+// partition's ReplicateMu and has marked it (see settling), and does not hold
+// pm.mu. That is taken here only to change what others read under it.
+func (pm *PartitionManager) promote(partition *Partition, epoch int64) error {
+	partitionID := partition.ID
+	if pm.TermStartRequired(partitionID) {
 		if err := partition.enableTermStart(); err != nil {
 			return err
 		}
 	}
-	if pm.lifecycleRequired != nil && pm.lifecycleRequired(partitionID) {
+	if pm.LifecycleRequired(partitionID) {
 		if err := pm.EnableReplicatedLifecycle(partition); err != nil {
 			return err
 		}
@@ -268,7 +280,9 @@ func (pm *PartitionManager) PromoteToLeader(partitionID int32, epoch int64) erro
 		// apart — the split-brain guard is defeated.
 		partition.ReplLeader.SetEpoch(epoch)
 		if err := partition.ensureTermStart(epoch); err != nil {
+			pm.mu.Lock()
 			pm.demoteLocked(partition)
+			pm.mu.Unlock()
 			return err
 		}
 		return nil
@@ -282,27 +296,8 @@ func (pm *PartitionManager) PromoteToLeader(partitionID int32, epoch int64) erro
 			return err
 		}
 	}
-	wasStarted := partition.started
-	if !wasStarted {
-		if err := pm.startPartitionInternal(partition); err != nil {
-			return err
-		}
-	}
-	if !partition.IsLeader() {
-		// A start has walked the log for its timers, unless the partition is
-		// replicated, and has recovered the dedup store either way: the walk and
-		// the recovery are needed here only for a partition that was running.
-		if wasStarted || partition.replicated {
-			pm.replayWALTimers(partition)
-		}
-		if wasStarted {
-			if err := pm.recoverDedupFromWAL(partition); err != nil {
-				return err
-			}
-		}
-		if err := partition.GetReplayError(); err != nil {
-			return err
-		}
+	if err := pm.replayForPromotion(partition); err != nil {
+		return err
 	}
 	if pm.config.ReplicationFactor <= 1 {
 		partition.leader.Store(true)
@@ -348,9 +343,9 @@ func (pm *PartitionManager) PromoteToLeader(partitionID int32, epoch int64) erro
 	leader.SetSupersededObserver(func(term int64) {
 		go pm.stepDownFor(partitionID, leader, term)
 	})
-	partition.ReplLeader = leader
+	pm.setReplLeader(partition, leader)
 	if err := partition.ensureTermStart(epoch); err != nil {
-		partition.ReplLeader = nil
+		pm.setReplLeader(partition, nil)
 		leader.Stop()
 		return err
 	}
@@ -363,9 +358,47 @@ func (pm *PartitionManager) PromoteToLeader(partitionID int32, epoch int64) erro
 	return nil
 }
 
+// setReplLeader is for a promotion, which reads the field without pm.mu:
+// nothing else changes it while the partition is marked.
+func (pm *PartitionManager) setReplLeader(partition *Partition, leader *replication.Leader) {
+	pm.mu.Lock()
+	partition.ReplLeader = leader
+	pm.mu.Unlock()
+}
+
+// replayForPromotion starts a partition that is not running yet, and has one
+// that is about to lead schedule its log and know the message IDs in it.
+func (pm *PartitionManager) replayForPromotion(partition *Partition) error {
+	wasStarted := partition.started
+	if wasStarted && partition.IsLeader() {
+		return nil
+	}
+	defer pm.walkLog()()
+	if !wasStarted {
+		if err := pm.startPartitionInternal(partition); err != nil {
+			return err
+		}
+	}
+	if partition.IsLeader() {
+		return nil
+	}
+	// A start has walked the log for its timers, unless the partition is
+	// replicated, and has recovered the dedup store either way: the walk and
+	// the recovery are needed here only for a partition that was running.
+	if wasStarted || partition.replicated {
+		pm.replayWALTimers(partition)
+	}
+	if wasStarted {
+		if err := pm.recoverDedupFromWAL(partition); err != nil {
+			return err
+		}
+	}
+	return partition.GetReplayError()
+}
+
 // AddFollower adds a follower to a local leader partition.
 func (pm *PartitionManager) AddFollower(partitionID int32, followerID string, followerAddr string) error {
-	pm.mu.RLock()
+	pm.rLockSettled(partitionID)
 	partition, exists := pm.partitions[partitionID]
 	pm.mu.RUnlock()
 
@@ -394,7 +427,7 @@ func (pm *PartitionManager) AddFollower(partitionID int32, followerID string, fo
 // RetainFollowers stops a leading partition replicating to every follower
 // whose ID is not in keep. A partition this node does not lead has none.
 func (pm *PartitionManager) RetainFollowers(partitionID int32, keep []string) error {
-	pm.mu.RLock()
+	pm.rLockSettled(partitionID)
 	partition, exists := pm.partitions[partitionID]
 	pm.mu.RUnlock()
 	if !exists {
@@ -418,7 +451,7 @@ func (pm *PartitionManager) RetainFollowers(partitionID int32, keep []string) er
 
 // DemoteFromLeader demotes a local partition from leader.
 func (pm *PartitionManager) DemoteFromLeader(partitionID int32) error {
-	pm.mu.Lock()
+	pm.lockSettled(partitionID)
 	defer pm.mu.Unlock()
 
 	partition, exists := pm.partitions[partitionID]
@@ -460,7 +493,7 @@ func (pm *PartitionManager) demoteLocked(partition *Partition) {
 // this node from being promoted again under the one it had: the cluster's
 // records here may go on naming it leader for a moment.
 func (pm *PartitionManager) stepDownFor(partitionID int32, leader *replication.Leader, term int64) {
-	pm.mu.Lock()
+	pm.lockSettled(partitionID)
 	defer pm.mu.Unlock()
 
 	partition, exists := pm.partitions[partitionID]
@@ -512,7 +545,7 @@ func (pm *PartitionManager) SetWritableCheck(writable func(partitionID int32) bo
 // made writable again, and the position returned with it is where the log
 // ends.
 func (pm *PartitionManager) LocalReplicaPosition(partitionID int32) ReplicaPosition {
-	pm.mu.RLock()
+	pm.rLockSettled(partitionID)
 	partition, exists := pm.partitions[partitionID]
 	writable := pm.writable
 	pm.mu.RUnlock()
@@ -693,7 +726,7 @@ func (pm *PartitionManager) remoteReplicaPosition(ctx context.Context, addr stri
 
 // GetPartitionEpoch returns the cluster epoch for a partition.
 func (pm *PartitionManager) GetPartitionEpoch(partitionID int32) int64 {
-	pm.mu.RLock()
+	pm.rLockSettled(partitionID)
 	defer pm.mu.RUnlock()
 
 	if partition, exists := pm.partitions[partitionID]; exists {

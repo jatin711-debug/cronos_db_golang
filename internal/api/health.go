@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/jatin711-debug/cronos_db_golang/internal/cluster"
 	"github.com/jatin711-debug/cronos_db_golang/internal/partition"
+	"github.com/jatin711-debug/cronos_db_golang/internal/storage"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 )
 
@@ -213,7 +215,7 @@ func (h *HealthChecker) handleDeepHealth(w http.ResponseWriter, r *http.Request)
 				// the WAL actually has events. GetHighWatermark starts at 0, so use
 				// GetLastOffset (-1 for empty) to detect emptiness.
 				if canProbe && lastOffset >= 0 {
-					if _, err := p.Wal.ReadEvent(hwm); err != nil {
+					if err := probeWAL(p.Wal, hwm); err != nil {
 						detail = fmt.Sprintf("WAL read failed at HWM %d: %v", hwm, err)
 						walHealthy = false
 					}
@@ -294,6 +296,16 @@ func (h *HealthChecker) handleDeepHealth(w http.ResponseWriter, r *http.Request)
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+// probeWAL reads the event at offset, the last one the log was given. That the
+// log does not hold it any more is no failure: once every event is finished,
+// retention can remove all but an active segment that holds nothing yet.
+func probeWAL(wal *storage.WAL, offset int64) error {
+	if _, err := wal.ReadEvent(offset); err != nil && !errors.Is(err, storage.ErrEventNotInLog) {
+		return err
+	}
+	return nil
+}
+
 // checkWALReadable tests if we can read from the WAL without mutating it.
 func (h *HealthChecker) checkWALReadable() (bool, string) {
 	if h.PartitionMgr == nil {
@@ -325,7 +337,7 @@ func (h *HealthChecker) checkWALReadable() (bool, string) {
 		return true, "empty WAL is readable"
 	}
 
-	if _, err := p.Wal.ReadEvent(hwm); err != nil {
+	if err := probeWAL(p.Wal, hwm); err != nil {
 		return false, fmt.Sprintf("WAL read at HWM %d failed: %v", hwm, err)
 	}
 

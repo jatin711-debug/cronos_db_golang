@@ -23,9 +23,9 @@ func storedEpoch(t *testing.T, path string) leadershipRecord {
 }
 
 // Leadership reconciliation calls PromoteToLeader with the unchanged epoch on
-// every tick while holding the manager lock. Re-writing (and fsyncing) the
-// epoch file each time stalled every publish on the node, so an unchanged
-// epoch must not touch the disk.
+// every tick, and publishes to the partition wait for it. Re-writing (and
+// fsyncing) the epoch file each time stalled them, so an unchanged epoch must
+// not touch the disk.
 func TestPersistEpochSkipsUnchangedEpoch(t *testing.T) {
 	p := &Partition{DataDir: t.TempDir()}
 	epochFile := filepath.Join(p.DataDir, "epoch.json")

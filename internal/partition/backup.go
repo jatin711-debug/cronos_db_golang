@@ -50,12 +50,7 @@ import (
 func (pm *PartitionManager) Backup(dest string) error {
 	// The manager lock is not held while files are copied: a writer waiting
 	// for it would block every publish behind the backup.
-	pm.mu.RLock()
-	partitions := make([]*Partition, 0, len(pm.partitions))
-	for _, p := range pm.partitions {
-		partitions = append(partitions, p)
-	}
-	pm.mu.RUnlock()
+	partitions := pm.settledPartitions()
 	sort.Slice(partitions, func(i, j int) bool { return partitions[i].ID < partitions[j].ID })
 	// A partition can be released, or stopped for shutdown, while this runs, and
 	// closing a store that is being copied panics. Hold the stores of each

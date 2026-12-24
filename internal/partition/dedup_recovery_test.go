@@ -1,12 +1,14 @@
 package partition
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/jatin711-debug/cronos_db_golang/internal/dedup"
+	"github.com/jatin711-debug/cronos_db_golang/internal/storage"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 )
 
@@ -187,5 +189,102 @@ func TestRecoverDedupFromWAL(t *testing.T) {
 		if !dup {
 			t.Fatalf("message %q not recovered as duplicate", id)
 		}
+	}
+}
+
+// Retention on a standalone log removes finished segments behind ones that are
+// not finished too, so the event a dedup checkpoint names can be gone
+// while the log still spans its offset. That refused every later start. The
+// checkpoint does not count then: the retained log is read from its start.
+func TestDedupRecoveryAfterItsCheckpointWasPruned(t *testing.T) {
+	cfg := &types.Config{DataDir: t.TempDir(), PartitionCount: 1, SegmentSizeBytes: 1024, IndexInterval: 1, FsyncMode: "batch", FlushIntervalMS: 1000, TickMS: 100, WheelSize: 60, DedupTTLHours: 24, BloomCapacity: 1000}
+	start := func() (*PartitionManager, *Partition) {
+		t.Helper()
+		pm := NewPartitionManager("node", cfg)
+		t.Cleanup(func() { _ = pm.StopAllPartitions() })
+		if err := pm.CreatePartition(0, "a"); err != nil {
+			t.Fatal(err)
+		}
+		if err := pm.StartPartition(0); err != nil {
+			t.Fatal(err)
+		}
+		p, err := pm.GetInternalPartition(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pm, p
+	}
+	stop := func(pm *PartitionManager) {
+		t.Helper()
+		if err := pm.StopAllPartitions(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkpoint := func(p *Partition) int64 {
+		t.Helper()
+		point, err := p.DedupStore.LoadRecoveryPoint()
+		if err != nil || point == nil {
+			t.Fatalf("dedup checkpoint: %+v, %v", point, err)
+		}
+		return point.Offset
+	}
+	past, future := time.Now().Add(-time.Minute), time.Now().Add(time.Hour)
+
+	pm, p := start()
+	if err := p.ConsumerGroup.CreateGroup("g", "a", []int32{0}); err != nil {
+		t.Fatal(err)
+	}
+	// One event fills a segment. The first one is not due, and stays.
+	waiting := appendMaintenanceEvent(t, p, "waiting", "a", future, 2048)
+	done := appendMaintenanceEvent(t, p, "done", "a", past, 2048)
+	stop(pm)
+
+	pm, p = start()
+	if at := checkpoint(p); at != done.Offset {
+		t.Fatalf("checkpoint at offset %d, want %d", at, done.Offset)
+	}
+	later := appendMaintenanceEvent(t, p, "later", "a", future, 2048)
+	if err := p.ConsumerGroup.CommitDelivery("g", 0, []*types.Event{done}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := p.PruneWAL(context.Background(), storage.PruneOptions{AllCompleted: true}); err != nil || n != 1 {
+		t.Fatalf("pruned %d segments, want the one of the checkpoint: %v", n, err)
+	}
+	// The scan has to find the claims again, not take them from the store.
+	for _, e := range []*types.Event{waiting, later} {
+		if err := p.DedupStore.RollbackBatch([]string{dedup.EventKey(e)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop(pm)
+
+	_, p = start()
+	for _, e := range []*types.Event{waiting, later} {
+		stored, exists, err := p.DedupStore.GetOffset(dedup.EventKey(e))
+		if err != nil || !exists || stored != dedup.AppendedAt(e.Offset) {
+			t.Fatalf("claim of %s after a full scan: %d %v %v", e.MessageId, stored, exists, err)
+		}
+	}
+	if at := checkpoint(p); at != later.Offset {
+		t.Fatalf("checkpoint at offset %d, want %d", at, later.Offset)
+	}
+}
+
+// A checkpoint whose event the log should hold, and does not give back, is
+// damage or an I/O error, and still refuses the start.
+func TestDedupRecoveryKeepsReadErrorsOfItsCheckpoint(t *testing.T) {
+	pm := maintenanceManager(t, false)
+	p, _ := pm.GetInternalPartition(0)
+	appendMaintenanceEvent(t, p, "only", "a", time.Now(), 32)
+	if err := pm.recoverDedupFromWAL(p); err != nil {
+		t.Fatal(err)
+	}
+	// Close the segment under the log, so that it covers the offset and
+	// cannot read it.
+	if err := p.Wal.GetActiveSegment().Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := pm.recoverDedupFromWAL(p); err == nil || errors.Is(err, storage.ErrEventNotInLog) {
+		t.Fatalf("recovery over an unreadable checkpoint: %v", err)
 	}
 }
