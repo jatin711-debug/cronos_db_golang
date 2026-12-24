@@ -160,7 +160,7 @@ func (m *Manager) forgetRemoved(group voterLister, known map[string]bool) {
 			continue
 		}
 		node, err := membership.GetNode(id)
-		if err == nil && node != nil && node.State != NodeStateDead {
+		if err == nil && node != nil && node.State != NodeStateDead && node.State != NodeStateLeft {
 			continue // it came back, or its failure is not certain yet
 		}
 		m.forgetNode(id)

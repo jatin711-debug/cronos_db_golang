@@ -178,7 +178,7 @@ func TestVoters_ARemovedNodeIsForgottenWithoutHearingOfTheRemoval(t *testing.T) 
 	f.membership.nodes["b"].State = NodeStateSuspect
 	step("b is not heard from for a moment", "a", "b", "d")
 	f.membership.nodes["b"].State = NodeStateDead
-	step("b stopped", "a", "d")
+	step("b failed", "a", "d")
 
 	// c is started again: it is heard of and added like a new node.
 	f.membership.nodes["c"] = &Node{ID: "c", Address: "c", State: NodeStateAlive}
@@ -187,9 +187,15 @@ func TestVoters_ARemovedNodeIsForgottenWithoutHearingOfTheRemoval(t *testing.T) 
 	f.membership.nodes["c"].State = NodeStateDead
 	step("c is a voter that failed", "a", "c", "d")
 
+	// One that says that it leaves stays a member until it is removed.
+	f.membership.nodes["c"].State = NodeStateLeft
+	step("c was stopped", "a", "c", "d")
+	delete(group.voters, "c")
+	step("c was removed after it was stopped", "a", "d")
+
 	// A node that was itself taken out keeps what it knows.
 	group.voters = map[string]string{"d": "d"}
-	step("a itself is no voter", "a", "c", "d")
+	step("a itself is no voter", "a", "d")
 }
 
 // The same with nodes that run: one is not told of the removal.
