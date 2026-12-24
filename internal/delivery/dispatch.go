@@ -9,7 +9,6 @@ import (
 	"math"
 	"slices"
 	"strconv"
-	"sync"
 	"time"
 )
 
@@ -83,12 +82,15 @@ func (d *Dispatcher) DispatchGroup(group string, events []*types.Event) error {
 	return err
 }
 
-// dispatchGroupBatch assigns events to subscribers and sends them. dispatched
-// counts events handed to a subscriber; blocked reports that an eligible event
-// was held back by flow control or a failed send. On the push path (onlyGroup
-// empty) held-back events are queued for redrive; a redrive caller keeps its
-// own position and retries instead.
+// dispatchGroupBatch assigns events to subscribers and queues them for their
+// streams; it does not wait for a stream. dispatched counts events handed to a
+// subscriber; blocked reports that an eligible event was held back by flow
+// control. On the push path (onlyGroup empty) held-back events are queued for
+// redrive; a redrive caller keeps its own position and retries instead. Events
+// whose send fails later are queued for redrive in either case.
 func (d *Dispatcher) dispatchGroupBatch(partitionID int32, events []*types.Event, onlyGroup string) (dispatched int, blocked bool, err error) {
+	d.hooks.RLock()
+	defer d.hooks.RUnlock()
 	if d.closed.Load() {
 		return 0, false, nil
 	}
@@ -97,12 +99,7 @@ func (d *Dispatcher) dispatchGroupBatch(partitionID int32, events []*types.Event
 		defer unlock()
 	}
 	d.dispatchMu.Lock()
-	dispatchLocked := true
-	defer func() {
-		if dispatchLocked {
-			d.dispatchMu.Unlock()
-		}
-	}()
+	defer d.dispatchMu.Unlock()
 	start := time.Now()
 	defer func() {
 		metrics.ObserveDispatch(strconv.FormatInt(int64(partitionID), 10), time.Since(start))
@@ -187,6 +184,7 @@ func (d *Dispatcher) dispatchGroupBatch(partitionID int32, events []*types.Event
 			}
 			continue
 		}
+		size := retainedEventBytes(event)
 		for groupID, groupSubs := range consumerGroupSubs {
 			if onlyGroup != "" && groupID != onlyGroup {
 				continue
@@ -221,12 +219,17 @@ func (d *Dispatcher) dispatchGroupBatch(partitionID int32, events []*types.Event
 			start := localCursors[groupID] % numSubs
 			localCursors[groupID] = start + 1
 
-			selectedSub := d.pickSubscriber(groupSubs, start)
+			selectedSub, full := d.pickSubscriber(groupSubs, start, size)
 			if selectedSub == nil {
-				// No subscriber in this group currently has credits. The event is
-				// not delivered on this pass; it remains durable in the WAL and is
-				// re-driven from there once the group has credits again.
-				metrics.IncDispatcherBackpressureSkip(strconv.FormatInt(int64(partitionID), 10), "no_credits", 1)
+				// No subscriber in this group currently has credits, or those
+				// that have are behind with reading. The event is not delivered
+				// on this pass; it remains durable in the WAL and is re-driven
+				// from there once the group has room again.
+				reason := "no_credits"
+				if full {
+					reason = "slow_stream"
+				}
+				metrics.IncDispatcherBackpressureSkip(strconv.FormatInt(int64(partitionID), 10), reason, 1)
 				holdBack(groupID, event)
 				continue
 			}
@@ -244,13 +247,6 @@ func (d *Dispatcher) dispatchGroupBatch(partitionID int32, events []*types.Event
 	// so the next batch continues round-robin from where this one left off.
 	d.advanceGroupCursors(localCursors, numSubsByGroup)
 
-	type pendingSend struct {
-		sub         *Subscription
-		delivery    *DeliveryMessage
-		batchEvents []*types.Event
-	}
-	toSend := make([]pendingSend, 0, len(batchesBySub))
-
 	var dispatchErr error
 	for sub, batchEvents := range batchesBySub {
 		if len(batchEvents) == 0 {
@@ -265,9 +261,7 @@ func (d *Dispatcher) dispatchGroupBatch(partitionID int32, events []*types.Event
 		// of the batch was refused, its redeliveries' too, and the
 		// subscription's credits stayed taken for good.
 		sortByOffset(batchEvents)
-		delivery := deliveryMessagePool.Get().(*DeliveryMessage)
-		delivery.Event = nil
-		delivery.Batch = batchEvents
+		delivery := &DeliveryMessage{Batch: batchEvents}
 		if len(batchEvents) == 1 {
 			// Singleton batches are common; expose the event directly so
 			// single-event consumers see it in Delivery.Event.
@@ -278,100 +272,39 @@ func (d *Dispatcher) dispatchGroupBatch(partitionID int32, events []*types.Event
 		delivery.Attempt = 1
 		delivery.AckTimeout = int32(d.config.DefaultAckTimeout / time.Millisecond)
 
-		if !d.tryReserveInFlight(1) {
+		size := int64(0) // the room taken in the sender while assigning
+		for _, event := range batchEvents {
+			size += retainedEventBytes(event)
+		}
+
+		notSent := func() {
 			d.releasePending(sub.ConsumerGroup, batchEvents)
-			putDeliveryMessage(delivery)
-			// Credits were consumed per event while assigning.
+			// Credits and room were taken per event while assigning.
 			d.releaseCredits(sub, int32(len(batchEvents)))
-			metrics.IncDispatcherBackpressureSkip(strconv.FormatInt(int64(partitionID), 10), "in_flight_cap", len(batchEvents))
+			sub.out.release(size)
 			holdBack(sub.ConsumerGroup, batchEvents...)
+		}
+		if !d.tryReserveInFlight(1) {
+			metrics.IncDispatcherBackpressureSkip(strconv.FormatInt(int64(partitionID), 10), "in_flight_cap", len(batchEvents))
+			notSent()
 			dispatchErr = fmt.Errorf("in-flight limit exceeded")
 			continue
 		}
-
-		if !d.trackDeliveryIfSubscribed(delivery, sub, int32(len(batchEvents))) {
+		active := d.trackDeliveryIfSubscribed(delivery, sub, int32(len(batchEvents)), size)
+		if active == nil {
 			if err := d.decInFlight(1); err != nil {
 				log.Printf("[DISPATCHER] in-flight underflow: %v", err)
 			}
-			d.releasePending(sub.ConsumerGroup, batchEvents)
-			d.releaseCredits(sub, int32(len(batchEvents)))
-			putDeliveryMessage(delivery)
-			holdBack(sub.ConsumerGroup, batchEvents...)
+			notSent()
 			continue
 		}
-
-		toSend = append(toSend, pendingSend{
-			sub:         sub,
-			delivery:    delivery,
-			batchEvents: batchEvents,
-		})
-	}
-
-	// Release dispatchMu before performing potentially blocking Stream.Send
-	// network I/O so one slow subscriber does not block other groups/partitions.
-	d.dispatchMu.Unlock()
-	dispatchLocked = false
-
-	for _, item := range toSend {
-		sub := item.sub
-		delivery := item.delivery
-		batchEvents := item.batchEvents
-
-		if err := sub.Stream.Send(delivery); err != nil {
-			shard := d.getShard(sub.ID)
-			shard.mu.Lock()
-			trackedActive, tracked := shard.activeDeliveries[delivery.DeliveryID]
-			if tracked {
-				delete(shard.activeDeliveries, delivery.DeliveryID)
-				shard.expiry.remove(delivery.DeliveryID)
-			}
-			shard.mu.Unlock()
-			if !tracked {
-				// Timeout/Unsubscribe/Ack already took ownership of this delivery.
-				continue
-			}
-			d.releasePending(sub.ConsumerGroup, batchEvents)
-			holdBack(sub.ConsumerGroup, batchEvents...)
-			if err := d.decInFlight(1); err != nil {
-				log.Printf("[DISPATCHER] in-flight underflow: %v", err)
-			}
-			d.releaseCredits(sub, trackedActive.CreditsConsumed)
-			putDeliveryMessage(delivery)
-			if sub.circuitBreaker != nil {
-				sub.circuitBreaker.RecordFailure(
-					d.config.CircuitBreakerFailureThreshold,
-					d.config.CircuitBreakerMinAttempts,
-					d.config.CircuitBreakerOpenDurationMs,
-				)
-			}
-			log.Printf("[DISPATCHER] Failed to send batch to %s: %v", sub.ID, err)
-			continue
-		}
-
-		if sub.circuitBreaker != nil {
-			sub.circuitBreaker.RecordSuccess()
-		}
-		metrics.AddEventsDelivered(partitionID, len(batchEvents), false)
-		sent := time.Now()
-		for _, event := range batchEvents {
-			metrics.ObserveDeliveryLateness(partitionID, event.ScheduleTs, sent)
-		}
+		// Queued under dispatchMu: a subscription's deliveries go out in the
+		// order they were dispatched.
+		d.queueSend(active)
 		dispatched += len(batchEvents)
 	}
 
 	return dispatched, blocked, dispatchErr
-}
-
-// deliveryMessagePool pools DeliveryMessage structs to eliminate per-dispatch allocations.
-var deliveryMessagePool = sync.Pool{
-	New: func() interface{} {
-		return &DeliveryMessage{}
-	},
-}
-
-func putDeliveryMessage(m *DeliveryMessage) {
-	*m = DeliveryMessage{}
-	deliveryMessagePool.Put(m)
 }
 
 // maxDeliveryIDBuf is the on-stack buffer size used to build delivery IDs

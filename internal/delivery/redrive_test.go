@@ -49,6 +49,7 @@ func TestDispatcher_HeldBackEventsAreQueuedForRedrive(t *testing.T) {
 	if err := d.DispatchBatch(testEvents(0, 4)); err != nil {
 		t.Fatal(err)
 	}
+	settle(t, d)
 	if got := len(stream.lastMsg.Batch); got != 2 {
 		t.Fatalf("delivered %d events with 2 credits", got)
 	}
@@ -89,6 +90,7 @@ func TestDispatcher_RedriveGroupFollowsCredits(t *testing.T) {
 
 	events := testEvents(0, 2)
 	dispatched, blocked := d.RedriveGroup(sub.ConsumerGroup, events)
+	settle(t, d)
 	if dispatched != 2 || !blocked {
 		t.Fatalf("first offer: dispatched=%d blocked=%v, want 2 and blocked", dispatched, blocked)
 	}
@@ -100,6 +102,7 @@ func TestDispatcher_RedriveGroupFollowsCredits(t *testing.T) {
 	if dispatched, blocked := d.RedriveGroup(sub.ConsumerGroup, events); dispatched != 0 || !blocked {
 		t.Fatalf("re-offer while in flight: dispatched=%d blocked=%v, want 0 and blocked", dispatched, blocked)
 	}
+	settle(t, d)
 
 	mu.Lock()
 	completed[0], completed[1] = true, true
@@ -110,6 +113,7 @@ func TestDispatcher_RedriveGroupFollowsCredits(t *testing.T) {
 	expectWake(t, cursor, true)
 
 	dispatched, blocked = d.RedriveGroup(sub.ConsumerGroup, events)
+	settle(t, d)
 	if dispatched != 1 || blocked {
 		t.Fatalf("after ack: dispatched=%d blocked=%v, want the one remaining event and not blocked", dispatched, blocked)
 	}
@@ -135,6 +139,7 @@ func TestDispatcher_UnsubscribeQueuesAbandonedDeliveries(t *testing.T) {
 	if err := d.DispatchBatch(testEvents(5, 9)); err != nil {
 		t.Fatal(err)
 	}
+	settle(t, d)
 	if _, _, ok := takeSpan(cursor); ok {
 		t.Fatal("nothing was held back yet")
 	}
@@ -187,6 +192,7 @@ func TestDispatcher_DeadLetteredEventsAreReportedFinal(t *testing.T) {
 	if err := d.DispatchBatch(events); err != nil {
 		t.Fatal(err)
 	}
+	settle(t, d)
 	if err := d.HandleAck(stream.lastMsg.DeliveryID, false, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -202,6 +208,7 @@ func TestDispatcher_DeadLetteredEventsAreReportedFinal(t *testing.T) {
 	if dispatched, _ := d.RedriveGroup(sub.ConsumerGroup, events); dispatched != 0 {
 		t.Fatal("a dead-lettered event was handed out again")
 	}
+	settle(t, d)
 	if stream.SendCount() != sends {
 		t.Fatal("a dead-lettered event was sent again")
 	}

@@ -133,8 +133,11 @@ type Partition struct {
 	feed *changeFeed
 	// replQuorum is ReplLeader for readers that do not hold the manager lock.
 	replQuorum atomic.Pointer[replication.Leader]
-	// lifecycleMu gates eligibility through stream sends against durable mutations.
+	// lifecycleMu gates the look at an event before it is sent against durable
+	// mutations. It is not held while a stream is written to: replaySends and
+	// the dispatcher say which events are on their way.
 	lifecycleMu sync.RWMutex
+	replaySends replaySends
 	// lifecycleIdx is set once, when the partition opens in lifecycle mode or
 	// a follower switches to it (EnableReplicatedLifecycle), and never unset.
 	lifecycleIdx    atomic.Pointer[lifecycle.Index]

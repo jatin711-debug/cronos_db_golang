@@ -324,7 +324,8 @@ func SetDeliveryMetrics(partitionID string, activeDeliveries int64, creditsInUse
 }
 
 // IncDispatcherBackpressureSkip records a delivery skipped due to backpressure.
-// reason is a low-cardinality label such as "no_credits" or "in_flight_cap".
+// reason is a low-cardinality label such as "no_credits", "slow_stream" or
+// "in_flight_cap".
 func IncDispatcherBackpressureSkip(partitionID, reason string, n int) {
 	if n <= 0 {
 		n = 1

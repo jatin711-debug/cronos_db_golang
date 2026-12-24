@@ -361,7 +361,7 @@ func TestLifecycleDeliveryGateExcludesConcurrentCancellation(t *testing.T) {
 	if err := p.Dispatcher.DispatchBatch([]*types.Event{e}); err != nil {
 		t.Fatal(err)
 	}
-	if len(stream.got()) != 0 {
+	if p.Dispatcher.Delivering(e.Offset) || len(stream.got()) != 0 {
 		t.Fatal("stale queued event was delivered")
 	}
 }
