@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 )
 
 // TruncateAfterOffset removes all records with offset > keepThroughOffset from
@@ -356,12 +358,7 @@ func dataFollows(r io.Reader) (bool, error) {
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return false, err
 	}
-	for _, b := range window[:n] {
-		if b != 0 {
-			return true, nil
-		}
-	}
-	return false, nil
+	return !allZero(window[:n]), nil
 }
 
 // tornRecord reports whether an encrypted record that does not decrypt is what
@@ -399,6 +396,67 @@ func (s *Segment) tornRecord(record []byte, afterValid bool, rest io.Reader) (bo
 		}
 	}
 	return true, nil
+}
+
+// unfinishedSegmentFound says what CheckLog found in an unfinishedSegment.
+const unfinishedSegmentFound = "a segment file that was being created and has no header yet"
+
+// unfinishedSegment reports whether the last segment file of a log, filename,
+// is what a crash left of one that was being created. before are the segments
+// that come before it.
+//
+// Versions before 1.0 gave the file its name before its header was on disk
+// (see writeUnpublishedSegment). Such a file is empty or holds nothing but
+// zeros, no index points into it, and the segment before it is complete and
+// ends where this one was to begin: that one is synced before a new one is
+// made. All of it has to hold. A file that lacks a header and any of the rest
+// may have held records, and is opened like any other, which fails.
+func unfinishedSegment(dataDir, filename string, before []*Segment) (bool, error) {
+	firstOffset, err := parseSegmentOffset(filename)
+	if err != nil {
+		return false, nil
+	}
+	if len(before) > 0 {
+		previous := before[len(before)-1]
+		if previous.invalidTail || previous.GetLastOffset()+1 != firstOffset {
+			return false, nil
+		}
+	}
+	index, err := os.Stat(filepath.Join(dataDir, "index", fmt.Sprintf("%020d.index", firstOffset)))
+	if err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("stat index of segment %s: %w", filename, err)
+	}
+	if err == nil && index.Size() > 0 {
+		return false, nil
+	}
+	file, err := os.Open(filepath.Join(dataDir, "segments", filename))
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	// A segment with a header is told apart by its first bytes.
+	chunk := make([]byte, 1<<20)
+	for size := 64; ; size = len(chunk) {
+		n, err := io.ReadFull(file, chunk[:size])
+		if !allZero(chunk[:n]) {
+			return false, nil
+		}
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return true, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("read segment %s: %w", filename, err)
+		}
+	}
+}
+
+func allZero(data []byte) bool {
+	for _, b := range data {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // InvalidTail reports whether the bytes after the segment's last valid record

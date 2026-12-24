@@ -16,9 +16,12 @@ end, as described below.
 For a newly rotated segment, the header of its successor records the closed
 segment's first and last offsets and logical byte end. The successor header's
 existing CRC covers these fields. The predecessor is flushed and synced before
-the successor header is created and synced; its directory entry is synced on
-platforms that support directory fsync. A failure while publishing the header
-fences the WAL if publication is uncertain. Version 2 uses the same header
+the successor is created. The successor is written as `<offset>.log.tmp`, with
+its header and preallocated space, synced, and only then renamed to
+`<offset>.log`; the directory is synced on platforms that support directory
+fsync. A failure before the rename leaves the log as it was, and the next
+append tries again. A failure after it fences the WAL, because publication is
+uncertain. Version 2 uses the same header
 size and places the boundary in bytes previously reserved by version 1.
 The layout is `BND1` at bytes 32–35, followed by three big-endian 64-bit
 values at bytes 36–59: predecessor first offset, last offset, and logical byte
@@ -57,6 +60,16 @@ from its middle. Rebuild a replica left like that from its leader. Repair writes
 tail before updating the successor's header. A torn header update fails the
 header CRC and requires recovery from a healthy replica or backup.
 
+A `.log.tmp` file is what a crash during the creation of a segment leaves.
+Opening the log removes it. Versions before 1.0 gave the file its final name
+before its header was on disk, and such a crash could leave a last segment that
+is empty or all zeros; startup and `check-log` then failed on its header. It is
+now taken for a segment that was never finished if the whole file is empty or
+zero, no index entry points into it, and the segment before it is intact and
+ends at the offset before the one in the file's name. Startup removes it with a
+warning; `check-log` reports it as an interrupted write. A last segment without
+a header that lacks any of these still fails closed.
+
 ## Clean-start requirement and limits
 
 From v0.9.0 the server reads and writes only version-2 WAL segments. It
@@ -68,7 +81,8 @@ their data might be needed. Do not restore a version-1 backup into a version-2
 cluster.
 
 The currently active segment has no closed boundary; a zeroed active tail can
-still resemble an interrupted write. Removing a successor (including by
+still resemble an interrupted write, and an active segment zeroed as a whole,
+its header included, one that was being created. Removing a successor (including by
 retention) also removes the evidence it contains, and deletion of whole files,
 simultaneous loss of data and its evidence, maliciously recomputed checksums,
 and continuous detection while a node is running are outside this mechanism.

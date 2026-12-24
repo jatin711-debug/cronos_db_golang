@@ -99,6 +99,57 @@ func NewSegmentWithSize(dataDir string, firstOffset int64, isActive bool, cipher
 	return newSegmentWithBoundary(dataDir, firstOffset, isActive, cipher, segmentSize, nil)
 }
 
+// unpublishedSuffix ends the name of a segment file whose header is not known to
+// be on disk yet. Nothing that looks for segments takes such a name for one.
+const unpublishedSuffix = ".tmp"
+
+// writeUnpublishedSegment writes a file with nothing but a segment header, and
+// space for records, and syncs it. It returns the file's name, which is the one
+// it is to have with unpublishedSuffix.
+//
+// A segment file used to get its own name first, and its header after its space
+// was reserved. A crash in between, or a disk that was full by then, left a file
+// without a header at the end of the log, and the partition did not start
+// again: a segment without a readable header is damaged.
+func writeUnpublishedSegment(filePath string, header []byte, preallocSize int64) (unpublished string, err error) {
+	unpublished = filePath + unpublishedSuffix
+	file, err := os.OpenFile(unpublished, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		return "", fmt.Errorf("create segment file: %w", err)
+	}
+	defer func() {
+		// Closed before it is renamed, which Windows insists on.
+		if closeErr := file.Close(); err == nil && closeErr != nil {
+			err = fmt.Errorf("close new segment file: %w", closeErr)
+		}
+		if err != nil {
+			_ = os.Remove(unpublished)
+		}
+	}()
+	// Pre-allocate segment file for zero-allocation writes.
+	if err := preallocateFile(file, preallocSize); err != nil {
+		// Pre-allocation is optional — log warning but continue
+		log.Printf("[SEGMENT] Pre-allocation failed for %s: %v (continuing without pre-allocation)", filepath.Base(filePath), err)
+	}
+	if _, err := file.WriteAt(header, 0); err != nil {
+		return "", fmt.Errorf("write header: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		return "", fmt.Errorf("sync header: %w", err)
+	}
+	return unpublished, nil
+}
+
+// publicationError reports a failure after a segment file may have got its
+// name. When it follows a segment that is still being written to, the log
+// cannot go on: the new file records where that one ends (errBoundaryPublication).
+func publicationError(predecessor *segmentBoundary, what string, err error) error {
+	if predecessor != nil {
+		return fmt.Errorf("%w: %s: %v", errBoundaryPublication, what, err)
+	}
+	return fmt.Errorf("%s: %w", what, err)
+}
+
 func newSegmentWithBoundary(dataDir string, firstOffset int64, isActive bool, cipher *SegmentCipher, segmentSize int64, predecessor *segmentBoundary) (*Segment, error) {
 	filename := fmt.Sprintf("%020d.log", firstOffset)
 	filePath := filepath.Join(dataDir, "segments", filename)
@@ -108,90 +159,67 @@ func newSegmentWithBoundary(dataDir string, firstOffset int64, isActive bool, ci
 	if err := os.MkdirAll(segmentsDir, 0755); err != nil {
 		return nil, fmt.Errorf("create segments dir: %w", err)
 	}
-
-	// Open or create segment file. We intentionally avoid os.O_APPEND; on Windows
-	// O_APPEND can cause SetEndOfFile to return ERROR_ACCESS_DENIED during
-	// pre-allocation, and the code already writes sequentially at the current offset.
-	flags := os.O_RDWR | os.O_CREATE
-	if predecessor != nil {
-		flags |= os.O_EXCL
-	}
-	file, err := os.OpenFile(filePath, flags, 0644)
-	if err != nil {
-		return nil, fmt.Errorf("open segment file: %w", err)
+	if _, err := os.Lstat(filePath); err == nil {
+		return nil, fmt.Errorf("create segment file %s: %w", filename, os.ErrExist)
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("create segment file: %w", err)
 	}
 
-	// Determine whether the file is newly created *before* extending it.
-	stat, err := file.Stat()
-	if err != nil {
-		file.Close()
-		if predecessor != nil {
-			return nil, fmt.Errorf("%w: stat file: %v", errBoundaryPublication, err)
-		}
-		return nil, fmt.Errorf("stat file: %w", err)
-	}
-	isNewFile := stat.Size() == 0
-
-	// Pre-allocate segment file for zero-allocation writes.
 	preallocSize := segmentSize
 	if preallocSize <= 0 {
 		preallocSize = defaultSegmentPreallocSize
 	}
-	if err := preallocateFile(file, preallocSize); err != nil {
-		// Pre-allocation is optional — log warning but continue
-		log.Printf("[SEGMENT] Pre-allocation failed for %s: %v (continuing without pre-allocation)", filename, err)
-	}
-
-	// Get file stats after pre-allocation
-	stat, err = file.Stat()
-	if err != nil {
-		file.Close()
-		if predecessor != nil {
-			return nil, fmt.Errorf("%w: stat preallocated file: %v", errBoundaryPublication, err)
-		}
-		return nil, fmt.Errorf("stat file after preallocate: %w", err)
-	}
-
 	createdTS := time.Now().UnixMilli()
-	dataEnd := stat.Size()
-
-	// For newly created files, write the header directly to the file before any
-	// mmap or buffered writer is set up. This guarantees the header is at offset 0
-	// and leaves the file position at the end of the header for subsequent writes.
-	if isNewFile {
-		if _, err := file.Write(buildSegmentHeaderWithBoundary(firstOffset, createdTS, predecessor)); err != nil {
-			file.Close()
-			if predecessor != nil {
-				return nil, fmt.Errorf("%w: write header: %v", errBoundaryPublication, err)
-			}
-			return nil, fmt.Errorf("write header: %w", err)
-		}
-		if err := file.Sync(); err != nil {
-			file.Close()
-			if predecessor != nil {
-				return nil, fmt.Errorf("%w: sync header: %v", errBoundaryPublication, err)
-			}
-			return nil, fmt.Errorf("sync header: %w", err)
-		}
-		if err := SyncDirectory(segmentsDir); err != nil {
-			file.Close()
-			if predecessor != nil {
-				return nil, fmt.Errorf("%w: sync segment directory: %v", errBoundaryPublication, err)
-			}
-			return nil, fmt.Errorf("sync segment directory: %w", err)
-		}
-		dataEnd = 64
+	unpublished, err := writeUnpublishedSegment(filePath, buildSegmentHeaderWithBoundary(firstOffset, createdTS, predecessor), preallocSize)
+	if err != nil {
+		return nil, err
 	}
 
-	// Create index
+	// Create the index. The segment holds nothing yet: an index that is there
+	// already belongs to a segment of that name that was deleted.
+	indexFilename := fmt.Sprintf("%020d.index", firstOffset)
+	if err := os.Remove(filepath.Join(dataDir, "index", indexFilename)); err != nil && !os.IsNotExist(err) {
+		_ = os.Remove(unpublished)
+		return nil, fmt.Errorf("remove index of a deleted segment: %w", err)
+	}
 	index, err := NewIndex(dataDir, firstOffset)
 	if err != nil {
-		file.Close()
-		if predecessor != nil {
-			return nil, fmt.Errorf("%w: open index: %v", errBoundaryPublication, err)
-		}
+		_ = os.Remove(unpublished)
 		return nil, fmt.Errorf("create index: %w", err)
 	}
+
+	if err := os.Rename(unpublished, filePath); err != nil {
+		_ = index.Close()
+		_ = os.Remove(unpublished)
+		if _, statErr := os.Lstat(filePath); os.IsNotExist(statErr) {
+			return nil, fmt.Errorf("publish segment file: %w", err)
+		}
+		return nil, publicationError(predecessor, "publish segment file", err)
+	}
+	if err := SyncDirectory(segmentsDir); err != nil {
+		_ = index.Close()
+		return nil, publicationError(predecessor, "sync segment directory", err)
+	}
+
+	// We intentionally avoid os.O_APPEND; on Windows O_APPEND can cause
+	// SetEndOfFile to return ERROR_ACCESS_DENIED when the segment grows, and the
+	// code already writes sequentially at the current offset, which begins
+	// after the header.
+	file, err := os.OpenFile(filePath, os.O_RDWR, 0644)
+	if err != nil {
+		_ = index.Close()
+		return nil, publicationError(predecessor, "open segment file", err)
+	}
+	stat, err := file.Stat()
+	if err == nil {
+		_, err = file.Seek(64, io.SeekStart)
+	}
+	if err != nil {
+		_ = index.Close()
+		file.Close()
+		return nil, publicationError(predecessor, "stat segment file", err)
+	}
+	dataEnd := int64(64)
 
 	// Mmap the file for zero-copy reads and writes. Encrypted segments use the
 	// buffered writer path instead because records are transformed before being
@@ -214,7 +242,7 @@ func newSegmentWithBoundary(dataDir string, firstOffset int64, isActive bool, ci
 		createdTS:       createdTS,
 		dataDir:         dataDir,
 		filename:        filename,
-		indexFilename:   fmt.Sprintf("%020d.index", firstOffset),
+		indexFilename:   indexFilename,
 		nextIndexOffset: 0,
 		indexEntries:    0,
 		index:           index,

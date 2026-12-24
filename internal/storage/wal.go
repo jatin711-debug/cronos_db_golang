@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -311,29 +312,33 @@ func (w *WAL) loadSegments() error {
 		return nil
 	}
 
-	entries, err := os.ReadDir(segmentsDir)
+	segmentFiles, unpublished, err := listSegmentFiles(segmentsDir)
 	if err != nil {
-		return fmt.Errorf("read segments dir: %w", err)
+		return err
 	}
-
-	segmentFiles := make([]string, 0)
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		if filepath.Ext(entry.Name()) == ".log" {
-			segmentFiles = append(segmentFiles, entry.Name())
+	// Files that never became segments: a crash came before they got their name.
+	for _, filename := range unpublished {
+		if err := os.Remove(filepath.Join(segmentsDir, filename)); err != nil {
+			log.Printf("[WAL-%d] Could not remove %s, which was to become a segment: %v", w.partitionID, filename, err)
 		}
 	}
-
-	// Sort by offset
-	sort.Strings(segmentFiles)
 
 	// Opening a segment reads every record in it, one at a time, and checks
 	// its CRC (Segment.scan); where they stop reading is judged below. They
 	// used to be read once more here, the whole segment into memory at once,
 	// which took as much memory as the largest segment to start a node.
-	for _, filename := range segmentFiles {
+	unfinished := ""
+	for i, filename := range segmentFiles {
+		if i == len(segmentFiles)-1 {
+			is, err := unfinishedSegment(w.dataDir, filename, w.segments)
+			if err != nil {
+				return err
+			}
+			if is {
+				unfinished = filename
+				break
+			}
+		}
 		segment, err := OpenSegment(w.dataDir, filename, w.cipher)
 		if err != nil {
 			return fmt.Errorf("open existing segment %s: %w", filename, err)
@@ -345,6 +350,11 @@ func (w *WAL) loadSegments() error {
 	}
 	if err := w.judgeInvalidTails(); err != nil {
 		return err
+	}
+	if unfinished != "" {
+		if err := w.removeUnfinished(unfinished); err != nil {
+			return err
+		}
 	}
 	for i, segment := range w.segments {
 		w.nextOffset.Store(segment.GetLastOffset() + 1)
@@ -368,6 +378,53 @@ func (w *WAL) loadSegments() error {
 		log.Printf("[WAL-%d] Loaded %d segments, nextOffset=%d", w.partitionID, len(w.segments), w.nextOffset.Load())
 	}
 
+	return nil
+}
+
+// listSegmentFiles returns the names of the segment files in a directory in
+// offset order, and those of files that were to become segments and did not
+// (see writeUnpublishedSegment).
+func listSegmentFiles(segmentsDir string) (segments, unpublished []string, err error) {
+	entries, err := os.ReadDir(segmentsDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read segments dir: %w", err)
+	}
+	for _, entry := range entries {
+		switch name := entry.Name(); {
+		case entry.IsDir():
+		case filepath.Ext(name) == ".log":
+			segments = append(segments, name)
+		case strings.HasSuffix(name, ".log"+unpublishedSuffix):
+			unpublished = append(unpublished, name)
+		}
+	}
+	// Sort by offset
+	sort.Strings(segments)
+	return segments, unpublished, nil
+}
+
+// removeUnfinished removes the last segment file of the log, which an earlier
+// version was creating when it stopped (see unfinishedSegment). The log ends
+// before it. When it was the only one, the log is empty and still begins at
+// the offset the file was made for, as after ResetTo.
+func (w *WAL) removeUnfinished(filename string) error {
+	firstOffset, err := parseSegmentOffset(filename)
+	if err != nil {
+		return err
+	}
+	log.Printf("[WAL-%d] WARNING: removing %s: %s, and the log ends before it, at offset %d. This is what a crash of an earlier version leaves behind",
+		w.partitionID, filename, unfinishedSegmentFound, firstOffset-1)
+	segmentsDir := filepath.Join(w.dataDir, "segments")
+	if err := os.Remove(filepath.Join(segmentsDir, filename)); err != nil {
+		return fmt.Errorf("remove unfinished segment: %w", err)
+	}
+	if err := SyncDirectory(segmentsDir); err != nil {
+		return fmt.Errorf("sync segments dir: %w", err)
+	}
+	if len(w.segments) == 0 {
+		w.nextOffset.Store(firstOffset)
+		w.highWatermark = firstOffset - 1
+	}
 	return nil
 }
 
