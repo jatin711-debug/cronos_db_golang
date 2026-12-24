@@ -808,7 +808,15 @@ func (m *Manager) IsLeader() bool {
 	return true
 }
 
-// GetLeader returns the current leader
+// GetLeader returns the node that is the Raft leader, or nil while there is
+// none or this node has not heard of it.
+//
+// The leader is known by its node ID. Its Raft address cannot tell: Raft
+// reports the address the leader's host name resolved to, and members are
+// listed with the name they were configured with. The two only match where
+// nodes are configured with IP addresses; with host names, as in the Helm
+// chart and docker-compose.yml, no member was ever taken for the leader, and
+// schema changes and node removals asked of any other node were refused.
 func (m *Manager) GetLeader() *Node {
 	m.mu.RLock()
 	rn := m.raft
@@ -818,17 +826,15 @@ func (m *Manager) GetLeader() *Node {
 		return nil
 	}
 	if rn != nil {
-		leaderAddr := rn.GetLeader()
-		if leaderAddr == "" {
+		leaderID := rn.LeaderID()
+		if leaderID == "" {
 			return nil
 		}
-		// Find node with this Raft address
-		for _, node := range mem.GetNodes() {
-			if node.RaftAddr == leaderAddr {
-				return node
-			}
+		node, err := mem.GetNode(leaderID)
+		if err != nil {
+			return nil
 		}
-		return nil
+		return node
 	}
 	return mem.GetLocalNode()
 }

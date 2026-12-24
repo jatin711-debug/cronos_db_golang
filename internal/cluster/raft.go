@@ -353,10 +353,18 @@ func (n *RaftNode) IsLeader() bool {
 	return n.raft.State() == raft.Leader
 }
 
-// GetLeader returns the current leader address
+// GetLeader returns the address of the current leader as Raft has it: where
+// the leader's transport says it is, with a host name resolved to an address.
+// It does not name a node; LeaderID does.
 func (n *RaftNode) GetLeader() string {
 	addr, _ := n.raft.LeaderWithID()
 	return string(addr)
+}
+
+// LeaderID returns the node ID of the current leader, "" while there is none.
+func (n *RaftNode) LeaderID() string {
+	_, id := n.raft.LeaderWithID()
+	return string(id)
 }
 
 func parseRaftIntStat(stats map[string]string, key string) int64 {
