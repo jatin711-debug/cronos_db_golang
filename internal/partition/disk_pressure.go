@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jatin711-debug/cronos_db_golang/internal/storage"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/shirou/gopsutil/v3/disk"
@@ -79,12 +80,17 @@ func (dm *DiskMonitor) usage() (float64, error) {
 	return usageStat.UsedPercent / 100.0, nil
 }
 
-// WalDiskSize returns the total size of WAL files in bytes.
+// WalDiskSize returns the total size of WAL files in bytes. The files of a
+// snapshot being served are the log's own under a second name, and do not count
+// again.
 func WalDiskSize(dataDir string) (int64, error) {
 	var total int64
 	err := filepath.Walk(dataDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
+		}
+		if info.IsDir() && info.Name() == storage.ServedSnapshotDir {
+			return filepath.SkipDir
 		}
 		if !info.IsDir() {
 			total += info.Size()

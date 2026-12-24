@@ -144,13 +144,16 @@ func compileStored(s *Schema, source string) error {
 // PrepareNext checks a definition proposed for topic, whose latest version is
 // latest (nil when it has none), under compatibility mode, and returns the
 // version to register: compiled, hashed and numbered after latest. When the
-// definition is latest's, unchanged is set and latest is returned instead.
+// definition and its type are latest's, unchanged is set and latest is returned
+// instead.
 func PrepareNext(latest *Schema, mode CompatibilityMode, topic string, schemaType Type, definition string, descriptor []byte) (next Schema, unchanged bool, err error) {
 	if err := validateSchemaTopic(topic); err != nil {
 		return Schema{}, false, err
 	}
 	hash := HashOf(definition, descriptor)
-	if latest != nil && latest.Hash == hash {
+	// The hash covers the text alone, and one text can be a definition of more
+	// than one type: {"type":"string"} is both JSON Schema and Avro.
+	if latest != nil && latest.Hash == hash && latest.Type == schemaType {
 		return *latest, true, nil // Idempotent
 	}
 	newVersion := 1

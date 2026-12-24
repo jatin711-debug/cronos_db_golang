@@ -592,6 +592,21 @@ two that are left. Production mode refuses to start a node without
 `--cluster-seeds`, because such a node creates a cluster whenever it has no
 state.
 
+Take the node out of the cluster before you give it an empty disk: stop it,
+run `cronos-admin cluster remove-node <node-id>` as below, and start it with
+the new disk. It joins like a new node. A node that comes back empty without
+this still counts towards a Raft majority, but no longer knows what it agreed
+to. If the node that leads the Raft group fails before the empty one has
+received the cluster's metadata, which takes moments while the cluster has a
+leader, the empty one can help elect a node that lacks the last changes: who
+leads which partition, and schemas. Where the node cannot be held back
+between the two steps, as with a StatefulSet that starts the pod again at
+once, replace the disk only while every other node is running and ready, and
+do not restart any of them until the new one is ready. Never start a node with
+an empty disk under its old name while another node is down. Removing one
+partition's directory of a stopped node is not affected; leave `raft/` in
+place.
+
 A node that is lost for good is removed from the cluster by hand
 (since `v0.6.0-rc.4`). Until then it stays a member,
 which is what lets a node come back, and it keeps counting towards what a
@@ -606,7 +621,10 @@ cronos-admin cluster remove-node <node-id> --server <any-node>:<cluster-grpc-por
 
 Any node can be asked; one that does not coordinate the cluster passes the
 request on. A node that is running is refused: it would join again at once.
-`cronos-admin cluster voters` lists the nodes that count. A removed node that
+`cronos-admin cluster voters` lists the nodes that count. Every node that runs
+and is a member should be among them: the node that leads the Raft group adds
+those that are not every two seconds, once it reaches their Raft port, and
+otherwise logs why it cannot. A removed node that
 is started again with its data joins as a member again. In
 `TestLostNodeIsRemoved` one of four nodes is lost and removed, and the
 cluster then loses a second node and carries on with two of three.

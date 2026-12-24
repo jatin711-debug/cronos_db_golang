@@ -4,7 +4,6 @@
 package replication
 
 import (
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -456,30 +455,6 @@ func (l *Leader) GetFollowerOffsets() map[string]int64 {
 		follower.mu.Unlock()
 	}
 	return offsets
-}
-
-// QueryPosition asks the replica at addr where its log for a partition ends.
-//
-// With fenceEpoch above zero the replica first stops accepting leaders of an
-// older epoch (see partition.PartitionManager.FenceLocalReplica).
-func QueryPosition(ctx context.Context, addr string, partitionID int32, fenceEpoch int64, tlsConfig *MTLSConfig) (*types.ReplicationPositionResponse, error) {
-	conn, err := dialReplica(addr, tlsConfig)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	return types.NewReplicationServiceClient(conn).Position(ctx, &types.ReplicationPositionRequest{PartitionId: partitionID, FenceEpoch: fenceEpoch})
-}
-
-// QueryLeaderReport asks the node at addr for the in-sync replicas and the
-// offsets of every partition it leads.
-func QueryLeaderReport(ctx context.Context, addr string, tlsConfig *MTLSConfig) (*types.ReplicationLeaderReportResponse, error) {
-	conn, err := dialReplica(addr, tlsConfig)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	return types.NewReplicationServiceClient(conn).LeaderReport(ctx, &types.ReplicationLeaderReportRequest{})
 }
 
 // dialReplica opens a connection to the replication service of the node at

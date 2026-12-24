@@ -161,7 +161,7 @@ func (m *Manager) snapshotDue(partitionID int32) bool {
 func (m *Manager) pullSnapshot(partitionID int32, leaderAddr string) {
 	m.mu.Lock()
 	pa := m.partitionAccessor
-	if pa == nil {
+	if pa == nil || m.stopped {
 		m.mu.Unlock()
 		return
 	}

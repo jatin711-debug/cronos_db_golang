@@ -4,6 +4,7 @@
 package partition
 
 import (
+	"context"
 	"fmt"
 	"github.com/jatin711-debug/cronos_db_golang/internal/consumer"
 	"github.com/jatin711-debug/cronos_db_golang/internal/dedup"
@@ -86,9 +87,14 @@ type Partition struct {
 	// deliveryQuitOnce ensures deliveryQuit is closed at most once.
 	deliveryQuitOnce sync.Once
 	// stopOnce makes stopPartition run once; stopErr is its result.
-	stopOnce   sync.Once
-	stopErr    error
-	stopping   bool // guarded by the manager lock, prevents new publishes and promotion
+	stopOnce sync.Once
+	stopErr  error
+	stopping bool // guarded by the manager lock, prevents new publishes and promotion
+	// copying ends when the partition is stopped, and with it a copy of the
+	// partition from its leader (SyncPartitionFromLeader). It is made for the
+	// first copy; both are guarded by the manager lock.
+	copying    context.Context
+	stopCopies context.CancelFunc
 	publishers sync.WaitGroup
 	// storesMu keeps the stores open during backup and retention. Readers use
 	// holdStores. closePartition takes it for writing before closing a store.
@@ -200,6 +206,8 @@ type PartitionManager struct {
 	// Both are guarded by mu.
 	pinned    map[int32]bool
 	releasing map[int32]bool
+	// closing is set once Close has begun. Guarded by mu.
+	closing bool
 	// snapshotThreshold and snapshotRequest are set by SetSnapshotCatchUp.
 	// Guarded by mu.
 	snapshotThreshold int64
@@ -208,6 +216,9 @@ type PartitionManager struct {
 	// when there is none.
 	diskGuard       *DiskGuard
 	schedulerBudget *scheduler.MemoryBudget
+	// peers holds the connections over which other nodes are asked where
+	// their replicas stand.
+	peers *replication.Peers
 }
 
 // tenantAccountant is the minimal interface needed for delivery callbacks.
@@ -224,6 +235,7 @@ func NewPartitionManager(nodeID string, config *types.Config) *PartitionManager 
 	}
 	pm := &PartitionManager{
 		schedulerBudget: scheduler.NewMemoryBudget(budgetBytes),
+		peers:           replication.NewPeers(),
 		partitions:      make(map[int32]*Partition),
 		nodeID:          nodeID,
 		config:          config,

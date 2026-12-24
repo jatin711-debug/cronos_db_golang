@@ -65,6 +65,13 @@ func (pm *PartitionManager) createPartitionLocked(partitionID int32, topic strin
 	// Create data directory
 	dataDir := fmt.Sprintf("%s/partitions/%d", pm.config.DataDir, partitionID)
 
+	// A crash while a snapshot was sent to another node leaves what was sent.
+	// None is being sent now: that holds the partition's stores open, and the
+	// partition is not opened again before they are closed.
+	if err := os.RemoveAll(filepath.Join(dataDir, storage.ServedSnapshotDir)); err != nil {
+		log.Printf("[PARTITION] Partition %d: could not remove what an earlier snapshot transfer left: %v", partitionID, err)
+	}
+
 	// Create WAL
 	segmentSize := pm.config.SegmentSizeBytes
 	if segmentSize <= 0 {

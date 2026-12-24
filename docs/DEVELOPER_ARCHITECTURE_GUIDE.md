@@ -427,6 +427,7 @@ This section is organized by feature area and tells you where to read first, wha
   - `internal/cluster/transport.go` — mutual TLS for the membership and Raft ports
   - `internal/cluster/memberlist_adapter.go` — not connected: the server refuses `--use-memberlist`
   - `internal/cluster/raft.go`
+  - `internal/cluster/voters.go` — keeps the Raft voters in step with the members
   - `internal/cluster/hashring.go`
 - Main flow:
   - Membership events update the ring, which proposes replicas and a preferred leader per partition.
@@ -486,9 +487,9 @@ flowchart LR
     use `AppendTermStart`, naming the formats, with no plain-append fallback.
     Requests carry offset/term matching and a batch CRC32.
   - **Quorum** — `Leader.Replicate` returns success to the client only after `min-insync-replicas` replicas **including the leader** have appended via `WAL.AppendReplicatedBatch`. In `every_event` and `batch` fsync modes a follower syncs the batch before it acknowledges (`batch` through group commit); only `periodic` acknowledges before the data is on disk, and production mode refuses `periodic`. The leader sends a publish to its followers while its own sync of it runs, and counts itself among the replicas only as far as its log is durable (`WAL.DurableThrough`).
-  - **Incremental catch-up** — when a follower reports `NextOffset < events[0].Offset`, `Leader.catchUpFollower` slices `[from, to)` from the leader's WAL into `batchSize`-sized chunks and replays them through `Append`. For very long ranges the leader also serves the server-streaming `ReplicationService.Sync` RPC.
+  - **Incremental catch-up** — when a follower reports `NextOffset < events[0].Offset`, `Leader.catchUpFollower` slices `[from, to)` from the leader's WAL into `batchSize`-sized chunks and replays them through `Append`. The leader also serves the server-streaming `ReplicationService.Sync` RPC, which no node calls.
   - **Bulk install** — `Follower.InstallSnapshot(ctx, leaderAddr, partitionID, 0)` dials the leader over the internal listener and calls `ReplicationService.Snapshot`. The leader flushes its active segment and streams each segment + sparse-index file with a `ReplicationSnapshotHeader` (per-file IEEE CRC32, first/last offset, file size, `is_index`) followed by 1 MB data chunks and a final trailer carrying `{success, last_offset, epoch}`. The follower stages files under `<dataDir>/snapshot-staging/{segments,index}/` and checks every file's size and CRC32 against its header as it completes. An interrupted transfer resumes: staged files are reported to the leader, which answers unchanged ones with a `reuse` header. A trailer epoch below the epoch this replica has accepted is refused. `WAL.InstallCheckpoint` then swaps the logs under a journal (`snapshot-install.state`): old `segments`/`index` moved to `*.old`, staged dirs moved in, the new log loaded and verified, then `*.old` removed; a crash before completion restores the old log.
-  - **Trigger** — bulk install is invoked by `PartitionManager.SyncPartitionFromLeader` under a 10-minute context, called from `Manager.JoinCluster` when a node joins, for each of its `router.GetLocalPartitions()` that it holds nothing of and once it has read the cluster state (`copiesAtJoin`; a node that holds a log is caught up as a follower instead), from the router during partition moves, and by the target of an unreplicated leadership handoff (`pullForHandoff`). After formation, `Manager.reconcileLocalLeadership` runs every 5s (and when a leadership change kicks it) and idempotently wires up `PromoteToLeader` + `AddFollower` on every locally-led partition, which is what enables streaming `Append` on a healthy cluster.
+  - **Trigger** — bulk install is invoked by `PartitionManager.SyncPartitionFromLeader` under a 10-minute context, called from `Manager.JoinCluster` when a node joins, for each of its `router.GetLocalPartitions()` that it holds nothing of and once it has read the cluster state (`copiesAtJoin`; a node that holds a log is caught up as a follower instead), from the router for a partition that moves to the node and that it lacks (`claimCopy`), and by the target of an unreplicated leadership handoff (`pullForHandoff`). After formation, `Manager.reconcileLocalLeadership` runs every 5s (and when a leadership change kicks it) and idempotently wires up `PromoteToLeader` + `AddFollower` on every locally-led partition, which is what enables streaming `Append` on a healthy cluster.
   - **Cross-region (experimental)** — `CrossRegionReplicator` queues per region, batches (100 events / 100 ms), and pushes via `CrossRegionService.ReplicateEvents`. Best-effort, no ISR semantics. Runs only with `--dev --experimental-features`.
 - Reliability decisions:
   - **Channel isolation** — replication traffic runs over `InternalGRPCServer` (default `:7947`), a separate listener from the public API on `:9000`. Public clients cannot reach replication.
@@ -742,8 +743,7 @@ flowchart TB
   - Health endpoints, metrics, tracing, audit logs, periodic stats, admin dashboard; topology ISR from each partition's leader (`LeaderReport`); `cronos-admin cluster remove-node`; certificate hot reload; HTTP TLS.
   - **Gap (documented):** the `TriggerRebalance` admin RPC returns `Unimplemented` and the dashboard action is disabled; membership-driven rebalance works ([cluster.md](architecture/features/cluster.md)).
 - Replication catch-up:
-  - Join bulk snapshot + incremental follower catch-up.
-  - **Gap (documented):** no mid-flight auto InstallSnapshot when lag exceeds threshold ([replication.md](architecture/features/replication.md)).
+  - Join bulk snapshot + incremental follower catch-up, and a snapshot for a follower that falls far behind ([replication.md](architecture/features/replication.md)).
 
 ## 8. Debugging and Navigation Playbook
 

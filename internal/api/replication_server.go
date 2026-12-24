@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -614,10 +615,10 @@ type snapshotFile struct {
 	isIndex     bool
 }
 
-// Snapshot streams the leader's segment files and sparse indexes for a partition
-// so a follower can install them as a bulk snapshot. The active segment is flushed
-// before streaming so the on-disk view is consistent. Files whose last offset is
-// below the requested start offset are skipped.
+// Snapshot streams a replica's segment files and sparse indexes for a partition
+// so a follower can install them as a bulk snapshot, together with its recovery
+// state or its dead letters. The log is cut at one instant (storage.CutCheckpoints)
+// and sent as it was then.
 func (h *ReplicationServiceHandler) Snapshot(req *types.ReplicationSnapshotRequest, stream grpc.ServerStreamingServer[types.ReplicationSnapshotChunk]) error {
 	if req == nil || req.GetPartitionId() < 0 {
 		return status.Error(codes.InvalidArgument, "valid partition_id is required")
@@ -634,8 +635,28 @@ func (h *ReplicationServiceHandler) Snapshot(req *types.ReplicationSnapshotReque
 		return status.Errorf(codes.Unavailable, "partition %d is closing", req.GetPartitionId())
 	}
 	defer p.ReleaseStores()
+	// The files are linked, or copied, on the partition's own filesystem. A
+	// copy in the system's temporary directory needed as much room there as
+	// the partition takes here.
+	serving := filepath.Join(p.DataDir, storage.ServedSnapshotDir)
+	if err := os.MkdirAll(serving, 0700); err != nil {
+		return status.Errorf(codes.Internal, "prepare snapshot: %v", err)
+	}
+	checkpointDir, err := os.MkdirTemp(serving, "snapshot-")
+	if err != nil {
+		return status.Errorf(codes.Internal, "prepare snapshot: %v", err)
+	}
+	defer os.RemoveAll(checkpointDir)
+
 	// A format switch and its first append cannot race the snapshot cut and
-	// leave a control record in files advertised as a legacy snapshot.
+	// leave a control record in files advertised as a legacy snapshot, and the
+	// epoch, the formats and the recovery state describe the log that is cut.
+	//
+	// The lock is the one every publish takes, and every promotion: the node's
+	// one leadership loop asks for it for each partition it leads. It is held
+	// until the log is cut, not while its files are read: they were copied
+	// under it, and publishes to the partition, and this node's part in every
+	// election and handoff, stood still for as long as that took.
 	p.ReplicateMu.Lock()
 	cutLocked := true
 	defer func() {
@@ -675,26 +696,31 @@ func (h *ReplicationServiceHandler) Snapshot(req *types.ReplicationSnapshotReque
 	}
 	cutEpoch := p.Epoch()
 
-	checkpointDir, err := os.MkdirTemp("", "cronos-snapshot-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(checkpointDir)
-	checkpoint, lastOffset, err := p.Wal.Checkpoint(checkpointDir)
-	if err == nil && recoveryFormat > 0 {
-		path := filepath.Join(checkpointDir, "segments", recoverystate.Filename)
-		if err = p.WriteRecoverySnapshot(path, lastOffset); err == nil {
-			var info os.FileInfo
-			if info, err = os.Stat(path); err == nil {
-				checkpoint = append(checkpoint, storage.CheckpointFile{Path: path, Filename: recoverystate.Filename, Size: info.Size()})
-			}
-		}
-	}
-	p.ReplicateMu.Unlock()
-	cutLocked = false
+	cuts, err := storage.CutCheckpoints([]*storage.WAL{p.Wal})
 	if err != nil {
 		return status.Errorf(codes.Internal, "checkpoint: %v", err)
 	}
+	cut := cuts[0]
+	defer cut.Release()
+	var recovery []storage.CheckpointFile
+	if recoveryFormat > 0 {
+		path := filepath.Join(checkpointDir, recoverystate.Filename)
+		if err := p.WriteRecoverySnapshot(path, cut.LastOffset()); err != nil {
+			return status.Errorf(codes.Internal, "checkpoint: %v", err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return status.Errorf(codes.Internal, "checkpoint: %v", err)
+		}
+		recovery = append(recovery, storage.CheckpointFile{Path: path, Filename: recoverystate.Filename, Size: info.Size()})
+	}
+	p.ReplicateMu.Unlock()
+	cutLocked = false
+	checkpoint, lastOffset, err := cut.LinkTo(checkpointDir)
+	if err != nil {
+		return status.Errorf(codes.Internal, "checkpoint: %v", err)
+	}
+	checkpoint = append(checkpoint, recovery...)
 	// Capture the WAL first: every failed delivery already removed from
 	// that checkpoint's prefix must be durable in this journal. Apply the
 	// journal before installing the WAL, including for brand-new replicas.
@@ -723,9 +749,9 @@ func (h *ReplicationServiceHandler) Snapshot(req *types.ReplicationSnapshotReque
 	}
 	var files []snapshotFile
 	for _, file := range checkpoint {
-		checksum, err := fileCRC32(file.Path)
+		checksum, err := prefixCRC32(file.Path, file.Size)
 		if err != nil {
-			return err
+			return status.Errorf(codes.Internal, "read snapshot file %s: %v", file.Filename, err)
 		}
 		files = append(files, snapshotFile{filename: file.Filename, path: file.Path, firstOffset: file.FirstOffset, lastOffset: file.LastOffset, fileSize: file.Size, crc32: checksum, isIndex: file.IsIndex})
 	}
@@ -767,7 +793,7 @@ func (h *ReplicationServiceHandler) Snapshot(req *types.ReplicationSnapshotReque
 						Success:    false,
 						Error:      fmt.Sprintf("snapshot exceeded max_bytes limit %d", maxBytes),
 						LastOffset: lastOffset,
-						Epoch:      p.Epoch(),
+						Epoch:      cutEpoch,
 					},
 				},
 			})
@@ -795,9 +821,13 @@ func (h *ReplicationServiceHandler) Snapshot(req *types.ReplicationSnapshotReque
 		if openErr != nil {
 			return status.Errorf(codes.Internal, "open snapshot file %s: %v", f.filename, openErr)
 		}
+		// The file may be in use by the log still: what belongs to the
+		// snapshot is its first fileSize bytes (see CheckpointCut.LinkTo).
+		content := io.LimitReader(file, f.fileSize)
 		buf := make([]byte, chunkSize)
+		var fileBytes int64
 		for {
-			n, readErr := file.Read(buf)
+			n, readErr := content.Read(buf)
 			if n > 0 {
 				if sendErr := stream.Send(&types.ReplicationSnapshotChunk{
 					Payload: &types.ReplicationSnapshotChunk_Data{Data: buf[:n]},
@@ -806,6 +836,7 @@ func (h *ReplicationServiceHandler) Snapshot(req *types.ReplicationSnapshotReque
 					return status.Errorf(codes.Internal, "send data: %v", sendErr)
 				}
 				sentBytes += int64(n)
+				fileBytes += int64(n)
 			}
 			if readErr == io.EOF {
 				break
@@ -816,6 +847,9 @@ func (h *ReplicationServiceHandler) Snapshot(req *types.ReplicationSnapshotReque
 			}
 		}
 		_ = file.Close()
+		if fileBytes != f.fileSize {
+			return status.Errorf(codes.Aborted, "snapshot file %s: %v; try again", f.filename, errSnapshotCutShort)
+		}
 	}
 
 	return stream.Send(&types.ReplicationSnapshotChunk{
@@ -841,8 +875,13 @@ func snapshotFileKey(filename string, isIndex bool) string {
 	return "segments/" + filename
 }
 
-// fileCRC32 computes the IEEE CRC32 of a file.
-func fileCRC32(path string) (uint32, error) {
+// errSnapshotCutShort is why a snapshot ends before it is complete when the
+// replica that sends it has discarded entries at the end of its log since the
+// log was cut.
+var errSnapshotCutShort = errors.New("the log was cut short after the snapshot of it was taken")
+
+// prefixCRC32 computes the IEEE CRC32 of the first size bytes of a file.
+func prefixCRC32(path string, size int64) (uint32, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, err
@@ -850,7 +889,9 @@ func fileCRC32(path string) (uint32, error) {
 	defer f.Close()
 
 	h := crc32.NewIEEE()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.CopyN(h, f, size); err == io.EOF {
+		return 0, errSnapshotCutShort
+	} else if err != nil {
 		return 0, err
 	}
 	return h.Sum32(), nil

@@ -17,6 +17,7 @@ import (
 func (s *fsmStore) HasSchemas() bool                              { return s.fsm.HasSchemas() }
 func (s *fsmStore) SchemaTopic(topic string) (TopicSchemas, bool) { return s.fsm.SchemaTopic(topic) }
 func (s *fsmStore) SchemaTopics() []TopicSchemas                  { return s.fsm.SchemaTopics() }
+func (s *fsmStore) SchemaIndex() uint64                           { return s.fsm.SchemaIndex() }
 func (s *fsmStore) AppliedIndex() uint64                          { return uint64(s.proposals) }
 
 func (s *fsmStore) ProposeSchemaAppend(req SchemaAppend) (uint64, error) {
@@ -309,5 +310,45 @@ func TestRaft_SchemasReplicateAndSurviveARestart(t *testing.T) {
 	defer func() { _ = again.Shutdown() }()
 	if got, ok := again.SchemaTopic("orders"); !ok || got.Compatibility != "FULL" || len(got.Versions) != 1 {
 		t.Fatalf("after a restart, before hearing from the leader, the follower holds %+v (found=%v)", got, ok)
+	}
+}
+
+// The index a node reports with a topic covers what it read of the topic,
+// changes of others included, and survives a snapshot. A refused change does
+// not move it.
+func TestFSM_SchemaIndexCoversTheLastChange(t *testing.T) {
+	fsm := NewClusterFSM()
+	apply := func(index uint64, cmdType CommandType, payload any) {
+		t.Helper()
+		raw, _ := json.Marshal(payload)
+		data, _ := json.Marshal(Command{Type: cmdType, Payload: raw})
+		fsm.Apply(&raft.Log{Index: index, Data: data})
+	}
+	var seen uint64
+	fsm.SetOnSchemaChange(func([]TopicSchemas) { seen = fsm.SchemaIndex() })
+	apply(5, CommandTypeAppendSchemas, SchemaAppend{Topic: "orders", Versions: []SchemaVersion{version(1, "{}")}})
+	if seen != 5 {
+		t.Errorf("the index was %d when the change was reported, want 5", seen)
+	}
+	apply(7, CommandTypeSetSchemaCompatibility, schemaCompatibility{Topic: "orders", Mode: "FULL"})
+	apply(8, CommandTypeAppendSchemas, SchemaAppend{Topic: "orders", Versions: []SchemaVersion{version(1, "{}")}}) // refused
+	if got := fsm.SchemaIndex(); got != 7 {
+		t.Fatalf("SchemaIndex = %d, want 7", got)
+	}
+
+	snapshot, err := fsm.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := snapshot.Persist(&bufferSink{Buffer: &buf}); err != nil {
+		t.Fatal(err)
+	}
+	restored := NewClusterFSM()
+	if err := restored.Restore(io.NopCloser(&buf)); err != nil {
+		t.Fatal(err)
+	}
+	if index, applied := restored.SchemaIndex(), restored.AppliedIndex(); index < 7 || applied < index {
+		t.Fatalf("restored: schema index %d, applied %d; want an applied index that covers entry 7", index, applied)
 	}
 }
