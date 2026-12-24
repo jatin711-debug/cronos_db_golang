@@ -14,7 +14,9 @@ const (
 	// validation failure, a duplicate message ID, an oversized payload), or an
 	// acknowledgement it refused.
 	ErrorKindValidation ErrorKind = "validation"
-	// ErrorKindTimeout indicates a deadline was exceeded.
+	// ErrorKindTimeout indicates the caller's context ended, or no node answered
+	// within RequestTimeout until the retries ran out. The outcome of a publish
+	// is then unknown: publish it again with the same MessageID.
 	ErrorKindTimeout ErrorKind = "timeout"
 	// ErrorKindAuth indicates authentication or authorization failure, as
 	// event lifecycle and publish calls report it.

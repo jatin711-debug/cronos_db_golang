@@ -95,8 +95,9 @@ func (c *Client) NewProducer(cfg ProducerConfig) (*Producer, error) {
 }
 
 // Send publishes one message synchronously. It retries leader changes and
-// unreachable nodes per RetryPolicy and then returns ErrorKindLeaderChange or
-// ErrorKindUnavailable, according to the last failure. It
+// unreachable nodes per RetryPolicy and then returns ErrorKindLeaderChange,
+// ErrorKindUnavailable, or ErrorKindTimeout when the node did not answer within
+// RequestTimeout, according to the last failure. It
 // returns at once, without retrying, ErrorKindOverloaded when the node is at
 // capacity or a quota or publish-rate limit is used up (the event was not
 // stored), and ErrorKindValidation when the server refuses the event in its
@@ -166,7 +167,7 @@ func (p *Producer) Send(ctx context.Context, msg Message) (*SendResult, error) {
 					if !errs.IsOverloaded(innerErr) && hctx.Err() == nil {
 						p.client.noteRefused(partitionID, addr)
 					}
-					if errs.IsLeaderRelated(innerErr) {
+					if errs.IsLeaderRelated(innerErr) || errs.IsTimeout(innerErr) {
 						p.client.MarkMetadataStale()
 					}
 					return hedgeResult{addr: addr}, innerErr
@@ -213,7 +214,7 @@ func (p *Producer) Send(ctx context.Context, msg Message) (*SendResult, error) {
 					return nil, p.wrapErr("producer.send", ErrorKindOverloaded, hedgeErr)
 				}
 				elsewhere := errs.IsLeaderRelated(hedgeErr)
-				if elsewhere {
+				if elsewhere || errs.IsTimeout(hedgeErr) {
 					p.client.MarkMetadataStale()
 				}
 				if elsewhere || errs.IsRetryable(hedgeErr) || errors.Is(hedgeErr, ErrCircuitOpen) {
@@ -253,9 +254,11 @@ func (p *Producer) Send(ctx context.Context, msg Message) (*SendResult, error) {
 				}
 				p.client.noteRefused(partitionID, addr)
 				// A node that does not lead the partition says so, and the
-				// next candidate may be the one that does.
+				// next candidate may be the one that does. A node that does
+				// not answer is about to lose the partition, if it has not
+				// yet.
 				elsewhere := errs.IsLeaderRelated(err)
-				if elsewhere {
+				if elsewhere || errs.IsTimeout(err) {
 					p.client.MarkMetadataStale()
 				}
 				if elsewhere || errs.IsRetryable(err) {
@@ -301,13 +304,20 @@ func (p *Producer) Send(ctx context.Context, msg Message) (*SendResult, error) {
 	if lastErr == nil {
 		lastErr = fmt.Errorf("publish failed after %d attempts", p.cfg.RetryPolicy.MaxAttempts)
 	}
-	kind := ErrorKindUnavailable
-	if errs.IsLeaderRelated(lastErr) {
-		kind = ErrorKindLeaderChange
-	} else if errors.Is(lastErr, context.DeadlineExceeded) || errors.Is(lastErr, context.Canceled) || status.Code(lastErr) == codes.DeadlineExceeded {
-		kind = ErrorKindTimeout
+	return nil, p.wrapErr("producer.send", exhaustedErrorKind(lastErr), lastErr)
+}
+
+// exhaustedErrorKind classifies the last failure of a request for which there
+// is no node or attempt left.
+func exhaustedErrorKind(err error) ErrorKind {
+	switch {
+	case errs.IsTimeout(err) || errors.Is(err, context.Canceled):
+		return ErrorKindTimeout
+	case errs.IsLeaderRelated(err):
+		return ErrorKindLeaderChange
+	default:
+		return ErrorKindUnavailable
 	}
-	return nil, p.wrapErr("producer.send", kind, lastErr)
 }
 
 type hedgeRefusalError struct {

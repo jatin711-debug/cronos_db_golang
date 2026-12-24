@@ -141,10 +141,8 @@ func (c *Client) Replay(ctx context.Context, req ReplayRequest, handler ReplayHa
 				// candidate once events have already been delivered to handler.
 				if delivered {
 					kind := publishRPCErrorKind(recvErr)
-					if errs.IsLeaderRelated(recvErr) {
-						kind = ErrorKindLeaderChange
-					} else if errs.IsRetryable(recvErr) {
-						kind = ErrorKindUnavailable
+					if errs.IsLeaderRelated(recvErr) || errs.IsRetryable(recvErr) {
+						kind = exhaustedErrorKind(recvErr)
 					}
 					return wrapError("client.replay", kind, recvErr)
 				}
@@ -172,11 +170,7 @@ func (c *Client) Replay(ctx context.Context, req ReplayRequest, handler ReplayHa
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no replay route candidates available")
 	}
-	kind := ErrorKindUnavailable
-	if errs.IsLeaderRelated(lastErr) {
-		kind = ErrorKindLeaderChange
-	}
-	return wrapError("client.replay", kind, lastErr)
+	return wrapError("client.replay", exhaustedErrorKind(lastErr), lastErr)
 }
 
 // ReplayByOffsetRange replays events from [startOffset, endOffset].
