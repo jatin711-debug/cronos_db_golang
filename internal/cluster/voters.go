@@ -49,11 +49,13 @@ func (m *Manager) kickVoters() {
 }
 
 // voterTasks keeps the voters in step with the members while this node is the
-// Raft leader. It has a goroutine of its own: a change of the voters waits for
+// Raft leader, and on every node the members in step with the voters that were
+// removed. It has a goroutine of its own: a change of the voters waits for
 // a majority, and elections and handoffs must not wait with it.
 func (m *Manager) voterTasks(group voterGroup) {
 	timer := time.NewTimer(voterCheckInterval)
 	defer timer.Stop()
+	known := make(map[string]bool)
 	for {
 		select {
 		case <-m.ctx.Done():
@@ -70,6 +72,9 @@ func (m *Manager) voterTasks(group voterGroup) {
 			} else {
 				wait = voterSoon
 			}
+		}
+		if m.metadataCurrent() {
+			m.forgetRemoved(group, known)
 		}
 		timer.Reset(wait)
 	}
@@ -118,6 +123,49 @@ func (m *Manager) reconcileVoters(group voterGroup) {
 		log.Printf("[CLUSTER] Node %s is a Raft voter at %s", node.ID, node.RaftAddr)
 	}
 	m.voterProblems = waiting
+}
+
+// forgetRemoved drops the members from this node's list that were voters and
+// are none any more: they were removed from the cluster. known holds, between
+// calls, whom this node has known as a voter.
+//
+// A node hears of a removal from the entry that records it (forgetNode), but
+// once, and not at all if it was behind and was sent a snapshot that covers
+// the entry, which does not name who was removed. It went on listing the
+// removed node as failed until it was restarted. The voters it has either way.
+//
+// Only an operator takes a voter out, once the node has stopped, so no node is
+// forgotten that is merely away. One that comes back is heard of again.
+func (m *Manager) forgetRemoved(group voterLister, known map[string]bool) {
+	voters, err := group.Voters()
+	if err != nil {
+		return
+	}
+	now := make(map[string]bool, len(voters))
+	for _, voter := range voters {
+		now[voter.ID] = true
+		known[voter.ID] = true
+	}
+	if !now[m.config.NodeID] {
+		return // not part of the cluster, so what it has is not the cluster's
+	}
+	m.mu.RLock()
+	membership := m.membership
+	m.mu.RUnlock()
+	if membership == nil {
+		return
+	}
+	for id := range known {
+		if now[id] {
+			continue
+		}
+		node, err := membership.GetNode(id)
+		if err == nil && node != nil && node.State != NodeStateDead {
+			continue // it came back, or its failure is not certain yet
+		}
+		m.forgetNode(id)
+		delete(known, id)
+	}
 }
 
 // AdmitVoter makes a node a Raft voter on request, under the conditions the

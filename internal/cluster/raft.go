@@ -898,8 +898,9 @@ func (f *ClusterFSM) Restore(rc io.ReadCloser) error {
 
 	// A snapshot replaces the entries it covers, and with them what applying
 	// them would have set off on this node: a running node that fell behind
-	// and is sent one learns of new assignments, schemas and of nodes removed
-	// meanwhile only here.
+	// and is sent one learns of new assignments and schemas only here. Of the
+	// nodes it says little, since they are not added through the log; whom it
+	// may forget, a node reads from the voters (Manager.forgetRemoved).
 	f.notifyMu.Lock()
 	defer f.notifyMu.Unlock()
 	f.mu.Lock()

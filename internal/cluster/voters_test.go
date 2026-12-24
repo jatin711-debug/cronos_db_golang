@@ -147,3 +147,66 @@ func TestVoters_AdmissionOnRequestIsChecked(t *testing.T) {
 		t.Fatalf("b was not admitted: %v, voters %v", err, group.voters)
 	}
 }
+
+// Every node forgets a node that was removed, also one that never sees the
+// entry that says so: it was behind, and was sent a snapshot instead. Nobody
+// is forgotten who only failed.
+func TestVoters_ARemovedNodeIsForgottenWithoutHearingOfTheRemoval(t *testing.T) {
+	f := newLeadershipFixture(t, "a", "a", 3, 2, "a", "b", "c", "d")
+	group := &fakeVoters{voters: map[string]string{"a": "a", "b": "b", "c": "c"}}
+	known := make(map[string]bool)
+	step := func(what string, want ...string) {
+		t.Helper()
+		f.manager.forgetRemoved(group, known)
+		var members []string
+		for id := range f.membership.nodes {
+			members = append(members, id)
+		}
+		slices.Sort(members)
+		if !slices.Equal(members, want) {
+			t.Fatalf("%s: members %v, want %v", what, members, want)
+		}
+	}
+	f.membership.nodes["c"].State = NodeStateDead
+	f.membership.nodes["d"].State = NodeStateDead
+	step("c and d failed; d was never a voter", "a", "b", "c", "d")
+
+	delete(group.voters, "b")
+	delete(group.voters, "c")
+	step("b and c are no voters any more, and b is still heard from", "a", "b", "d")
+
+	f.membership.nodes["b"].State = NodeStateSuspect
+	step("b is not heard from for a moment", "a", "b", "d")
+	f.membership.nodes["b"].State = NodeStateDead
+	step("b stopped", "a", "d")
+
+	// c is started again: it is heard of and added like a new node.
+	f.membership.nodes["c"] = &Node{ID: "c", Address: "c", State: NodeStateAlive}
+	step("c is back", "a", "c", "d")
+	group.voters["c"] = "c"
+	f.membership.nodes["c"].State = NodeStateDead
+	step("c is a voter that failed", "a", "c", "d")
+
+	// A node that was itself taken out keeps what it knows.
+	group.voters = map[string]string{"d": "d"}
+	step("a itself is no voter", "a", "c", "d")
+}
+
+// The same with nodes that run: one is not told of the removal.
+func TestVoters_ANodeThatMissedARemovalForgetsTheRemovedNode(t *testing.T) {
+	nodes, _ := startManagers(t, "127.0.0.1")
+	leader, others := coordinatorOf(t, nodes)
+	removed, behind := others[0], others[1]
+	removedID := removed.config.NodeID
+	within(t, 10*time.Second, "the node knows the voters", func() bool { return len(voterIDs(behind)) == 3 && behind.MetadataCurrent() })
+	time.Sleep(voterCheckInterval + time.Second) // and has compared its members with them
+	if err := removed.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	behind.GetRaft().SetOnNodeRemoved(nil)
+	within(t, 30*time.Second, "the node was removed", func() bool { return leader.RemoveNode(removedID) == nil })
+	within(t, 30*time.Second, "the node that missed the removal forgot the node", func() bool {
+		_, err := behind.membership.GetNode(removedID)
+		return err != nil
+	})
+}
