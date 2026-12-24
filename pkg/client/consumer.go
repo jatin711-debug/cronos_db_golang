@@ -18,8 +18,6 @@ import (
 	"github.com/jatin711-debug/cronos_db_golang/pkg/utils"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 var (
@@ -533,11 +531,7 @@ func (c *Consumer) nodeAnswers(ctx context.Context, addr string) bool {
 	start := time.Now()
 	_, err = partitionClient.GetPartition(reqCtx, &types.GetPartitionRequest{PartitionId: max(0, c.cfg.PartitionID)})
 	c.client.observeRequest("partition.get", addr, start, err)
-	switch status.Code(err) {
-	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
-		return false
-	}
-	return true
+	return answered(err)
 }
 
 func (c *Consumer) recvLoop(

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jatin711-debug/cronos_db_golang/pkg/client/internal/errs"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 
 	"google.golang.org/grpc/codes"
@@ -53,69 +54,126 @@ func (c Capabilities) Supports(capability Capability) bool {
 	}
 }
 
-// DetectCapabilities probes server APIs and returns compatibility signals.
+// DetectCapabilities probes server APIs and returns compatibility signals. It
+// asks one node, and the next one when that does not answer. When none does it
+// returns an error of kind ErrorKindUnavailable, or ErrorKindTimeout if the
+// last one took too long.
 func (c *Client) DetectCapabilities(ctx context.Context) (Capabilities, error) {
-	caps := Capabilities{}
-	addresses := c.pool.Addresses()
-	if len(addresses) == 0 {
-		return caps, wrapError("client.capabilities", ErrorKindUnavailable, fmt.Errorf("no node addresses available"))
+	lastErr := fmt.Errorf("no node addresses available")
+	for _, addr := range c.metadata.CandidateAddresses(-1) {
+		caps, err := c.probeNode(ctx, addr)
+		if err == nil {
+			return caps, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
 	}
+	kind := ErrorKindUnavailable
+	if errs.IsTimeout(lastErr) || ctx.Err() != nil {
+		kind = ErrorKindTimeout
+	}
+	return Capabilities{}, wrapError("client.capabilities", kind, lastErr)
+}
 
-	addr := addresses[0]
+// probeNode finds out what the node at addr supports. It returns an error when
+// the node does not answer.
+func (c *Client) probeNode(ctx context.Context, addr string) (Capabilities, error) {
+	var caps Capabilities
 	partitionClient, err := c.partitionClientForAddress(ctx, addr)
-	if err == nil {
-		reqCtx, cancel := c.requestContext(ctx)
-		start := time.Now()
-		resp, listErr := partitionClient.ListPartitions(reqCtx, &types.ListPartitionsRequest{})
-		cancel()
-		c.observeRequest("partition.list", addr, start, listErr)
-		if listErr == nil {
-			caps.MetadataAPI = true
-			if len(resp.GetPartitions()) > 0 {
-				replayOK := c.probeReplay(ctx, addr, resp.GetPartitions()[0])
-				caps.ReplayAPI = replayOK
-			}
-		} else if st, ok := status.FromError(listErr); ok && st.Code() == codes.Unimplemented {
-			caps.MetadataAPI = false
-		}
+	if err != nil {
+		return caps, err
 	}
-
-	eventClient, eventErr := c.eventClientForAddress(ctx, addr)
-	if eventErr != nil {
-		if err != nil {
-			return caps, wrapError("client.capabilities", ErrorKindTransport, err)
-		}
-		return caps, nil
+	reqCtx, cancel := c.requestContext(ctx)
+	start := time.Now()
+	resp, err := partitionClient.ListPartitions(reqCtx, &types.ListPartitionsRequest{})
+	cancel()
+	c.observeRequest("partition.list", addr, start, err)
+	if !answered(err) {
+		return caps, err
 	}
+	caps.MetadataAPI = !isUnimplemented(err)
 
-	// Opening a bidi stream never round-trips, so a nil open error does NOT prove
+	eventClient, err := c.eventClientForAddress(ctx, addr)
+	if err != nil {
+		return caps, err
+	}
+	// Any partition will do. The node may refuse to replay it, which takes the
+	// method too.
+	info := &types.PartitionInfo{}
+	if partitions := resp.GetPartitions(); len(partitions) > 0 {
+		info = partitions[0]
+	}
+	// Opening a stream never round-trips, so a nil open error does NOT prove
 	// the server implements the method — Unimplemented surfaces only on the first
 	// Send/Recv. Probe with an actual round-trip: CloseSend, then Recv, and treat
-	// codes.Unimplemented as "not supported". Any other outcome (EOF, a real
+	// codes.Unimplemented as "not supported". Any other answer (EOF, a real
 	// response, or an unrelated error) means the method exists.
-	openCtx, cancel := c.requestContext(ctx)
-	start := time.Now()
-	subStream, subErr := eventClient.Subscribe(openCtx)
-	c.observeRequest("event.subscribe.open", addr, start, subErr)
-	if subErr == nil && subStream != nil {
-		_ = subStream.CloseSend()
-		_, recvErr := subStream.Recv()
-		caps.Subscribe = !isUnimplemented(recvErr)
+	for _, probe := range []struct {
+		op        string
+		supported *bool
+		open      func(context.Context) (recv func() error, err error)
+	}{
+		{"event.replay", &caps.ReplayAPI, func(ctx context.Context) (func() error, error) {
+			stream, err := eventClient.Replay(ctx, &types.ReplayRequest{Topic: info.GetTopic(), PartitionId: info.GetPartitionId(), Count: 1})
+			if err != nil {
+				return nil, err
+			}
+			return receiveError(stream.Recv), nil
+		}},
+		{"event.subscribe", &caps.Subscribe, func(ctx context.Context) (func() error, error) {
+			stream, err := eventClient.Subscribe(ctx)
+			if err != nil {
+				return nil, err
+			}
+			_ = stream.CloseSend()
+			return receiveError(stream.Recv), nil
+		}},
+		{"event.ack", &caps.Ack, func(ctx context.Context) (func() error, error) {
+			stream, err := eventClient.Ack(ctx)
+			if err != nil {
+				return nil, err
+			}
+			_ = stream.CloseSend()
+			return receiveError(stream.Recv), nil
+		}},
+	} {
+		probeCtx, cancel := c.requestContext(ctx)
+		start := time.Now()
+		recv, err := probe.open(probeCtx)
+		c.observeRequest(probe.op+".open", addr, start, err)
+		if err == nil {
+			err = recv()
+		}
+		cancel()
+		if !answered(err) {
+			return caps, err
+		}
+		*probe.supported = !isUnimplemented(err)
 	}
-	cancel()
-
-	openCtx, cancel = c.requestContext(ctx)
-	start = time.Now()
-	ackStream, ackErr := eventClient.Ack(openCtx)
-	c.observeRequest("event.ack.open", addr, start, ackErr)
-	if ackErr == nil && ackStream != nil {
-		_ = ackStream.CloseSend()
-		_, recvErr := ackStream.Recv()
-		caps.Ack = !isUnimplemented(recvErr)
-	}
-	cancel()
-
 	return caps, nil
+}
+
+// receiveError turns recv into a function that returns only its error.
+func receiveError[T any](recv func() (T, error)) func() error {
+	return func() error {
+		_, err := recv()
+		return err
+	}
+}
+
+// answered reports whether err, which a request to a node ended with, is an
+// answer of that node and not the lack of one.
+func answered(err error) bool {
+	switch status.Code(err) {
+	case codes.DeadlineExceeded, codes.Canceled:
+		return false
+	case codes.Unavailable:
+		// A node that does not lead a partition may put it this way.
+		return errs.IsLeaderRelated(err)
+	}
+	return true
 }
 
 // isUnimplemented reports whether err is a gRPC Unimplemented status, indicating
@@ -141,37 +199,4 @@ func (c *Client) RequireCapabilities(ctx context.Context, required ...Capability
 		return wrapError("client.capabilities", ErrorKindValidation, fmt.Errorf("server does not support required capability: %s", capability))
 	}
 	return nil
-}
-
-func (c *Client) probeReplay(ctx context.Context, addr string, info *types.PartitionInfo) bool {
-	if info == nil {
-		return false
-	}
-
-	eventClient, err := c.eventClientForAddress(ctx, addr)
-	if err != nil {
-		return false
-	}
-	streamCtx, cancel := context.WithTimeout(ctx, c.cfg.RequestTimeout)
-	defer cancel()
-
-	start := time.Now()
-	stream, replayErr := eventClient.Replay(streamCtx, &types.ReplayRequest{
-		Topic:       info.GetTopic(),
-		PartitionId: info.GetPartitionId(),
-		StartOffset: 0,
-		Count:       1,
-	})
-	c.observeRequest("event.replay.open", addr, start, replayErr)
-	if replayErr != nil {
-		if st, ok := status.FromError(replayErr); ok && st.Code() == codes.Unimplemented {
-			return false
-		}
-		return true
-	}
-
-	start = time.Now()
-	_, recvErr := stream.Recv()
-	c.observeRequest("event.replay.recv", addr, start, recvErr)
-	return !isUnimplemented(recvErr)
 }
