@@ -431,7 +431,7 @@ func (s *OffsetStore) loadCompletionSets(floors map[string]int64) (map[string]*c
 		return b
 	}
 	err := s.withDB(func(db *pebble.DB) error {
-		iter, err := db.NewIter(&pebble.IterOptions{LowerBound: []byte(completionKeyPrefix), UpperBound: []byte("done;")})
+		iter, err := db.NewIter(&pebble.IterOptions{LowerBound: []byte(completionKeyPrefix), UpperBound: prefixEnd(completionKeyPrefix)})
 		if err != nil {
 			return err
 		}
