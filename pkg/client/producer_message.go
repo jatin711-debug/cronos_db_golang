@@ -58,7 +58,10 @@ type SendResult struct {
 	Topic string
 	// PartitionID is the partition that accepted the write.
 	PartitionID int32
-	// Offset is the durable log offset assigned by the server.
+	// Offset is the durable log offset assigned by the server. It is -1 when
+	// the event is stored but the server did not say where: it had stored it
+	// for an earlier request of the same Send whose answer was lost, and called
+	// the next one a duplicate.
 	Offset int64
 	// Term, with Offset, fences an event reference against log offset reuse.
 	// For SendBatch results it is set only with ProducerConfig.ReturnReferences.
@@ -73,7 +76,9 @@ type SendResult struct {
 
 // Reference returns the event reference for GetEventState, CancelEvent and
 // RescheduleEvent. Store it with your record of the event. A SendBatch result
-// has a complete reference only with ProducerConfig.ReturnReferences.
+// has a complete reference only with ProducerConfig.ReturnReferences. The
+// reference of a result whose Offset is -1 is incomplete, and those calls
+// refuse it.
 func (r *SendResult) Reference() EventReference {
 	return EventReference{Topic: r.Topic, PartitionID: r.PartitionID, Offset: r.Offset, Term: r.Term, MessageID: r.MessageID}
 }
@@ -88,6 +93,9 @@ type BatchSendResult struct {
 	// routing have no entry.
 	Results []*SendResult
 	// PublishedCount is how many events the server accepted as new publishes.
+	// It includes those that the server called duplicates after an earlier
+	// request of the same SendBatch had got no answer: that request had stored
+	// them.
 	PublishedCount int32
 	// DuplicateCount is how many events were detected as duplicates.
 	DuplicateCount int32

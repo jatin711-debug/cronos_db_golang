@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,7 +15,9 @@ import (
 	"github.com/jatin711-debug/cronos_db_golang/pkg/client/internal/retry"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/utils"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -106,7 +109,18 @@ func (c *Client) NewProducer(cfg ProducerConfig) (*Producer, error) {
 // Older servers without error_code retain the legacy ErrorKindValidation fallback.
 // After a failed write the server may hold the event; a retry with the
 // same MessageID finishes it rather than publishing it twice.
+//
+// The answer to a request can be lost after the server stored the event. When
+// Send then tries again and hears that the message ID is a duplicate, the event
+// is stored and Send succeeds, with SendResult.Offset -1 because the server does
+// not say where.
 func (p *Producer) Send(ctx context.Context, msg Message) (*SendResult, error) {
+	return p.send(ctx, msg, &sentRequests{})
+}
+
+// send publishes one message. sent holds what is known about the requests
+// already made for it.
+func (p *Producer) send(ctx context.Context, msg Message, sent *sentRequests) (*SendResult, error) {
 	if err := p.acquireInFlight(ctx); err != nil {
 		return nil, p.wrapErr("producer.send", ErrorKindTimeout, err)
 	}
@@ -125,14 +139,8 @@ func (p *Producer) Send(ctx context.Context, msg Message) (*SendResult, error) {
 		if ctx.Err() != nil {
 			return nil, p.wrapErr("producer.send", ErrorKindTimeout, ctx.Err())
 		}
-		if attempt > 0 {
-			timer := time.NewTimer(p.cfg.RetryPolicy.Backoff(attempt))
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, p.wrapErr("producer.send", ErrorKindTimeout, ctx.Err())
-			case <-timer.C:
-			}
+		if attempt > 0 && !p.backOff(ctx, attempt) {
+			return nil, p.wrapErr("producer.send", ErrorKindTimeout, ctx.Err())
 		}
 
 		partitionID, route, err := p.resolveRouteForMessage(ctx, msg)
@@ -140,164 +148,45 @@ func (p *Producer) Send(ctx context.Context, msg Message) (*SendResult, error) {
 			lastErr = err
 			continue
 		}
-
-		event := toProtoEvent(msg, partitionID)
-		allowDuplicate := p.cfg.DefaultAllowDuplicate || msg.AllowDuplicate
-		shouldRetry := false
-		startIdx := 0
-
-		// Hedging: on first attempt with multiple addresses, try candidates in parallel.
-		if attempt == 0 && p.cfg.Hedging.Enabled && len(route.CandidateAddresses) > 1 {
-			type hedgeResult struct {
-				resp *types.PublishResponse
-				addr string
-			}
-			var addrIdx atomic.Int32
-			hedgeRes, hedgeErr := hedging.Do[hedgeResult](ctx, p.cfg.Hedging, func(hctx context.Context) (hedgeResult, error) {
-				idx := int(addrIdx.Add(1) - 1)
-				if idx >= len(route.CandidateAddresses) {
-					return hedgeResult{}, fmt.Errorf("exhausted hedge candidates")
-				}
-				addr := route.CandidateAddresses[idx]
-				resp, innerErr, breakerRejected := p.tryPublishWithBreaker(hctx, addr, event, allowDuplicate)
-				if breakerRejected {
-					return hedgeResult{addr: addr}, innerErr
-				}
-				if innerErr != nil {
-					if !errs.IsOverloaded(innerErr) && hctx.Err() == nil {
-						p.client.noteRefused(partitionID, addr)
-					}
-					if errs.IsLeaderRelated(innerErr) || errs.IsTimeout(innerErr) {
-						p.client.MarkMetadataStale()
-					}
-					return hedgeResult{addr: addr}, innerErr
-				}
-				if resp == nil {
-					return hedgeResult{addr: addr}, fmt.Errorf("nil publish response from %s", addr)
-				}
-				if !resp.GetSuccess() {
-					if isLeaderRelatedMessage(resp.GetError()) {
-						p.client.noteRefused(partitionID, addr)
-						p.client.MarkMetadataStale()
-					}
-					return hedgeResult{resp: resp, addr: addr}, &hedgeRefusalError{resp: resp, addr: addr}
-				}
-				return hedgeResult{resp: resp, addr: addr}, nil
-			})
-			if hedgeErr == nil && hedgeRes.resp != nil && hedgeRes.resp.GetSuccess() {
-				p.client.noteServed(partitionID, hedgeRes.addr)
-				return &SendResult{
-					MessageID:   msg.MessageID,
-					Topic:       msg.Topic,
-					PartitionID: hedgeRes.resp.GetPartitionId(),
-					Offset:      hedgeRes.resp.GetOffset(),
-					Term:        hedgeRes.resp.GetTerm(),
-					ScheduleTS:  hedgeRes.resp.GetScheduleTs(),
-					NodeAddress: hedgeRes.addr,
-					LeaderID:    route.LeaderID,
-				}, nil
-			}
-			if ctx.Err() != nil {
-				return nil, p.wrapErr("producer.send", ErrorKindTimeout, ctx.Err())
-			}
-			var refusal *hedgeRefusalError
-			if errors.As(hedgeErr, &refusal) {
-				lastErr = errors.New(refusal.resp.GetError())
-				if !isLeaderRelatedMessage(refusal.resp.GetError()) {
-					return nil, p.wrapErr("producer.send", publishResponseKind(refusal.resp), lastErr)
-				}
-				p.client.MarkMetadataStale()
-				shouldRetry = true
-			} else if hedgeErr != nil {
-				lastErr = hedgeErr
-				if errs.IsOverloaded(hedgeErr) {
-					return nil, p.wrapErr("producer.send", ErrorKindOverloaded, hedgeErr)
-				}
-				elsewhere := errs.IsLeaderRelated(hedgeErr)
-				if elsewhere || errs.IsTimeout(hedgeErr) {
-					p.client.MarkMetadataStale()
-				}
-				if elsewhere || errs.IsRetryable(hedgeErr) || errors.Is(hedgeErr, ErrCircuitOpen) {
-					shouldRetry = true
-				} else {
-					return nil, p.wrapErr("producer.send", publishRPCErrorKind(hedgeErr), hedgeErr)
-				}
-			}
-			// Do not re-hit candidates already attempted during hedging.
-			startIdx = int(addrIdx.Load())
-			if startIdx > len(route.CandidateAddresses) {
-				startIdx = len(route.CandidateAddresses)
-			}
+		pub := &publication{
+			msg:            msg,
+			event:          toProtoEvent(msg, partitionID),
+			partitionID:    partitionID,
+			leaderID:       route.LeaderID,
+			allowDuplicate: p.cfg.DefaultAllowDuplicate || msg.AllowDuplicate,
+			sent:           sent,
 		}
-
-		// Normal sequential retry through remaining untried candidates.
-		for _, addr := range route.CandidateAddresses[startIdx:] {
-			if ctx.Err() != nil {
-				return nil, p.wrapErr("producer.send", ErrorKindTimeout, ctx.Err())
-			}
-			resp, err, breakerRejected := p.tryPublishWithBreaker(ctx, addr, event, allowDuplicate)
-			if breakerRejected {
-				lastErr = err
-				shouldRetry = true
-				continue
-			}
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, p.wrapErr("producer.send", ErrorKindTimeout, ctx.Err())
-				}
-				lastErr = err
-				if errs.IsOverloaded(err) {
-					// The node that leads the partition has no room. No other
-					// node can take the publish, and the caller has to know
-					// that this is why.
-					return nil, p.wrapErr("producer.send", ErrorKindOverloaded, err)
-				}
-				p.client.noteRefused(partitionID, addr)
-				// A node that does not lead the partition says so, and the
-				// next candidate may be the one that does. A node that does
-				// not answer is about to lose the partition, if it has not
-				// yet.
-				elsewhere := errs.IsLeaderRelated(err)
-				if elsewhere || errs.IsTimeout(err) {
-					p.client.MarkMetadataStale()
-				}
-				if elsewhere || errs.IsRetryable(err) {
-					shouldRetry = true
-					continue
-				}
-				return nil, p.wrapErr("producer.send", publishRPCErrorKind(err), err)
-			}
-			if resp == nil {
-				lastErr = fmt.Errorf("nil publish response from %s", addr)
-				shouldRetry = true
-				continue
-			}
-			if resp.GetSuccess() {
-				p.client.noteServed(partitionID, addr)
-				return &SendResult{
-					MessageID:   msg.MessageID,
-					Topic:       msg.Topic,
-					PartitionID: resp.GetPartitionId(),
-					Offset:      resp.GetOffset(),
-					Term:        resp.GetTerm(),
-					ScheduleTS:  resp.GetScheduleTs(),
-					NodeAddress: addr,
-					LeaderID:    route.LeaderID,
-				}, nil
-			}
-
-			lastErr = errors.New(resp.GetError())
-			if isLeaderRelatedMessage(resp.GetError()) {
-				p.client.noteRefused(partitionID, addr)
-				p.client.MarkMetadataStale()
-				shouldRetry = true
-				continue
-			}
-			return nil, p.wrapErr("producer.send", publishResponseKind(resp), lastErr)
-		}
-
-		if !shouldRetry {
+		candidates := route.CandidateAddresses
+		if len(candidates) == 0 {
 			break
+		}
+
+		pending := false
+		if attempt == 0 && p.cfg.Hedging.Enabled && len(candidates) > 1 {
+			var outcome publishOutcome
+			outcome, candidates = p.publishHedged(ctx, pub, candidates)
+			if outcome.final() {
+				return outcome.result, outcome.err
+			}
+			lastErr, pending = outcome.err, outcome.verdict == publishPending
+		}
+		for _, addr := range candidates {
+			if pending {
+				// The event is with the node that said so. Another would
+				// only refuse it.
+				break
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			outcome := p.publishTo(ctx, pub, addr)
+			if outcome.final() {
+				return outcome.result, outcome.err
+			}
+			lastErr, pending = outcome.err, outcome.verdict == publishPending
+		}
+		if ctx.Err() != nil {
+			return nil, p.wrapErr("producer.send", ErrorKindTimeout, ctx.Err())
 		}
 	}
 
@@ -305,6 +194,209 @@ func (p *Producer) Send(ctx context.Context, msg Message) (*SendResult, error) {
 		lastErr = fmt.Errorf("publish failed after %d attempts", p.cfg.RetryPolicy.MaxAttempts)
 	}
 	return nil, p.wrapErr("producer.send", exhaustedErrorKind(lastErr), lastErr)
+}
+
+// backOff waits before the given attempt. It returns false when ctx ended.
+func (p *Producer) backOff(ctx context.Context, attempt int) bool {
+	timer := time.NewTimer(p.cfg.RetryPolicy.Backoff(attempt))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// publishHedged publishes to the first candidate and, while it does not answer,
+// to the next ones as HedgingPolicy says. It returns the outcome and the
+// candidates that were not asked.
+func (p *Producer) publishHedged(ctx context.Context, pub *publication, candidates []string) (publishOutcome, []string) {
+	outcomes := make([]publishOutcome, len(candidates))
+	var next atomic.Int32
+	outcome, err := hedging.Do(ctx, p.cfg.Hedging, func(hctx context.Context) (publishOutcome, error) {
+		i := int(next.Add(1) - 1)
+		if i >= len(candidates) {
+			return publishOutcome{}, errNoHedgeCandidate
+		}
+		outcomes[i] = p.publishTo(hctx, pub, candidates[i])
+		if outcomes[i].final() {
+			// Nothing another node could say would change it.
+			return outcomes[i], nil
+		}
+		return outcomes[i], outcomes[i].err
+	})
+	if err == nil {
+		return outcome, nil
+	}
+	// All requests have ended without settling it. The first one went to the
+	// node that should lead the partition, so its reason counts, unless
+	// another holds the event.
+	asked := min(int(next.Load()), len(candidates))
+	outcome = outcomes[0]
+	for _, other := range outcomes[1:asked] {
+		if other.verdict == publishPending {
+			outcome = other
+		}
+	}
+	return outcome, candidates[asked:]
+}
+
+var errNoHedgeCandidate = errors.New("no node left to hedge to")
+
+// publication is one message on its way to the leader of its partition.
+type publication struct {
+	msg            Message
+	event          *types.Event
+	partitionID    int32
+	leaderID       string
+	allowDuplicate bool
+	sent           *sentRequests
+}
+
+// result is what Send returns for a stored event.
+func (pub *publication) result(addr string) *SendResult {
+	return &SendResult{
+		MessageID:   pub.msg.MessageID,
+		Topic:       pub.msg.Topic,
+		PartitionID: pub.partitionID,
+		Offset:      -1,
+		ScheduleTS:  pub.event.GetScheduleTs(),
+		NodeAddress: addr,
+		LeaderID:    pub.leaderID,
+	}
+}
+
+// sentRequests is what one Send or SendBatch knows about the requests it has
+// made for the same events. One that got no answer may have stored them, and
+// the server then calls the next one a duplicate.
+type sentRequests struct {
+	mu         sync.Mutex
+	open       int  // requests that wait for their answer
+	unanswered bool // a request ended without an answer, or with an unclear one
+}
+
+func (s *sentRequests) begin() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.open++
+}
+
+func (s *sentRequests) end(answered bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.open--
+	s.unanswered = s.unanswered || !answered
+}
+
+// mayHaveStored reports whether one of the requests may have stored the events
+// without the caller having heard of it.
+func (s *sentRequests) mayHaveStored() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unanswered || s.open > 0
+}
+
+// publishVerdict says what a node's answer to a publish, or the lack of one,
+// means for the publish.
+type publishVerdict int
+
+const (
+	publishRetry   publishVerdict = iota // another node or a later attempt may take the event
+	publishPending                       // the node is still storing it for an earlier request
+	publishStored                        // the event is stored
+	publishRefused                       // no node will take it
+)
+
+// publishOutcome is the result of publishing to one node.
+type publishOutcome struct {
+	verdict publishVerdict
+	result  *SendResult // set when stored
+	err     error       // set otherwise; what Send returns when refused
+}
+
+func (o publishOutcome) final() bool {
+	return o.verdict == publishStored || o.verdict == publishRefused
+}
+
+// publishTo publishes an event to one node and says what came of it.
+func (p *Producer) publishTo(ctx context.Context, pub *publication, addr string) publishOutcome {
+	refused := func(kind ErrorKind, err error) publishOutcome {
+		return publishOutcome{verdict: publishRefused, err: p.wrapErr("producer.send", kind, err)}
+	}
+
+	resp, err, breakerRejected := p.tryPublishWithBreaker(ctx, addr, pub)
+	if breakerRejected {
+		return publishOutcome{err: err}
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			// The caller has gone, or a hedged request was faster.
+			return publishOutcome{err: ctx.Err()}
+		}
+		if errs.IsOverloaded(err) {
+			// The node that leads the partition has no room. No other
+			// node can take the publish, and the caller has to know
+			// that this is why.
+			return refused(ErrorKindOverloaded, err)
+		}
+		p.client.noteRefused(pub.partitionID, addr)
+		// A node that does not lead the partition says so, and the
+		// next candidate may be the one that does. A node that does
+		// not answer is about to lose the partition, if it has not
+		// yet.
+		elsewhere := errs.IsLeaderRelated(err)
+		if elsewhere || errs.IsTimeout(err) {
+			p.client.MarkMetadataStale()
+		}
+		if elsewhere || errs.IsRetryable(err) {
+			return publishOutcome{err: err}
+		}
+		return refused(publishRPCErrorKind(err), err)
+	}
+	if resp == nil {
+		return publishOutcome{err: fmt.Errorf("nil publish response from %s", addr)}
+	}
+	if resp.GetSuccess() {
+		p.client.noteServed(pub.partitionID, addr)
+		result := pub.result(addr)
+		result.PartitionID = resp.GetPartitionId()
+		result.Offset = resp.GetOffset()
+		result.Term = resp.GetTerm()
+		result.ScheduleTS = resp.GetScheduleTs()
+		return publishOutcome{verdict: publishStored, result: result}
+	}
+
+	err = errors.New(resp.GetError())
+	if isLeaderRelatedMessage(resp.GetError()) {
+		p.client.noteRefused(pub.partitionID, addr)
+		p.client.MarkMetadataStale()
+		return publishOutcome{err: err}
+	}
+	// A duplicate of a request this very call made is the event it is meant to
+	// publish. Without such a request it is somebody else's.
+	if pub.sent.mayHaveStored() {
+		switch {
+		case resp.GetError() == duplicateAcceptedText:
+			p.client.noteServed(pub.partitionID, addr)
+			return publishOutcome{verdict: publishStored, result: pub.result(addr)}
+		case duplicateInProgress(resp.GetError()):
+			p.client.noteServed(pub.partitionID, addr)
+			return publishOutcome{verdict: publishPending, err: err}
+		}
+	}
+	return refused(publishResponseKind(resp), err)
+}
+
+// duplicateAcceptedText is the whole of a server's answer to a publish of a
+// message ID it has accepted. Any other text about a duplicate says that the
+// outcome of the earlier publish is open.
+const duplicateAcceptedText = "duplicate message_id"
+
+// duplicateInProgress reports whether a server refused a publish because an
+// earlier one with the same message ID is still being made.
+func duplicateInProgress(message string) bool {
+	return strings.HasPrefix(message, duplicateAcceptedText) && strings.Contains(message, "still in progress")
 }
 
 // exhaustedErrorKind classifies the last failure of a request for which there
@@ -318,18 +410,6 @@ func exhaustedErrorKind(err error) ErrorKind {
 	default:
 		return ErrorKindUnavailable
 	}
-}
-
-type hedgeRefusalError struct {
-	resp *types.PublishResponse
-	addr string
-}
-
-func (e *hedgeRefusalError) Error() string {
-	if e == nil || e.resp == nil {
-		return "publish refused"
-	}
-	return e.resp.GetError()
 }
 
 func publishRPCErrorKind(err error) ErrorKind {
@@ -366,32 +446,50 @@ func publishResponseKind(resp *types.PublishResponse) ErrorKind {
 }
 
 // tryPublish sends a single publish request to the given address.
-func (p *Producer) tryPublish(ctx context.Context, addr string, event *types.Event, allowDuplicate bool) (*types.PublishResponse, error) {
+func (p *Producer) tryPublish(ctx context.Context, addr string, pub *publication) (*types.PublishResponse, error) {
 	client, err := p.client.eventClientForAddress(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
 	reqCtx, cancel := p.client.requestContext(ctx)
 	defer cancel()
+	var node peer.Peer
+	pub.sent.begin()
 	start := time.Now()
 	resp, err := client.Publish(reqCtx, &types.PublishRequest{
-		Event:          event,
-		AllowDuplicate: allowDuplicate,
-	})
+		Event:          pub.event,
+		AllowDuplicate: pub.allowDuplicate,
+	}, grpc.Peer(&node))
 	// Preserve the standard context cause when gRPC encodes cancellation as
 	// a status error, so callers and the circuit breaker can recognize it.
 	if err != nil && reqCtx.Err() != nil {
 		err = reqCtx.Err()
 	}
+	if err != nil {
+		pub.sent.end(answeredOrNotSent(err, node))
+	} else {
+		// A leader that steps down while it replicates an event says so in a
+		// response, with the event in its log.
+		steppedDown := !resp.GetSuccess() && isLeaderRelatedMessage(resp.GetError()) &&
+			(resp.GetErrorCode() == int32(codes.Internal) || resp.GetErrorCode() == int32(codes.Unavailable))
+		pub.sent.end(!steppedDown)
+	}
 	p.client.observeRequest("event.publish", addr, start, err)
 	return resp, err
+}
+
+// answeredOrNotSent reports whether a failed publish cannot have stored
+// anything: the node refused it before looking at the events, or the request
+// never left. gRPC names the peer of every request that got a connection.
+func answeredOrNotSent(err error, node peer.Peer) bool {
+	return node.Addr == nil || errs.IsLeaderRelated(err) || errs.IsOverloaded(err)
 }
 
 // tryPublishWithBreaker checks the per-address circuit breaker, executes the
 // publish, and records the outcome on the breaker. It returns the response,
 // the raw error, and a boolean indicating whether the breaker itself rejected
 // the request (so callers can classify it as a transient retryable failure).
-func (p *Producer) tryPublishWithBreaker(ctx context.Context, addr string, event *types.Event, allowDuplicate bool) (*types.PublishResponse, error, bool) {
+func (p *Producer) tryPublishWithBreaker(ctx context.Context, addr string, pub *publication) (*types.PublishResponse, error, bool) {
 	cb := p.breakerForAddress(addr)
 	if cb != nil && !cb.Allow() {
 		return nil, p.breakerOpenError(addr), true
@@ -404,7 +502,7 @@ func (p *Producer) tryPublishWithBreaker(ctx context.Context, addr string, event
 			}
 		}()
 	}
-	resp, err := p.tryPublish(ctx, addr, event, allowDuplicate)
+	resp, err := p.tryPublish(ctx, addr, pub)
 	if err != nil {
 		// A node that answers that it does not lead the partition or has no
 		// room is reachable and healthy. Counting that as a failure would lock
@@ -432,7 +530,9 @@ func (p *Producer) tryPublishWithBreaker(ctx context.Context, addr string, event
 // SendBatch publishes a set of messages. Refusals of single events, including
 // a node at capacity and a quota or rate limit, are not returned as an error:
 // they are counted in BatchSendResult.ErrorCount, with the first reason in
-// BatchSendResult.Error.
+// BatchSendResult.Error. An event that the server calls a duplicate after a
+// request of the same SendBatch got no answer was stored by that request: it
+// counts as published, as it does for Send.
 func (p *Producer) SendBatch(ctx context.Context, msgs []Message) (*BatchSendResult, error) {
 	if len(msgs) == 0 {
 		return &BatchSendResult{}, nil
@@ -513,7 +613,14 @@ func (p *Producer) SendBatch(ctx context.Context, msgs []Message) (*BatchSendRes
 		// failures; those results must not be converted into N single-event
 		// RPCs. Retrying the whole batch here used to turn one duplicate into a
 		// throughput collapse.
-		resp, servedBy, fatalErr := p.publishBatchTo(ctx, group.partitionID, group.candidates, group.events, group.allowDuplicate)
+		sent := &sentRequests{}
+		resp, servedBy, fatalErr := p.publishBatchTo(ctx, group.partitionID, group.candidates, group.events, group.allowDuplicate, sent)
+		// The server may still be storing the events for a request that got no
+		// answer. That is not the last word on them.
+		for attempt := 1; attempt < p.cfg.RetryPolicy.MaxAttempts && resp.GetPublishedCount() == 0 &&
+			duplicateInProgress(resp.GetError()) && sent.mayHaveStored() && p.backOff(ctx, attempt); attempt++ {
+			resp, servedBy, fatalErr = p.publishBatchTo(ctx, group.partitionID, []string{servedBy}, group.events, group.allowDuplicate, sent)
+		}
 		if fatalErr != nil {
 			if ctx.Err() != nil {
 				return result, p.wrapErr("producer.send_batch", ErrorKindTimeout, ctx.Err())
@@ -528,7 +635,7 @@ func (p *Producer) SendBatch(ctx context.Context, msgs []Message) (*BatchSendRes
 			// No node took the batch. Sent one by one, its messages wait for
 			// a leader and are retried.
 			for _, msg := range group.msgs {
-				sendRes, sendErr := p.Send(ctx, msg)
+				sendRes, sendErr := p.send(ctx, msg, &sentRequests{unanswered: sent.mayHaveStored()})
 				if sendErr != nil {
 					result.ErrorCount++
 					result.noteError(sendErr.Error())
@@ -540,8 +647,12 @@ func (p *Producer) SendBatch(ctx context.Context, msgs []Message) (*BatchSendRes
 			continue
 		}
 
-		result.PublishedCount += resp.GetPublishedCount()
-		result.DuplicateCount += resp.GetDuplicateCount()
+		if sent.mayHaveStored() && resp.GetErrorCount() == 0 {
+			result.PublishedCount += resp.GetPublishedCount() + resp.GetDuplicateCount()
+		} else {
+			result.PublishedCount += resp.GetPublishedCount()
+			result.DuplicateCount += resp.GetDuplicateCount()
+		}
 		result.ErrorCount += resp.GetErrorCount()
 		if resp.GetErrorCount() > 0 {
 			result.noteError(resp.GetError())
@@ -609,7 +720,7 @@ func (p *Producer) SendBatch(ctx context.Context, msgs []Message) (*BatchSendRes
 // before it has looked at a single event, so the next node is asked. With
 // three replicas on three nodes every node holds every partition and two of
 // them answer this way.
-func (p *Producer) publishBatchTo(ctx context.Context, partitionID int32, candidates []string, events []*types.Event, allowDuplicate bool) (*types.PublishBatchResponse, string, error) {
+func (p *Producer) publishBatchTo(ctx context.Context, partitionID int32, candidates []string, events []*types.Event, allowDuplicate bool, sent *sentRequests) (*types.PublishBatchResponse, string, error) {
 	for _, addr := range candidates {
 		if ctx.Err() != nil {
 			return nil, "", ctx.Err()
@@ -618,7 +729,7 @@ func (p *Producer) publishBatchTo(ctx context.Context, partitionID int32, candid
 		if cb != nil && !cb.Allow() {
 			continue
 		}
-		resp, err, skip := p.publishBatchCandidate(ctx, cb, addr, events, allowDuplicate)
+		resp, err, skip := p.publishBatchCandidate(ctx, cb, addr, events, allowDuplicate, sent)
 		if skip {
 			continue
 		}
@@ -645,7 +756,7 @@ func (p *Producer) publishBatchTo(ctx context.Context, partitionID int32, candid
 	return nil, "", nil
 }
 
-func (p *Producer) publishBatchCandidate(ctx context.Context, cb *circuitbreaker.CircuitBreaker, addr string, events []*types.Event, allowDuplicate bool) (*types.PublishBatchResponse, error, bool) {
+func (p *Producer) publishBatchCandidate(ctx context.Context, cb *circuitbreaker.CircuitBreaker, addr string, events []*types.Event, allowDuplicate bool, sent *sentRequests) (*types.PublishBatchResponse, error, bool) {
 	recorded := false
 	if cb != nil {
 		defer func() {
@@ -668,14 +779,24 @@ func (p *Producer) publishBatchCandidate(ctx context.Context, cb *circuitbreaker
 		return nil, err, false
 	}
 	reqCtx, cancel := p.client.requestContext(ctx)
+	var node peer.Peer
+	sent.begin()
 	start := time.Now()
 	resp, err := client.PublishBatch(reqCtx, &types.PublishBatchRequest{
 		Events:           events,
 		AllowDuplicate:   allowDuplicate,
 		ReturnReferences: p.cfg.ReturnReferences,
-	})
+	}, grpc.Peer(&node))
 	if err != nil && reqCtx.Err() != nil {
 		err = reqCtx.Err()
+	}
+	if err != nil {
+		sent.end(answeredOrNotSent(err, node))
+	} else {
+		// A node that does not lead the partition refuses the batch with the
+		// text of a gRPC status. The other refusals in the words of a leader
+		// change come from one that stepped down with the events in its log.
+		sent.end(!refusedAsAWhole(resp) || strings.HasPrefix(resp.GetError(), "rpc error:"))
 	}
 	cancel()
 	p.releaseInFlight()
