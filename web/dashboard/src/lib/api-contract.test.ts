@@ -11,7 +11,7 @@ describe("actual Go JSON defaults", () => {
   });
   it("shows zero counters and zero-operation results", () => {
     expect(normalizeAdminResponse("/api/admin/tenant-usage", {})).toMatchObject({in_flight:0, storage_bytes:0});
-    expect(normalizeAdminResponse("/api/admin/retention/run?partition_id=0", {success:true})).toMatchObject({events_removed:0});
+    expect(normalizeAdminResponse("/api/admin/retention/run?partition_id=0", {success:true})).toMatchObject({segments_deleted:0, bytes_freed:0});
   });
   it("makes unauthorized responses recognizable by every view", async () => {
     vi.spyOn(globalThis,"fetch").mockResolvedValue(new Response("missing token",{status:401,statusText:"Unauthorized"}));
