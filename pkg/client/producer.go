@@ -134,7 +134,7 @@ func (p *Producer) Send(ctx context.Context, msg Message) (*SendResult, error) {
 			}
 		}
 
-		partitionID, route, err := p.resolveRouteForMessage(msg)
+		partitionID, route, err := p.resolveRouteForMessage(ctx, msg)
 		if err != nil {
 			lastErr = err
 			continue
@@ -357,7 +357,7 @@ func publishResponseKind(resp *types.PublishResponse) ErrorKind {
 
 // tryPublish sends a single publish request to the given address.
 func (p *Producer) tryPublish(ctx context.Context, addr string, event *types.Event, allowDuplicate bool) (*types.PublishResponse, error) {
-	client, err := p.client.eventClientForAddress(addr)
+	client, err := p.client.eventClientForAddress(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -462,7 +462,10 @@ func (p *Producer) SendBatch(ctx context.Context, msgs []Message) (*BatchSendRes
 			continue
 		}
 
-		partitionID, route, err := p.resolveRouteForMessage(msg)
+		partitionID, route, err := p.resolveRouteForMessage(ctx, msg)
+		if ctx.Err() != nil {
+			return result, p.wrapErr("producer.send_batch", ErrorKindTimeout, ctx.Err())
+		}
 		if err != nil || len(route.CandidateAddresses) == 0 {
 			result.ErrorCount++
 			if err == nil {
@@ -641,9 +644,11 @@ func (p *Producer) publishBatchCandidate(ctx context.Context, cb *circuitbreaker
 			}
 		}()
 	}
-	client, err := p.client.eventClientForAddress(addr)
+	client, err := p.client.eventClientForAddress(ctx, addr)
 	if err != nil {
-		if cb != nil {
+		// A caller that stops waiting for a connection says nothing about
+		// the node.
+		if cb != nil && ctx.Err() == nil {
 			cb.RecordFailure()
 			recorded = true
 		}
@@ -691,9 +696,9 @@ func refusedAsAWhole(resp *types.PublishBatchResponse) bool {
 		resp.GetErrorCount() > 0 && isLeaderRelatedMessage(resp.GetError())
 }
 
-func (p *Producer) resolveRouteForMessage(msg Message) (int32, *Route, error) {
+func (p *Producer) resolveRouteForMessage(ctx context.Context, msg Message) (int32, *Route, error) {
 	if msg.PartitionID != nil {
-		route, err := p.client.RouteForPartition(*msg.PartitionID)
+		route, err := p.client.RouteForPartitionContext(ctx, *msg.PartitionID)
 		return *msg.PartitionID, route, err
 	}
 
@@ -717,7 +722,7 @@ func (p *Producer) resolveRouteForMessage(msg Message) (int32, *Route, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	route, err := p.client.RouteForPartition(partitionID)
+	route, err := p.client.RouteForPartitionContext(ctx, partitionID)
 	return partitionID, route, err
 }
 

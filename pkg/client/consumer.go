@@ -251,7 +251,7 @@ func (c *Consumer) runPartition(ctx context.Context) error {
 		}
 		moved = false
 
-		candidates := c.candidateAddresses()
+		candidates := c.candidateAddresses(ctx)
 		if len(candidates) == 0 {
 			return c.wrapErr("consumer.run", ErrorKindValidation, fmt.Errorf("no candidate node addresses"))
 		}
@@ -296,7 +296,7 @@ func (c *Consumer) runPartition(ctx context.Context) error {
 	}
 }
 
-func (c *Consumer) candidateAddresses() []string {
+func (c *Consumer) candidateAddresses(ctx context.Context) []string {
 	seen := map[string]struct{}{}
 	out := make([]string, 0, len(c.client.pool.Addresses())+3)
 
@@ -305,7 +305,7 @@ func (c *Consumer) candidateAddresses() []string {
 		seen[c.cfg.NodeAddress] = struct{}{}
 	}
 	if c.cfg.PartitionID >= 0 {
-		route, err := c.client.RouteForPartition(c.cfg.PartitionID)
+		route, err := c.client.RouteForPartitionContext(ctx, c.cfg.PartitionID)
 		if err == nil {
 			for _, addr := range route.CandidateAddresses {
 				if _, exists := seen[addr]; exists || addr == "" {
@@ -327,7 +327,7 @@ func (c *Consumer) candidateAddresses() []string {
 }
 
 func (c *Consumer) consumeFromNode(ctx context.Context, addr string) error {
-	eventClient, err := c.client.eventClientForAddress(addr)
+	eventClient, err := c.client.eventClientForAddress(ctx, addr)
 	if err != nil {
 		return c.wrapErr("consumer.node_client", ErrorKindTransport, err)
 	}

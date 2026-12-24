@@ -84,7 +84,7 @@ func (c *Client) Replay(ctx context.Context, req ReplayRequest, handler ReplayHa
 	}
 
 	protoReq := req.toProto()
-	route, err := c.RouteForPartition(req.PartitionID)
+	route, err := c.RouteForPartitionContext(ctx, req.PartitionID)
 	if err != nil {
 		return wrapError("client.replay", ErrorKindMetadataStale, err)
 	}
@@ -94,7 +94,7 @@ func (c *Client) Replay(ctx context.Context, req ReplayRequest, handler ReplayHa
 		if ctx.Err() != nil {
 			return wrapError("client.replay", ErrorKindTimeout, ctx.Err())
 		}
-		eventClient, clientErr := c.eventClientForAddress(addr)
+		eventClient, clientErr := c.eventClientForAddress(ctx, addr)
 		if clientErr != nil {
 			lastErr = clientErr
 			continue
@@ -293,7 +293,7 @@ func (c *Client) ReplayToLive(ctx context.Context, replayReq ReplayRequest, live
 }
 
 func (c *Client) getPartitionInfo(ctx context.Context, partitionID int32) (*types.PartitionInfo, error) {
-	route, err := c.RouteForPartition(partitionID)
+	route, err := c.RouteForPartitionContext(ctx, partitionID)
 	if err != nil {
 		return nil, err
 	}
@@ -302,7 +302,7 @@ func (c *Client) getPartitionInfo(ctx context.Context, partitionID int32) (*type
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		partitionClient, clientErr := c.partitionClientForAddress(addr)
+		partitionClient, clientErr := c.partitionClientForAddress(ctx, addr)
 		if clientErr != nil {
 			lastErr = clientErr
 			continue
@@ -328,7 +328,7 @@ func (c *Client) getPartitionInfo(ctx context.Context, partitionID int32) (*type
 
 // getWALStatus fetches WAL status for a partition from one of the candidate nodes.
 func (c *Client) getWALStatus(ctx context.Context, partitionID int32) (*types.WALStatus, error) {
-	route, err := c.RouteForPartition(partitionID)
+	route, err := c.RouteForPartitionContext(ctx, partitionID)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +337,7 @@ func (c *Client) getWALStatus(ctx context.Context, partitionID int32) (*types.WA
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		partitionClient, clientErr := c.partitionClientForAddress(addr)
+		partitionClient, clientErr := c.partitionClientForAddress(ctx, addr)
 		if clientErr != nil {
 			lastErr = clientErr
 			continue

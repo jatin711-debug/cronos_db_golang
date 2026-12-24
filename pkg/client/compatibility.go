@@ -62,7 +62,7 @@ func (c *Client) DetectCapabilities(ctx context.Context) (Capabilities, error) {
 	}
 
 	addr := addresses[0]
-	partitionClient, err := c.partitionClientForAddress(addr)
+	partitionClient, err := c.partitionClientForAddress(ctx, addr)
 	if err == nil {
 		reqCtx, cancel := c.requestContext(ctx)
 		start := time.Now()
@@ -80,7 +80,7 @@ func (c *Client) DetectCapabilities(ctx context.Context) (Capabilities, error) {
 		}
 	}
 
-	eventClient, eventErr := c.eventClientForAddress(addr)
+	eventClient, eventErr := c.eventClientForAddress(ctx, addr)
 	if eventErr != nil {
 		if err != nil {
 			return caps, wrapError("client.capabilities", ErrorKindTransport, err)
@@ -148,7 +148,7 @@ func (c *Client) probeReplay(ctx context.Context, addr string, info *types.Parti
 		return false
 	}
 
-	eventClient, err := c.eventClientForAddress(addr)
+	eventClient, err := c.eventClientForAddress(ctx, addr)
 	if err != nil {
 		return false
 	}
