@@ -25,7 +25,6 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 	// not before. Until then it delivers nothing, the log may still change,
 	// and a timer holds its event: scheduled on every replica, the events that
 	// wait to come due were held in memory once for each of them.
-	snapshotMgr := NewSnapshotManager(partition.DataDir, partition.ID)
 	if !partition.replicated {
 		if err := pm.replayWALTimers(partition); err != nil {
 			return err
@@ -133,18 +132,11 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 		}
 	})
 
-	// Start periodic snapshot creation (every 5 minutes)
-	partition.background.Add(1)
-	utils.GoSafe("partition-snapshot-loop", func() {
-		defer partition.background.Done()
-		snapshotMgr.StartPeriodicSnapshots(partition, 5*time.Minute)
-	})
-
 	return nil
 }
 
-// StartPartition starts background workers (scheduler, delivery, compaction,
-// snapshot) for an existing partition, replaying WAL timers as needed.
+// StartPartition starts background workers (scheduler, delivery, compaction)
+// for an existing partition, replaying WAL timers as needed.
 func (pm *PartitionManager) StartPartition(partitionID int32) error {
 	pm.lockSettled(partitionID)
 	partition, exists := pm.partitions[partitionID]

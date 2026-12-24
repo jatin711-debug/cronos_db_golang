@@ -176,7 +176,6 @@ graph LR
     partition --> consumer
     partition --> delivery
     partition --> replication
-    partition --> snapshot[internal/partition/snapshot.go<br/>recovery snapshot.json]
 
     replication --> mtls[internal/replication/mtls.go]
     cluster --> raft_pkg[hashicorp/raft]

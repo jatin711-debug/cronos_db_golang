@@ -15,7 +15,6 @@ The partition module is the core execution unit that groups WAL, scheduler, dedu
 - [internal/partition/retention.go](../../../internal/partition/retention.go) — `PruneWAL` (compaction, retention and operator pruning; leader-only and log-start-only in a cluster) and `FollowLogStart` on followers.
 - [internal/partition/disk_pressure.go](../../../internal/partition/disk_pressure.go) — disk-pressure monitoring, emergency compaction callback.
 - [internal/partition/backpressure.go](../../../internal/partition/backpressure.go) — admission control across ready queue, timing wheel depth, and in-flight deliveries.
-- [internal/partition/snapshot.go](../../../internal/partition/snapshot.go) — partition-recovery `snapshot.json` (HWM + consumer offsets); distinct from the gRPC `ReplicationService.Snapshot` install path used for follower bootstrap.
 - [internal/partition/changefeed.go](../../../internal/partition/changefeed.go), [backup.go](../../../internal/partition/backup.go) — the leader-only change feed and its stored position ([cdc.md](cdc.md)); the node-wide backup, which includes `changefeed.json` and cuts all partitions' logs at one instant.
 - [internal/partition/lifecycle.go](../../../internal/partition/lifecycle.go), [replicated_lifecycle.go](../../../internal/partition/replicated_lifecycle.go) — lifecycle index, mutation/delivery exclusion and replicated activation.
 - [internal/partition/term_start.go](../../../internal/partition/term_start.go) — durable format marker and current-term leadership proof.
