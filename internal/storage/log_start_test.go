@@ -257,3 +257,35 @@ func TestWAL_InterruptedTruncationLeavesNoHole(t *testing.T) {
 		})
 	}
 }
+
+// Retention on a standalone log can remove the last closed segments while one
+// before them waits for its events. The active segment, which may hold nothing
+// yet, is then all that says how far the log got. Opening the log took it for
+// a leftover, removed it, and gave the offsets of finished events to new ones.
+func TestWAL_OffsetsOfPrunedEventsAreNotReused(t *testing.T) {
+	dir := t.TempDir()
+	w := oneEventSegments(t, dir, 4)
+	if n, err := w.Prune(context.Background(), PruneOptions{AllCompleted: true}, func(e *types.Event) bool { return e.Offset > 0 }); err != nil || n != 3 {
+		t.Fatalf("pruned %d segments, want 3: %v", n, err)
+	}
+	for _, when := range []string{"after pruning", "after a restart"} {
+		if next, last := w.GetNextOffset(), w.GetLastOffset(); next != 4 || last != 3 {
+			t.Fatalf("%s the log ends at offset %d and continues at %d, want 3 and 4", when, last, next)
+		}
+		if got := fmt.Sprint(offsetsOf(t, w)); got != "[0]" {
+			t.Fatalf("%s the log holds offsets %s", when, got)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		if w, err = NewWAL(dir, 0, damageConfig, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer w.Close()
+	event := &types.Event{MessageId: "new", Topic: "orders", Payload: []byte("x"), ScheduleTs: 1}
+	if err := w.AppendEvent(event); err != nil || event.Offset != 4 {
+		t.Fatalf("a new event got offset %d, want 4: %v", event.Offset, err)
+	}
+}

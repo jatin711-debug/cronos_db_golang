@@ -481,11 +481,16 @@ func (w *WAL) judgeInvalidTails() error {
 		}
 	}
 
-	// A rotation shortly before a crash can leave an empty segment that begins
-	// after the offsets of a write that was lost with the crash.
+	// A repair that cut the last segment with records can leave an empty one
+	// that begins after the offsets it gave up. The log goes on where the
+	// records end. An empty segment that follows one that is gone is another
+	// matter: retention removed that one, whose events were finished, and a
+	// segment before it waits for its own. Their offsets are not given out
+	// again.
 	for end >= 0 && len(w.segments) > end+1 {
 		last := w.segments[len(w.segments)-1]
-		if last.GetFirstOffset() == w.segments[end].GetLastOffset()+1 {
+		if last.GetFirstOffset() == w.segments[end].GetLastOffset()+1 ||
+			last.predecessor.first != w.segments[len(w.segments)-2].GetFirstOffset() {
 			break
 		}
 		log.Printf("[WAL-%d] Removing empty segment %s: the log ends at offset %d, before the segment begins",
@@ -629,8 +634,9 @@ func (w *WAL) GetTermForOffset(offset int64) (int64, error) {
 // It moves with the append, before the append is synced, and says nothing about
 // what other replicas hold: DurableThrough is how far this log's entries are as
 // durable as its fsync mode makes them, and Partition.AcceptedThrough how far
-// they were accepted. The event at that offset may have been pruned. A log nothing was ever written to reports
-// 0, as one with a single event does; GetLastOffset tells them apart.
+// they were accepted. The event at that offset may have been pruned. A log
+// nothing was ever written to reports 0, as one with a single event does;
+// GetLastOffset tells them apart.
 func (w *WAL) GetHighWatermark() int64 {
 	w.mu.RLock()
 	defer w.mu.RUnlock()

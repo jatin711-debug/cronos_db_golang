@@ -73,7 +73,9 @@ Storage module provides durable append-only event persistence with indexed reads
   lifecycle mode and is off by default. A replicated copy must be committed
   before the original can go. Unfinished due work and the active segment are
   never evacuated. A standalone partition without lifecycle mode may remove
-  finished segments elsewhere in its log. See the [contract](../../RETENTION_AND_EVENT_LIFECYCLE.md#retention-and-relocation).
+  finished segments elsewhere in its log, the last closed ones included. Their
+  offsets are not given out again: the log goes on where its active segment
+  begins, also after a restart. See the [contract](../../RETENTION_AND_EVENT_LIFECYCLE.md#retention-and-relocation).
 - **Retention by age and size** (`--retention-max-age-hours`, `--retention-max-size-gb`) runs hourly ([compliance/retention.go](../../../internal/compliance/retention.go)). It only picks segments; each is removed through `PartitionManager.RemoveRetainedSegment` → `Partition.PruneWAL`, with the same checks as compaction. In a cluster a replica that does not lead the partition removes nothing, and the leader removes only from the start of the log.
 - **Consumer progress follows the log.** What lies below the start of a log was finished before it was removed, so it counts as complete for every group, including one created later, and each group's completion floor is raised to the start. That also discards the per-event completion records below it.
 - **Logical identity survives physical moves.** A lifecycle successor retains

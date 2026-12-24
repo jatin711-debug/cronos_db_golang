@@ -76,7 +76,7 @@ func (pm *PartitionManager) recoverDedupFromWAL(partition *Partition) (retErr er
 
 	recovered := 0
 	// The next checkpoint is the last event the walk came by. The one at
-	// lastOffset may have been removed from the log meanwhile.
+	// lastOffset may have been pruned.
 	var reached *dedup.RecoveryPoint
 	for from := startOffset; from <= lastOffset; {
 		to := min(from+logWalkEvents-1, lastOffset)

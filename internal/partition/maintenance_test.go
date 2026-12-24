@@ -418,3 +418,54 @@ func TestMaintenanceCheckpointDuringAppendsRestoresContiguousPrefix(t *testing.T
 		}
 	}
 }
+
+// A standalone partition whose last segments were removed because their events
+// were finished goes on after those offsets when it is started again, also
+// when lifecycle records are switched on for that start.
+func TestMaintenanceRestartAfterTheLastEventsWerePruned(t *testing.T) {
+	cfg := &types.Config{DataDir: t.TempDir(), PartitionCount: 1, ReplicationFactor: 1, TickMS: 10, WheelSize: 100, SegmentSizeBytes: 1024, IndexInterval: 1, FsyncMode: "batch", DedupTTLHours: 24, BloomCapacity: 1000}
+	start := func() (*PartitionManager, *Partition) {
+		t.Helper()
+		pm := NewPartitionManager("maintenance", cfg)
+		t.Cleanup(func() { _ = pm.Close() })
+		if err := pm.CreatePartition(0, "a"); err != nil {
+			t.Fatal(err)
+		}
+		if err := pm.StartPartition(0); err != nil {
+			t.Fatal(err)
+		}
+		p, err := pm.GetInternalPartition(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pm, p
+	}
+	pm, p := start()
+	if err := p.ConsumerGroup.CreateGroup("g", "a", []int32{0}); err != nil {
+		t.Fatal(err)
+	}
+	appendMaintenanceEvent(t, p, "waiting", "a", time.Now().Add(time.Hour), 2048)
+	done := appendMaintenanceEvent(t, p, "done", "a", time.Now().Add(-time.Hour), 2048)
+	if err := p.ConsumerGroup.CommitDelivery("g", 0, []*types.Event{done}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := p.PruneWAL(context.Background(), storage.PruneOptions{AllCompleted: true}); err != nil || n != 1 {
+		t.Fatalf("pruned %d segments, want 1: %v", n, err)
+	}
+	for _, lifecycle := range []bool{false, true} {
+		if err := pm.Close(); err != nil {
+			t.Fatal(err)
+		}
+		cfg.EventLifecycle = lifecycle
+		pm, p = start()
+		if next := p.Wal.GetNextOffset(); next != done.Offset+1 {
+			t.Fatalf("lifecycle=%v: the log continues at offset %d, want %d", lifecycle, next, done.Offset+1)
+		}
+		if !p.ConsumerGroup.IsCompleted("g", 0, done.Offset) {
+			t.Fatalf("lifecycle=%v: the finished event is no longer finished", lifecycle)
+		}
+	}
+	if event := appendMaintenanceEvent(t, p, "new", "a", time.Now(), 32); event.Offset != done.Offset+1 {
+		t.Fatalf("a new event got offset %d, want %d", event.Offset, done.Offset+1)
+	}
+}
