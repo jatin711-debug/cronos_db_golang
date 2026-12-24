@@ -180,3 +180,37 @@ func TestStartupFilterRebuildDoesNotHoldUpClaims(t *testing.T) {
 		t.Fatal("no claim could be made while the filter was filled")
 	}
 }
+
+// What was counted before the filter of a store that was just opened is filled
+// stays counted. A rebuild of a filter in use starts the counts anew: they say
+// how well that filter does.
+func TestStartupFilterRebuildKeepsCounts(t *testing.T) {
+	pebble, err := NewPebbleStore(t.TempDir(), 0, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &BloomPebbleStore{pebble: pebble, bloom: NewGoBloomFilter(1000, 0.01)}
+	defer store.Close()
+	hits := func() uint64 {
+		t.Helper()
+		stats, err := store.GetStats()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stats.PebbleHits
+	}
+	for i := range 2 {
+		if duplicate, err := store.CheckAndStore("id", 1); err != nil || duplicate != (i == 1) {
+			t.Fatalf("claim %d: duplicate=%v, %v", i, duplicate, err)
+		}
+	}
+	store.rebuildWG.Add(1)
+	store.rebuildBloom()
+	if n := hits(); n != 1 {
+		t.Fatalf("%d hits after the filter was filled at the start, want 1", n)
+	}
+	store.ResetBloom()
+	if n := hits(); n != 0 {
+		t.Fatalf("%d hits after the filter was replaced, want 0", n)
+	}
+}

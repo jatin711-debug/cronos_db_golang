@@ -680,12 +680,15 @@ func (s *BloomPebbleStore) refreshBloom() {
 	}
 	s.pebble.claimMu.Lock()
 	s.bloomMu.Lock()
-	s.bloomReady.Store(false)
+	if s.bloomReady.Swap(false) {
+		// They describe the filter that is given up. At the start there was
+		// none, and claims have been counted meanwhile.
+		atomic.StoreUint64(&s.bloomHits, 0)
+		atomic.StoreUint64(&s.bloomFalsePos, 0)
+		atomic.StoreUint64(&s.pebbleHits, 0)
+	}
 	s.bloom.Reset()
 	s.bloomEpoch.Add(1)
-	atomic.StoreUint64(&s.bloomHits, 0)
-	atomic.StoreUint64(&s.bloomFalsePos, 0)
-	atomic.StoreUint64(&s.pebbleHits, 0)
 	s.bloomMu.Unlock()
 	iter, iterErr := s.pebble.db.NewIter(nil)
 	s.pebble.pendingMu.RLock()
