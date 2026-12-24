@@ -70,11 +70,7 @@ func TestConsumerGroupRebalance(t *testing.T) {
 		consCfg.AckMode = client.AckModeAuto
 		consCfg.SubscriptionID = name
 		_ = testClient.Subscribe(ctx, consCfg, func(ctx context.Context, d client.Delivery) error {
-			for _, ev := range d.Batch {
-				deliveries <- name
-				_ = ev
-			}
-			if d.Event != nil {
+			for range eventsIn(d) {
 				deliveries <- name
 			}
 			return nil
@@ -111,22 +107,16 @@ func TestConsumerGroupRebalance(t *testing.T) {
 
 	// Collect deliveries
 	timeout := time.After(30 * time.Second)
+	total := 0
 loop:
-	for {
+	for total < count {
 		select {
 		case name := <-deliveries:
 			delivered[name]++
-			if len(delivered) >= count {
-				break loop
-			}
+			total++
 		case <-timeout:
 			break loop
 		}
-	}
-
-	total := 0
-	for _, c := range delivered {
-		total += c
 	}
 	if total < count {
 		t.Fatalf("expected at least %d deliveries, got %d", count, total)

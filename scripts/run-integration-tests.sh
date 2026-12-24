@@ -94,7 +94,7 @@ export CRONOS_TEST_HTTP_ADDR="${HTTP_ADDR}"
 export CRONOS_TEST_INTEGRATION=1
 
 set +e
-go test -v ./tests/integration/...
+go test -count=1 -v ./tests/integration/...
 TEST_EXIT=$?
 set -e
 
