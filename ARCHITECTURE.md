@@ -176,7 +176,6 @@ graph LR
     partition --> consumer
     partition --> delivery
     partition --> replication
-    partition --> snapshot[internal/partition/snapshot.go<br/>recovery snapshot.json]
 
     replication --> mtls[internal/replication/mtls.go]
     cluster --> raft_pkg[hashicorp/raft]
@@ -626,12 +625,12 @@ On restart the scheduler:
 2. **Rebases `currentTick` from wall clock** so absolute fire times stay aligned after downtime (no compounding future skew).
 3. Walks the whole log from its first offset (`Wal.GetFirstOffset()`), in
    reads of at most 10,000 events and 16 MiB (`replayWALTimers` in
-   `internal/partition/manager.go`).
+   `internal/partition/replay.go`).
 4. Events with `schedule_ts > now` re-enter the hot timing wheel (or cold store).
 5. Events that are **already due** are not queued. They stay in the log, and a
    subscription reads what its group has not finished from the log when it
    starts, at the pace its consumers take it (`redriveRetained` in
-   `internal/api/handlers.go`). Nothing is delivered without a subscription,
+   `internal/api/subscribe.go`). Nothing is delivered without a subscription,
    and a backlog larger than memory does not have to fit in memory.
 
 Up to v0.10.0 a `timer_replay_checkpoint.json` was written after the walk that
@@ -666,7 +665,7 @@ flowchart TD
     D --> E["PebbleDB key: [schedule_ts:be64][offset:be64]"]
 
     F[Hydrator Loop adaptive interval] --> G[Scan Cold Store range]
-    G --> H[now+hotWindow to now+hotWindow+adaptiveLookahead]
+    G --> H[everything due by now+hotWindow+adaptiveLookahead]
     H --> I[Read full event from WAL via EventReader]
     I --> C
 ```
@@ -872,9 +871,9 @@ stateDiagram-v2
     HalfOpen --> Open : Trial failure
 ```
 
-- **Closed**: Normal operation; failures counted
+- **Closed**: Normal operation; failed sends and nacks counted as failures, sends and acks as successes. A missed ack deadline counts as neither
 - **Open**: Skips dispatch to dead subscriber; fast-fail
-- **HalfOpen**: Allows one trial after cooldown; re-closes on success
+- **HalfOpen**: Lets deliveries through after the cooldown; the first success closes it, the first failure opens it again
 
 **Configuration:**
 - `CircuitBreakerFailureThreshold` (default 0.5): failure rate to trip
@@ -947,14 +946,15 @@ The Dead Letter Queue uses **append-only binary segments** instead of JSON files
 | Feature | Implementation |
 |---------|---------------|
 | **Header** | 64-byte header with `"CRNDLQ1"` magic |
-| **Records** | Binary format identical to WAL (length + CRC32 + payload) |
+| **Records** | Length + CRC32 + payload; the payload is JSON, encrypted when encryption at rest is on |
 | **Writes** | Each entry is written to the file and synced when it is recorded; there is no write buffer |
 | **Rotation** | 64MB per segment file |
 | **Recovery** | On startup, scan `dlq/` directory and replay all `.dlq` segments |
 
-**Benefits over JSON:**
-- Smaller on disk: no base64 or JSON overhead (not measured here)
-- Faster append (no marshal/unmarshal)
+**Compared with one JSON file:**
+- An append writes one record, not the whole file
+- No saving in size: the entry in a record is still JSON, with the event's
+  payload in base64 (`DLQEntry` in `internal/delivery/dlq.go`)
 - CRC32 integrity per record
 - Easy to segment and archive
 
@@ -980,11 +980,11 @@ graph TB
     end
 
     subgraph Offset Store via PebbleDB
-        O1[order-processors:P0 = offset 45230]
-        O2[order-processors:P1 = offset 12891]
-        O3[order-processors:P2 = offset 78432]
-        O4[order-processors:meta = group metadata + assignments]
-        O5[order-processors:txn:ID = commit ID, not written by the Ack path]
+        O1["off:... = committed offset of a group on a partition"]
+        O2["floor:... = completion floor of a group on a partition"]
+        O3["done:... = completions above the floor, in blocks"]
+        O4["grp:order-processors = group metadata + assignments"]
+        O5["cid:ID = commit ID, not written by the Ack path"]
     end
 
     subgraph Offset Commit Pipeline
@@ -997,7 +997,7 @@ graph TB
     M2 -->|CommitOffset| PEN
     M3 -->|CommitOffset| PEN
     PEN -->|dirty flag| FL
-    FL -->|batch.Commit NoSync| DB
+    FL -->|batch.Commit Sync| DB
 ```
 
 **Persisted state in `OffsetStore`:**
@@ -1953,10 +1953,10 @@ Where this section and those two differ, they are right.
 
 | | |
 |--|--|
-| **What works today** | Credits, in-flight caps, circuit breakers, retry heap, and durable DLQ after max retries. An event the push path cannot hand over (no credits, in-flight cap, full worker queue, failed send, subscriber disconnect) stays in the WAL and its offset range is queued for redrive; each subscription re-reads exactly that range when credits return. A new subscription first drains the backlog from its group's committed offset at the pace its credits allow. A slow sweep from the first incomplete offset remains as a safety net. Dead-lettered events are recorded complete for the group, so they are not delivered again. |
+| **What works today** | Credits, in-flight caps, circuit breakers, retry heap, and durable DLQ after max retries. An event the push path cannot hand over (no credits, a consumer that does not read, in-flight cap, full worker queue, failed send, subscriber disconnect) stays in the WAL and its offset range is queued for redrive; each subscription re-reads exactly that range when credits return. A new subscription first drains the backlog from its group's committed offset at the pace its credits allow. A slow sweep from the first incomplete offset remains as a safety net. Dead-lettered events are recorded complete for the group, so they are not delivered again. |
 | **What is not covered** | Redrive runs inside a subscription stream: a group with no connected subscriber makes no progress until one connects. Redelivery does not preserve offset order, and at-least-once duplicates remain possible after a crash or ack timeout. The leader sends each group's progress to the followers on its maintenance tick (`SyncConsumerProgress`), so what was finished since the last tick may be delivered again after a failover, and a handoff of a partition with one replica does not carry it. |
 | **Operator impact** | `cronos_dispatcher_backpressure_skips_total{partition,reason}` now counts events that were deferred to redrive, not events that need a reconnect. Sustained growth means consumers are slower than publishers. |
-| **Code** | `internal/delivery/redrive.go`, `internal/delivery/dispatcher.go` (`dispatchGroupBatch`), `internal/api/handlers.go` (`redriveRetained`) |
+| **Code** | `internal/delivery/redrive.go`, `internal/delivery/dispatch.go` (`dispatchGroupBatch`), `internal/delivery/sender.go`, `internal/api/subscribe.go` (`redriveRetained`) |
 | **Feature doc** | [docs/architecture/features/delivery.md](docs/architecture/features/delivery.md) |
 
 ### Other known limits

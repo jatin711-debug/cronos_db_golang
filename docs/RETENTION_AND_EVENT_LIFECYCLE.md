@@ -50,7 +50,21 @@ terminal. An unresolved mutation cannot release a prefix, report success,
 reach public replay, or cause repeated evacuation of a pinned segment.
 
 The delivery gate excludes a mutation through durable local append and index
-update. In a cluster, the append lock preserves WAL order while replication
+update. It is held while an event is looked at, not while it is written to its
+consumer, which takes as long as the consumer does. No delivery starts after a
+cancellation was acknowledged all the same:
+
+- Only an event that is not due can be changed, and only a due one is
+  dispatched. An event that waits for its consumer is looked at once more under
+  the gate when its turn comes.
+- An event on its way to a consumer is refused with `FailedPrecondition`, also
+  when the clock has been set back to before it was due.
+- Replay sends events that are not due. A mutation waits for a replay that is
+  sending that very event, for 5 s at most and with no lock held, and then
+  answers `Unavailable` with nothing changed.
+
+A consumer or replay reader that stops reading therefore holds up mutations of
+the one event it is being sent, and no publish, delivery or compaction. In a cluster, the append lock preserves WAL order while replication
 runs. Success requires durable acknowledgement by the configured replicas.
 Timeout after append has an unknown outcome: the record is held until catch-up
 proves its acceptance or another leader's suffix replaces it. A later retry

@@ -81,7 +81,7 @@ type Partition struct {
 	CreatedTS time.Time
 	// UpdatedTS is when partition metadata (e.g. bounds) was last updated.
 	UpdatedTS time.Time
-	// deliveryQuit is closed to stop delivery, compaction, and snapshot loops.
+	// deliveryQuit is closed to stop the delivery and compaction loops.
 	deliveryQuit chan struct{}
 	started      bool
 	background   sync.WaitGroup
