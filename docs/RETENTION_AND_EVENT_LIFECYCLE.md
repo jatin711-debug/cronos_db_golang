@@ -115,8 +115,14 @@ budget. It does not bypass disk admission, unresolved mutations, unfinished due
 work, change-feed progress or durable dead-letter replication. The active
 segment is not evacuated.
 
-A replicated evacuation uses the append lock and replicates its durable
-replacement in WAL order. It cannot prune the predecessor until quorum
+A pass reads whole segments, and publishes, mutations and deliveries go on
+meanwhile. They wait only while a segment is removed or an event is moved. The
+leadership, the accepted boundary and dead-letter replication are checked again
+then; a pass ends, with an error, when the leadership of the partition has
+changed since it began.
+
+A replicated evacuation takes the append lock for each event it moves, as a
+mutation does, and replicates its durable replacement in WAL order. It cannot prune the predecessor until quorum
 acceptance. An interrupted pass stages at most the budget it was given;
 catch-up resolves that state, and a later pass does not duplicate the copy.
 The leader advertises the new log start only after proving retention safe.

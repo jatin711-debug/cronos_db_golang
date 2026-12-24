@@ -37,6 +37,7 @@ The partition module is the core execution unit that groups WAL, scheduler, dedu
 - Opening, starting and promoting a partition read its log, which takes as long as the log is long. The manager lock is not held for it: the partition is marked, requests for it wait until the mark is gone, and the node's other partitions go on. At most two partitions (`maxLogWalks`) are read at a time, for the memory it takes; the next ones wait for a turn.
 - Partition storage uses WAL v2 and default fsync mode `batch`.
 - Epoch handling fences stale leaders; `ReplicateMu` preserves offset order on the RF>1 write path only.
+- A pruning pass reads the segments that may go without `ReplicateMu` or the lifecycle gate, and takes them to remove a segment or to move an event. Between the two it holds `pruneMu`, which comes before both.
 - Admission control and disk monitor prevent overload and trigger emergency compaction.
 - `--event-lifecycle` enables future-event state queries, cancellation and
   rescheduling. The disk-backed index tracks heads without payloads and is
