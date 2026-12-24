@@ -115,7 +115,10 @@ func (r *BatchSendResult) noteError(reason string) {
 	}
 }
 
-// DeliveryCallback is invoked for async sends after completion (success or error).
+// DeliveryCallback is invoked for async sends after completion (success or
+// error). It runs on one of the AsyncWorkers, which publishes nothing else
+// until it returns. It must not call Producer.Close, which waits for the
+// callbacks to return and so never does; use a new goroutine for that.
 type DeliveryCallback func(*SendResult, error)
 
 // Partitioner maps a partition key to a partition ID given the current partition count.
@@ -164,8 +167,10 @@ type ProducerConfig struct {
 	MaxInFlight int
 	// MaxQueuedBytes caps total payload bytes waiting in the async queue.
 	MaxQueuedBytes int64
-	// CircuitBreaker is reserved and currently unused. Configure
-	// client.Config.CircuitBreaker for publish gates instead.
+	// CircuitBreaker has no effect.
+	//
+	// Deprecated: configure Config.CircuitBreaker, which the producers of a
+	// client share.
 	CircuitBreaker CircuitBreakerConfig
 	// Hedging optionally issues parallel hedged requests after a delay (see HedgingPolicy).
 	Hedging HedgingPolicy

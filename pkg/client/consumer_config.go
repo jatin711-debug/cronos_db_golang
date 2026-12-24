@@ -199,15 +199,19 @@ type ConsumerConfig struct {
 	// checkpoints).
 	CheckpointStore OffsetCheckpointStore
 	// ResumeCheckpoint loads StartOffset from CheckpointStore when true, a
-	// checkpoint exists, StartOffset is negative and PartitionID is pinned
-	// (not -1).
+	// checkpoint exists and StartOffset is negative. With PartitionID -1 every
+	// partition resumes from its own checkpoint. It does not apply when the
+	// client knows neither the partitions nor Config.PartitionCount and lets
+	// the server choose one.
 	ResumeCheckpoint bool
 	// MaxPayloadBytes skips deliveries whose payload is larger than this
 	// without calling the handler; with AckModeAuto they are acknowledged as
 	// failed, so the server retries them and finally dead-letters them.
 	// 0 uses the client's MaxRecvMsgSize.
 	MaxPayloadBytes int
-	// PreferredCodec is the default codec for Delivery.Decode helpers.
+	// PreferredCodec has no effect.
+	//
+	// Deprecated: pass the codec to Delivery.Decode or DecodePayload instead.
 	PreferredCodec Codec
 
 	// NodeAddress optionally pins the initial subscribe attempt to a specific node.
@@ -280,12 +284,7 @@ func DefaultConsumerConfig(topic, consumerGroup string) ConsumerConfig {
 
 func (c ConsumerConfig) withDefaults() ConsumerConfig {
 	out := c
-	if out.PartitionID == 0 && c.PartitionID == 0 {
-		// Keep explicit partition 0 if user passed it.
-	}
-	if out.StartOffset == 0 && c.StartOffset == 0 {
-		// Keep explicit offset 0 if user passed it.
-	}
+	// PartitionID and StartOffset keep their zero values: both are valid.
 	if out.MaxBufferSize == 0 {
 		out.MaxBufferSize = 1024
 	}
