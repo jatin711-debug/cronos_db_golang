@@ -78,6 +78,7 @@ type schemaCluster interface {
 	IsLeader() bool
 	MetadataCurrent() bool
 	SchemaTopic(topic string) (cluster.TopicSchemas, bool)
+	SchemaIndex() uint64
 	ProposeSchemaAppend(req cluster.SchemaAppend) (uint64, error)
 	ProposeSchemaCompatibility(topic, mode string) (uint64, error)
 	WaitSchemaApplied(ctx context.Context, index uint64) error
@@ -379,7 +380,10 @@ func (c *ClusterSchemas) registerOnLeader(req *types.RaftSchemaRequest) (*types.
 		}
 		resp := &types.RaftSchemaResponse{Version: int32(next.Version), CompatibilityMode: string(effective)}
 		if len(change.Versions) == 0 && change.Compatibility == "" {
-			return resp, nil // nothing changes
+			// Nothing changes. The caller still waits until its node has what
+			// it is told of, which it may not have applied yet.
+			resp.AppliedIndex = c.cluster.SchemaIndex()
+			return resp, nil
 		}
 		index, err := c.cluster.ProposeSchemaAppend(change)
 		if errors.Is(err, cluster.ErrSchemaConflict) && attempt < maxConflictRetries {
@@ -402,6 +406,7 @@ func (c *ClusterSchemas) setCompatibilityOnLeader(req *types.RaftSchemaRequest) 
 	}
 	resp := &types.RaftSchemaResponse{CompatibilityMode: string(mode)}
 	if state, _ := c.cluster.SchemaTopic(req.GetTopic()); state.Compatibility == string(mode) {
+		resp.AppliedIndex = c.cluster.SchemaIndex()
 		return resp, nil
 	}
 	index, err := c.cluster.ProposeSchemaCompatibility(req.GetTopic(), string(mode))
@@ -453,12 +458,12 @@ func (c *ClusterSchemas) importOnLeader(req *types.RaftSchemaRequest) (*types.Ra
 		for _, s := range offered {
 			if have, ok := byVersion[s.Version]; ok {
 				if have.Type != string(s.Type) || have.Definition != s.Definition || !bytes.Equal(have.Descriptor, s.Descriptor) {
-					return conflictResponse(topic, s.Version, req.GetFromNodeId()), nil
+					return c.conflictResponse(topic, s.Version, req.GetFromNodeId()), nil
 				}
 				continue
 			}
 			if s.Version <= latest {
-				return conflictResponse(topic, s.Version, req.GetFromNodeId()), nil
+				return c.conflictResponse(topic, s.Version, req.GetFromNodeId()), nil
 			}
 			extras = append(extras, toClusterVersion(s))
 		}
@@ -468,7 +473,10 @@ func (c *ClusterSchemas) importOnLeader(req *types.RaftSchemaRequest) (*types.Ra
 			change.Compatibility = string(mode)
 		}
 		if len(change.Versions) == 0 && change.Compatibility == "" {
-			return &types.RaftSchemaResponse{ImportResult: types.RaftSchemaImportResult_RAFT_SCHEMA_IMPORT_RESULT_PRESENT}, nil
+			return &types.RaftSchemaResponse{
+				ImportResult: types.RaftSchemaImportResult_RAFT_SCHEMA_IMPORT_RESULT_PRESENT,
+				AppliedIndex: c.cluster.SchemaIndex(),
+			}, nil
 		}
 		index, err := c.cluster.ProposeSchemaAppend(change)
 		if errors.Is(err, cluster.ErrSchemaConflict) && attempt < maxConflictRetries {
@@ -486,12 +494,13 @@ func (c *ClusterSchemas) importOnLeader(req *types.RaftSchemaRequest) (*types.Ra
 	}
 }
 
-func conflictResponse(topic string, version int, from string) *types.RaftSchemaResponse {
+func (c *ClusterSchemas) conflictResponse(topic string, version int, from string) *types.RaftSchemaResponse {
 	slog.Warn("a node's own schemas of a topic differ from the cluster's; the cluster keeps its own",
 		"topic", topic, "version", version, "from", from)
 	return &types.RaftSchemaResponse{
 		ImportResult:    types.RaftSchemaImportResult_RAFT_SCHEMA_IMPORT_RESULT_CONFLICT,
 		ConflictVersion: int32(version),
+		AppliedIndex:    c.cluster.SchemaIndex(),
 	}
 }
 
@@ -569,16 +578,22 @@ func (c *ClusterSchemas) importPass(ctx context.Context) (done bool, reason stri
 		}
 		resp, err := c.commit(ctx, c.importRequest(local))
 		if err != nil {
-			return false, status.Convert(err).Message()
+			reason = status.Convert(err).Message()
+			if status.Code(err) == codes.InvalidArgument {
+				// It is this topic that is refused, and it will be again.
+				reason = "topic " + local.Topic + ": " + reason
+				continue
+			}
+			return false, reason
 		}
 		if resp.GetImportResult() == types.RaftSchemaImportResult_RAFT_SCHEMA_IMPORT_RESULT_IMPORTED {
 			slog.Info("imported this node's own schemas of a topic into the cluster", "topic", local.Topic)
 		}
-		// commit waited for this node to apply the answer, if anything was
-		// committed; settle the topic against its copy now, or on a later pass.
+		// commit waited for this node to have applied what the answer rests on;
+		// settle the topic against its copy now, or on a later pass.
 		c.settleLocal(local)
 	}
-	return len(c.registry.LocalTopics()) == 0, ""
+	return len(c.registry.LocalTopics()) == 0, reason
 }
 
 // settleLocal settles a topic this node holds on its own against its copy of

@@ -588,6 +588,7 @@ type ClusterFSM struct {
 	// mu. onSchemaChange is told of their changes, one report at a time and
 	// in the order they are applied: notifyMu, taken before mu, orders them.
 	schemas        map[string]*TopicSchemas
+	schemaIndex    uint64 // of the last entry that changed schemas; guarded by mu
 	notifyMu       sync.Mutex
 	onSchemaChange func([]TopicSchemas)
 	// appliedIndex records the highest Raft log index whose Apply (including
@@ -683,7 +684,7 @@ func (f *ClusterFSM) Apply(l *raft.Log) interface{} {
 	switch cmd.Type {
 	case CommandTypeAppendSchemas, CommandTypeSetSchemaCompatibility:
 		// These report their result to a listener outside mu.
-		return f.applySchemaCommand(cmd)
+		return f.applySchemaCommand(cmd, l.Index)
 	}
 
 	f.mu.Lock()
@@ -910,6 +911,9 @@ func (f *ClusterFSM) Restore(rc io.ReadCloser) error {
 	}
 	f.state = &state
 	f.schemas = schemas
+	if snap.AppliedIndex > 0 {
+		f.schemaIndex = snap.AppliedIndex // the last change of a schema is no later
+	}
 	onPartitionChange, onNodeRemoved, onSchemaChange := f.onPartitionChange, f.onNodeRemoved, f.onSchemaChange
 	nodes, partitions := len(state.Nodes), len(state.Partitions)
 	topics := f.schemaTopicsLocked()

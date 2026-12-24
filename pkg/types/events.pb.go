@@ -4925,8 +4925,10 @@ type RaftSchemaResponse struct {
 	Version int32 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
 	// The topic's compatibility mode in force.
 	CompatibilityMode string `protobuf:"bytes,2,opt,name=compatibility_mode,json=compatibilityMode,proto3" json:"compatibility_mode,omitempty"`
-	// The index of the entry that committed the change, which the asking node
-	// waits to have applied before it answers; 0 when nothing was committed.
+	// The index of a metadata entry, which the asking node waits to have applied
+	// before it answers: the entry that committed the change or, when nothing had
+	// to be committed, the last that changed any schema (0 from builds up to
+	// v1.0.0-rc.1, and when there is none).
 	AppliedIndex uint64                 `protobuf:"varint,3,opt,name=applied_index,json=appliedIndex,proto3" json:"applied_index,omitempty"`
 	ImportResult RaftSchemaImportResult `protobuf:"varint,4,opt,name=import_result,json=importResult,proto3,enum=cronos_db.RaftSchemaImportResult" json:"import_result,omitempty"`
 	// IMPORT with result CONFLICT: the first version the histories differ at.

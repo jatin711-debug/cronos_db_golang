@@ -847,8 +847,10 @@ message RaftSchemaResponse {
   int32 version = 1;
   // The topic's compatibility mode in force.
   string compatibility_mode = 2;
-  // The index of the entry that committed the change, which the asking node
-  // waits to have applied before it answers; 0 when nothing was committed.
+  // The index of a metadata entry, which the asking node waits to have applied
+  // before it answers: the entry that committed the change or, when nothing had
+  // to be committed, the last that changed any schema (0 from builds up to
+  // v1.0.0-rc.1, and when there is none).
   uint64 applied_index = 3;
   RaftSchemaImportResult import_result = 4;
   // IMPORT with result CONFLICT: the first version the histories differ at.
