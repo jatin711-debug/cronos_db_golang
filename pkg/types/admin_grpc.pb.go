@@ -24,6 +24,11 @@ const (
 	AdminService_GetReplicationLag_FullMethodName   = "/cronos_db_admin.AdminService/GetReplicationLag"
 	AdminService_ListConsumerGroups_FullMethodName  = "/cronos_db_admin.AdminService/ListConsumerGroups"
 	AdminService_GetConsumerGroupLag_FullMethodName = "/cronos_db_admin.AdminService/GetConsumerGroupLag"
+	AdminService_DeleteConsumerGroup_FullMethodName = "/cronos_db_admin.AdminService/DeleteConsumerGroup"
+	AdminService_ListDeadLetters_FullMethodName     = "/cronos_db_admin.AdminService/ListDeadLetters"
+	AdminService_GetDeadLetter_FullMethodName       = "/cronos_db_admin.AdminService/GetDeadLetter"
+	AdminService_RetryDeadLetters_FullMethodName    = "/cronos_db_admin.AdminService/RetryDeadLetters"
+	AdminService_DeleteDeadLetters_FullMethodName   = "/cronos_db_admin.AdminService/DeleteDeadLetters"
 	AdminService_RunRetention_FullMethodName        = "/cronos_db_admin.AdminService/RunRetention"
 	AdminService_RunCompaction_FullMethodName       = "/cronos_db_admin.AdminService/RunCompaction"
 	AdminService_ListSchemas_FullMethodName         = "/cronos_db_admin.AdminService/ListSchemas"
@@ -50,6 +55,19 @@ type AdminServiceClient interface {
 	// GetConsumerGroupLag returns the committed-vs-high-watermark lag for a
 	// single (group, partition).
 	GetConsumerGroupLag(ctx context.Context, in *AdminConsumerGroupLag, opts ...grpc.CallOption) (*AdminConsumerGroupLagResponse, error)
+	// DeleteConsumerGroup deletes a consumer group and its progress, on the
+	// partitions this node leads and on their replicas. It is refused while the
+	// group has consumers connected. A group of the same name that is created
+	// later starts afresh.
+	DeleteConsumerGroup(ctx context.Context, in *DeleteConsumerGroupRequest, opts ...grpc.CallOption) (*DeleteConsumerGroupResponse, error)
+	// ListDeadLetters, GetDeadLetter, RetryDeadLetters and DeleteDeadLetters work
+	// on the dead letters of one partition, on the node that leads it.
+	ListDeadLetters(ctx context.Context, in *ListDeadLettersRequest, opts ...grpc.CallOption) (*ListDeadLettersResponse, error)
+	GetDeadLetter(ctx context.Context, in *GetDeadLetterRequest, opts ...grpc.CallOption) (*GetDeadLetterResponse, error)
+	// RetryDeadLetters delivers dead letters to their consumer group again. It
+	// needs a consumer of the group to be connected.
+	RetryDeadLetters(ctx context.Context, in *RetryDeadLettersRequest, opts ...grpc.CallOption) (*RetryDeadLettersResponse, error)
+	DeleteDeadLetters(ctx context.Context, in *DeleteDeadLettersRequest, opts ...grpc.CallOption) (*DeleteDeadLettersResponse, error)
 	// RunRetention runs age/size-based retention once. partition_id 0 means all
 	// local partitions.
 	RunRetention(ctx context.Context, in *RunRetentionRequest, opts ...grpc.CallOption) (*RunRetentionResponse, error)
@@ -119,6 +137,56 @@ func (c *adminServiceClient) GetConsumerGroupLag(ctx context.Context, in *AdminC
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(AdminConsumerGroupLagResponse)
 	err := c.cc.Invoke(ctx, AdminService_GetConsumerGroupLag_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *adminServiceClient) DeleteConsumerGroup(ctx context.Context, in *DeleteConsumerGroupRequest, opts ...grpc.CallOption) (*DeleteConsumerGroupResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteConsumerGroupResponse)
+	err := c.cc.Invoke(ctx, AdminService_DeleteConsumerGroup_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *adminServiceClient) ListDeadLetters(ctx context.Context, in *ListDeadLettersRequest, opts ...grpc.CallOption) (*ListDeadLettersResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListDeadLettersResponse)
+	err := c.cc.Invoke(ctx, AdminService_ListDeadLetters_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *adminServiceClient) GetDeadLetter(ctx context.Context, in *GetDeadLetterRequest, opts ...grpc.CallOption) (*GetDeadLetterResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetDeadLetterResponse)
+	err := c.cc.Invoke(ctx, AdminService_GetDeadLetter_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *adminServiceClient) RetryDeadLetters(ctx context.Context, in *RetryDeadLettersRequest, opts ...grpc.CallOption) (*RetryDeadLettersResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RetryDeadLettersResponse)
+	err := c.cc.Invoke(ctx, AdminService_RetryDeadLetters_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *adminServiceClient) DeleteDeadLetters(ctx context.Context, in *DeleteDeadLettersRequest, opts ...grpc.CallOption) (*DeleteDeadLettersResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteDeadLettersResponse)
+	err := c.cc.Invoke(ctx, AdminService_DeleteDeadLetters_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -203,6 +271,19 @@ type AdminServiceServer interface {
 	// GetConsumerGroupLag returns the committed-vs-high-watermark lag for a
 	// single (group, partition).
 	GetConsumerGroupLag(context.Context, *AdminConsumerGroupLag) (*AdminConsumerGroupLagResponse, error)
+	// DeleteConsumerGroup deletes a consumer group and its progress, on the
+	// partitions this node leads and on their replicas. It is refused while the
+	// group has consumers connected. A group of the same name that is created
+	// later starts afresh.
+	DeleteConsumerGroup(context.Context, *DeleteConsumerGroupRequest) (*DeleteConsumerGroupResponse, error)
+	// ListDeadLetters, GetDeadLetter, RetryDeadLetters and DeleteDeadLetters work
+	// on the dead letters of one partition, on the node that leads it.
+	ListDeadLetters(context.Context, *ListDeadLettersRequest) (*ListDeadLettersResponse, error)
+	GetDeadLetter(context.Context, *GetDeadLetterRequest) (*GetDeadLetterResponse, error)
+	// RetryDeadLetters delivers dead letters to their consumer group again. It
+	// needs a consumer of the group to be connected.
+	RetryDeadLetters(context.Context, *RetryDeadLettersRequest) (*RetryDeadLettersResponse, error)
+	DeleteDeadLetters(context.Context, *DeleteDeadLettersRequest) (*DeleteDeadLettersResponse, error)
 	// RunRetention runs age/size-based retention once. partition_id 0 means all
 	// local partitions.
 	RunRetention(context.Context, *RunRetentionRequest) (*RunRetentionResponse, error)
@@ -242,6 +323,21 @@ func (UnimplementedAdminServiceServer) ListConsumerGroups(context.Context, *Admi
 }
 func (UnimplementedAdminServiceServer) GetConsumerGroupLag(context.Context, *AdminConsumerGroupLag) (*AdminConsumerGroupLagResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetConsumerGroupLag not implemented")
+}
+func (UnimplementedAdminServiceServer) DeleteConsumerGroup(context.Context, *DeleteConsumerGroupRequest) (*DeleteConsumerGroupResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DeleteConsumerGroup not implemented")
+}
+func (UnimplementedAdminServiceServer) ListDeadLetters(context.Context, *ListDeadLettersRequest) (*ListDeadLettersResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListDeadLetters not implemented")
+}
+func (UnimplementedAdminServiceServer) GetDeadLetter(context.Context, *GetDeadLetterRequest) (*GetDeadLetterResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetDeadLetter not implemented")
+}
+func (UnimplementedAdminServiceServer) RetryDeadLetters(context.Context, *RetryDeadLettersRequest) (*RetryDeadLettersResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method RetryDeadLetters not implemented")
+}
+func (UnimplementedAdminServiceServer) DeleteDeadLetters(context.Context, *DeleteDeadLettersRequest) (*DeleteDeadLettersResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DeleteDeadLetters not implemented")
 }
 func (UnimplementedAdminServiceServer) RunRetention(context.Context, *RunRetentionRequest) (*RunRetentionResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RunRetention not implemented")
@@ -368,6 +464,96 @@ func _AdminService_GetConsumerGroupLag_Handler(srv interface{}, ctx context.Cont
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(AdminServiceServer).GetConsumerGroupLag(ctx, req.(*AdminConsumerGroupLag))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AdminService_DeleteConsumerGroup_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteConsumerGroupRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AdminServiceServer).DeleteConsumerGroup(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AdminService_DeleteConsumerGroup_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AdminServiceServer).DeleteConsumerGroup(ctx, req.(*DeleteConsumerGroupRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AdminService_ListDeadLetters_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListDeadLettersRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AdminServiceServer).ListDeadLetters(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AdminService_ListDeadLetters_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AdminServiceServer).ListDeadLetters(ctx, req.(*ListDeadLettersRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AdminService_GetDeadLetter_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetDeadLetterRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AdminServiceServer).GetDeadLetter(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AdminService_GetDeadLetter_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AdminServiceServer).GetDeadLetter(ctx, req.(*GetDeadLetterRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AdminService_RetryDeadLetters_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RetryDeadLettersRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AdminServiceServer).RetryDeadLetters(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AdminService_RetryDeadLetters_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AdminServiceServer).RetryDeadLetters(ctx, req.(*RetryDeadLettersRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AdminService_DeleteDeadLetters_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteDeadLettersRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AdminServiceServer).DeleteDeadLetters(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AdminService_DeleteDeadLetters_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AdminServiceServer).DeleteDeadLetters(ctx, req.(*DeleteDeadLettersRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -506,6 +692,26 @@ var AdminService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetConsumerGroupLag",
 			Handler:    _AdminService_GetConsumerGroupLag_Handler,
+		},
+		{
+			MethodName: "DeleteConsumerGroup",
+			Handler:    _AdminService_DeleteConsumerGroup_Handler,
+		},
+		{
+			MethodName: "ListDeadLetters",
+			Handler:    _AdminService_ListDeadLetters_Handler,
+		},
+		{
+			MethodName: "GetDeadLetter",
+			Handler:    _AdminService_GetDeadLetter_Handler,
+		},
+		{
+			MethodName: "RetryDeadLetters",
+			Handler:    _AdminService_RetryDeadLetters_Handler,
+		},
+		{
+			MethodName: "DeleteDeadLetters",
+			Handler:    _AdminService_DeleteDeadLetters_Handler,
 		},
 		{
 			MethodName: "RunRetention",

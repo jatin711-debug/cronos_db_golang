@@ -1000,6 +1000,802 @@ func (x *AdminConsumerGroupLagResponse) GetLag() int64 {
 	return 0
 }
 
+type DeleteConsumerGroupRequest struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	GroupId string                 `protobuf:"bytes,1,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	// Unset means every partition this node leads; 0 is partition 0.
+	PartitionId   *int32 `protobuf:"varint,2,opt,name=partition_id,json=partitionId,proto3,oneof" json:"partition_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteConsumerGroupRequest) Reset() {
+	*x = DeleteConsumerGroupRequest{}
+	mi := &file_proto_admin_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteConsumerGroupRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteConsumerGroupRequest) ProtoMessage() {}
+
+func (x *DeleteConsumerGroupRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_admin_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteConsumerGroupRequest.ProtoReflect.Descriptor instead.
+func (*DeleteConsumerGroupRequest) Descriptor() ([]byte, []int) {
+	return file_proto_admin_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *DeleteConsumerGroupRequest) GetGroupId() string {
+	if x != nil {
+		return x.GroupId
+	}
+	return ""
+}
+
+func (x *DeleteConsumerGroupRequest) GetPartitionId() int32 {
+	if x != nil && x.PartitionId != nil {
+		return *x.PartitionId
+	}
+	return 0
+}
+
+type DeleteConsumerGroupResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The partitions the group was deleted on, or had been deleted on before.
+	Partitions    []*DeletedGroupPartition `protobuf:"bytes,1,rep,name=partitions,proto3" json:"partitions,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteConsumerGroupResponse) Reset() {
+	*x = DeleteConsumerGroupResponse{}
+	mi := &file_proto_admin_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteConsumerGroupResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteConsumerGroupResponse) ProtoMessage() {}
+
+func (x *DeleteConsumerGroupResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_admin_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteConsumerGroupResponse.ProtoReflect.Descriptor instead.
+func (*DeleteConsumerGroupResponse) Descriptor() ([]byte, []int) {
+	return file_proto_admin_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *DeleteConsumerGroupResponse) GetPartitions() []*DeletedGroupPartition {
+	if x != nil {
+		return x.Partitions
+	}
+	return nil
+}
+
+type DeletedGroupPartition struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	PartitionId int32                  `protobuf:"varint,1,opt,name=partition_id,json=partitionId,proto3" json:"partition_id,omitempty"`
+	// Replicas that did not confirm the deletion in time. One of them brings the
+	// group back if it is elected before it has heard of it: repeat the request
+	// until this is empty.
+	UnconfirmedReplicas []string `protobuf:"bytes,2,rep,name=unconfirmed_replicas,json=unconfirmedReplicas,proto3" json:"unconfirmed_replicas,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *DeletedGroupPartition) Reset() {
+	*x = DeletedGroupPartition{}
+	mi := &file_proto_admin_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeletedGroupPartition) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeletedGroupPartition) ProtoMessage() {}
+
+func (x *DeletedGroupPartition) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_admin_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeletedGroupPartition.ProtoReflect.Descriptor instead.
+func (*DeletedGroupPartition) Descriptor() ([]byte, []int) {
+	return file_proto_admin_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *DeletedGroupPartition) GetPartitionId() int32 {
+	if x != nil {
+		return x.PartitionId
+	}
+	return 0
+}
+
+func (x *DeletedGroupPartition) GetUnconfirmedReplicas() []string {
+	if x != nil {
+		return x.UnconfirmedReplicas
+	}
+	return nil
+}
+
+// A delivery that a consumer group failed as often as it may. It is kept until
+// an operator deletes it, or retries it and a consumer acknowledges it.
+type DeadLetter struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Id          string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"` // names it in the requests below; the same on every replica
+	PartitionId int32                  `protobuf:"varint,2,opt,name=partition_id,json=partitionId,proto3" json:"partition_id,omitempty"`
+	Offset      int64                  `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
+	MessageId   string                 `protobuf:"bytes,4,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
+	Topic       string                 `protobuf:"bytes,5,opt,name=topic,proto3" json:"topic,omitempty"`
+	// Empty for one that a build up to v1.0.0-rc.1 recorded.
+	ConsumerGroup  string `protobuf:"bytes,6,opt,name=consumer_group,json=consumerGroup,proto3" json:"consumer_group,omitempty"`
+	Subscriber     string `protobuf:"bytes,7,opt,name=subscriber,proto3" json:"subscriber,omitempty"`
+	Attempts       int32  `protobuf:"varint,8,opt,name=attempts,proto3" json:"attempts,omitempty"`
+	LastError      string `protobuf:"bytes,9,opt,name=last_error,json=lastError,proto3" json:"last_error,omitempty"`
+	FailedAtUnixMs int64  `protobuf:"varint,10,opt,name=failed_at_unix_ms,json=failedAtUnixMs,proto3" json:"failed_at_unix_ms,omitempty"`
+	ScheduleTs     int64  `protobuf:"varint,11,opt,name=schedule_ts,json=scheduleTs,proto3" json:"schedule_ts,omitempty"`
+	PayloadBytes   int64  `protobuf:"varint,12,opt,name=payload_bytes,json=payloadBytes,proto3" json:"payload_bytes,omitempty"`
+	// It was retried and is waiting for a consumer, or for its acknowledgement.
+	Retrying      bool `protobuf:"varint,13,opt,name=retrying,proto3" json:"retrying,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeadLetter) Reset() {
+	*x = DeadLetter{}
+	mi := &file_proto_admin_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeadLetter) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeadLetter) ProtoMessage() {}
+
+func (x *DeadLetter) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_admin_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeadLetter.ProtoReflect.Descriptor instead.
+func (*DeadLetter) Descriptor() ([]byte, []int) {
+	return file_proto_admin_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *DeadLetter) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *DeadLetter) GetPartitionId() int32 {
+	if x != nil {
+		return x.PartitionId
+	}
+	return 0
+}
+
+func (x *DeadLetter) GetOffset() int64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *DeadLetter) GetMessageId() string {
+	if x != nil {
+		return x.MessageId
+	}
+	return ""
+}
+
+func (x *DeadLetter) GetTopic() string {
+	if x != nil {
+		return x.Topic
+	}
+	return ""
+}
+
+func (x *DeadLetter) GetConsumerGroup() string {
+	if x != nil {
+		return x.ConsumerGroup
+	}
+	return ""
+}
+
+func (x *DeadLetter) GetSubscriber() string {
+	if x != nil {
+		return x.Subscriber
+	}
+	return ""
+}
+
+func (x *DeadLetter) GetAttempts() int32 {
+	if x != nil {
+		return x.Attempts
+	}
+	return 0
+}
+
+func (x *DeadLetter) GetLastError() string {
+	if x != nil {
+		return x.LastError
+	}
+	return ""
+}
+
+func (x *DeadLetter) GetFailedAtUnixMs() int64 {
+	if x != nil {
+		return x.FailedAtUnixMs
+	}
+	return 0
+}
+
+func (x *DeadLetter) GetScheduleTs() int64 {
+	if x != nil {
+		return x.ScheduleTs
+	}
+	return 0
+}
+
+func (x *DeadLetter) GetPayloadBytes() int64 {
+	if x != nil {
+		return x.PayloadBytes
+	}
+	return 0
+}
+
+func (x *DeadLetter) GetRetrying() bool {
+	if x != nil {
+		return x.Retrying
+	}
+	return false
+}
+
+type ListDeadLettersRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	PartitionId   int32                  `protobuf:"varint,1,opt,name=partition_id,json=partitionId,proto3" json:"partition_id,omitempty"`
+	ConsumerGroup string                 `protobuf:"bytes,2,opt,name=consumer_group,json=consumerGroup,proto3" json:"consumer_group,omitempty"` // empty means every group
+	PageSize      int32                  `protobuf:"varint,3,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`               // 0 means 100, and at most 1000
+	PageToken     string                 `protobuf:"bytes,4,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`             // next_page_token of the page before
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListDeadLettersRequest) Reset() {
+	*x = ListDeadLettersRequest{}
+	mi := &file_proto_admin_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListDeadLettersRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListDeadLettersRequest) ProtoMessage() {}
+
+func (x *ListDeadLettersRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_admin_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListDeadLettersRequest.ProtoReflect.Descriptor instead.
+func (*ListDeadLettersRequest) Descriptor() ([]byte, []int) {
+	return file_proto_admin_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *ListDeadLettersRequest) GetPartitionId() int32 {
+	if x != nil {
+		return x.PartitionId
+	}
+	return 0
+}
+
+func (x *ListDeadLettersRequest) GetConsumerGroup() string {
+	if x != nil {
+		return x.ConsumerGroup
+	}
+	return ""
+}
+
+func (x *ListDeadLettersRequest) GetPageSize() int32 {
+	if x != nil {
+		return x.PageSize
+	}
+	return 0
+}
+
+func (x *ListDeadLettersRequest) GetPageToken() string {
+	if x != nil {
+		return x.PageToken
+	}
+	return ""
+}
+
+type ListDeadLettersResponse struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	DeadLetters []*DeadLetter          `protobuf:"bytes,1,rep,name=dead_letters,json=deadLetters,proto3" json:"dead_letters,omitempty"` // oldest first, without payloads
+	// Empty on the last page. A page can be empty and not the last.
+	NextPageToken string `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListDeadLettersResponse) Reset() {
+	*x = ListDeadLettersResponse{}
+	mi := &file_proto_admin_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListDeadLettersResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListDeadLettersResponse) ProtoMessage() {}
+
+func (x *ListDeadLettersResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_admin_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListDeadLettersResponse.ProtoReflect.Descriptor instead.
+func (*ListDeadLettersResponse) Descriptor() ([]byte, []int) {
+	return file_proto_admin_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *ListDeadLettersResponse) GetDeadLetters() []*DeadLetter {
+	if x != nil {
+		return x.DeadLetters
+	}
+	return nil
+}
+
+func (x *ListDeadLettersResponse) GetNextPageToken() string {
+	if x != nil {
+		return x.NextPageToken
+	}
+	return ""
+}
+
+type GetDeadLetterRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	PartitionId   int32                  `protobuf:"varint,1,opt,name=partition_id,json=partitionId,proto3" json:"partition_id,omitempty"`
+	Id            string                 `protobuf:"bytes,2,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetDeadLetterRequest) Reset() {
+	*x = GetDeadLetterRequest{}
+	mi := &file_proto_admin_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetDeadLetterRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetDeadLetterRequest) ProtoMessage() {}
+
+func (x *GetDeadLetterRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_admin_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetDeadLetterRequest.ProtoReflect.Descriptor instead.
+func (*GetDeadLetterRequest) Descriptor() ([]byte, []int) {
+	return file_proto_admin_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *GetDeadLetterRequest) GetPartitionId() int32 {
+	if x != nil {
+		return x.PartitionId
+	}
+	return 0
+}
+
+func (x *GetDeadLetterRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+type GetDeadLetterResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	DeadLetter    *DeadLetter            `protobuf:"bytes,1,opt,name=dead_letter,json=deadLetter,proto3" json:"dead_letter,omitempty"`
+	Key           string                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
+	Payload       []byte                 `protobuf:"bytes,3,opt,name=payload,proto3" json:"payload,omitempty"`
+	Meta          map[string]string      `protobuf:"bytes,4,rep,name=meta,proto3" json:"meta,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetDeadLetterResponse) Reset() {
+	*x = GetDeadLetterResponse{}
+	mi := &file_proto_admin_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetDeadLetterResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetDeadLetterResponse) ProtoMessage() {}
+
+func (x *GetDeadLetterResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_admin_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetDeadLetterResponse.ProtoReflect.Descriptor instead.
+func (*GetDeadLetterResponse) Descriptor() ([]byte, []int) {
+	return file_proto_admin_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *GetDeadLetterResponse) GetDeadLetter() *DeadLetter {
+	if x != nil {
+		return x.DeadLetter
+	}
+	return nil
+}
+
+func (x *GetDeadLetterResponse) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *GetDeadLetterResponse) GetPayload() []byte {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
+func (x *GetDeadLetterResponse) GetMeta() map[string]string {
+	if x != nil {
+		return x.Meta
+	}
+	return nil
+}
+
+// SelectDeadLetters names the dead letters of a partition that a request is
+// about: those listed, or all of them, or all of one consumer group.
+type SelectDeadLetters struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	PartitionId   int32                  `protobuf:"varint,1,opt,name=partition_id,json=partitionId,proto3" json:"partition_id,omitempty"`
+	Ids           []string               `protobuf:"bytes,2,rep,name=ids,proto3" json:"ids,omitempty"`                                          // at most 1000
+	All           bool                   `protobuf:"varint,3,opt,name=all,proto3" json:"all,omitempty"`                                         // instead of ids
+	ConsumerGroup string                 `protobuf:"bytes,4,opt,name=consumer_group,json=consumerGroup,proto3" json:"consumer_group,omitempty"` // with all: only this group's
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SelectDeadLetters) Reset() {
+	*x = SelectDeadLetters{}
+	mi := &file_proto_admin_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SelectDeadLetters) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SelectDeadLetters) ProtoMessage() {}
+
+func (x *SelectDeadLetters) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_admin_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SelectDeadLetters.ProtoReflect.Descriptor instead.
+func (*SelectDeadLetters) Descriptor() ([]byte, []int) {
+	return file_proto_admin_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *SelectDeadLetters) GetPartitionId() int32 {
+	if x != nil {
+		return x.PartitionId
+	}
+	return 0
+}
+
+func (x *SelectDeadLetters) GetIds() []string {
+	if x != nil {
+		return x.Ids
+	}
+	return nil
+}
+
+func (x *SelectDeadLetters) GetAll() bool {
+	if x != nil {
+		return x.All
+	}
+	return false
+}
+
+func (x *SelectDeadLetters) GetConsumerGroup() string {
+	if x != nil {
+		return x.ConsumerGroup
+	}
+	return ""
+}
+
+type RetryDeadLettersRequest struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Select *SelectDeadLetters     `protobuf:"bytes,1,opt,name=select,proto3" json:"select,omitempty"`
+	// The group to deliver to. Needed only for dead letters that do not name
+	// theirs.
+	DeliverToGroup string `protobuf:"bytes,2,opt,name=deliver_to_group,json=deliverToGroup,proto3" json:"deliver_to_group,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *RetryDeadLettersRequest) Reset() {
+	*x = RetryDeadLettersRequest{}
+	mi := &file_proto_admin_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RetryDeadLettersRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RetryDeadLettersRequest) ProtoMessage() {}
+
+func (x *RetryDeadLettersRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_admin_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RetryDeadLettersRequest.ProtoReflect.Descriptor instead.
+func (*RetryDeadLettersRequest) Descriptor() ([]byte, []int) {
+	return file_proto_admin_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *RetryDeadLettersRequest) GetSelect() *SelectDeadLetters {
+	if x != nil {
+		return x.Select
+	}
+	return nil
+}
+
+func (x *RetryDeadLettersRequest) GetDeliverToGroup() string {
+	if x != nil {
+		return x.DeliverToGroup
+	}
+	return ""
+}
+
+type RetryDeadLettersResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Handed to the group's consumers as they have room. Each stays in the queue
+	// until it is acknowledged.
+	Retrying      int32 `protobuf:"varint,1,opt,name=retrying,proto3" json:"retrying,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RetryDeadLettersResponse) Reset() {
+	*x = RetryDeadLettersResponse{}
+	mi := &file_proto_admin_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RetryDeadLettersResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RetryDeadLettersResponse) ProtoMessage() {}
+
+func (x *RetryDeadLettersResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_admin_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RetryDeadLettersResponse.ProtoReflect.Descriptor instead.
+func (*RetryDeadLettersResponse) Descriptor() ([]byte, []int) {
+	return file_proto_admin_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *RetryDeadLettersResponse) GetRetrying() int32 {
+	if x != nil {
+		return x.Retrying
+	}
+	return 0
+}
+
+type DeleteDeadLettersRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Select        *SelectDeadLetters     `protobuf:"bytes,1,opt,name=select,proto3" json:"select,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteDeadLettersRequest) Reset() {
+	*x = DeleteDeadLettersRequest{}
+	mi := &file_proto_admin_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteDeadLettersRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteDeadLettersRequest) ProtoMessage() {}
+
+func (x *DeleteDeadLettersRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_admin_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteDeadLettersRequest.ProtoReflect.Descriptor instead.
+func (*DeleteDeadLettersRequest) Descriptor() ([]byte, []int) {
+	return file_proto_admin_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *DeleteDeadLettersRequest) GetSelect() *SelectDeadLetters {
+	if x != nil {
+		return x.Select
+	}
+	return nil
+}
+
+type DeleteDeadLettersResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Deleted       int32                  `protobuf:"varint,1,opt,name=deleted,proto3" json:"deleted,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteDeadLettersResponse) Reset() {
+	*x = DeleteDeadLettersResponse{}
+	mi := &file_proto_admin_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteDeadLettersResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteDeadLettersResponse) ProtoMessage() {}
+
+func (x *DeleteDeadLettersResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_admin_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteDeadLettersResponse.ProtoReflect.Descriptor instead.
+func (*DeleteDeadLettersResponse) Descriptor() ([]byte, []int) {
+	return file_proto_admin_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *DeleteDeadLettersResponse) GetDeleted() int32 {
+	if x != nil {
+		return x.Deleted
+	}
+	return 0
+}
+
 type RunRetentionRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Unset means every partition of this node; 0 is partition 0.
@@ -1012,7 +1808,7 @@ type RunRetentionRequest struct {
 
 func (x *RunRetentionRequest) Reset() {
 	*x = RunRetentionRequest{}
-	mi := &file_proto_admin_proto_msgTypes[14]
+	mi := &file_proto_admin_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1024,7 +1820,7 @@ func (x *RunRetentionRequest) String() string {
 func (*RunRetentionRequest) ProtoMessage() {}
 
 func (x *RunRetentionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_admin_proto_msgTypes[14]
+	mi := &file_proto_admin_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1037,7 +1833,7 @@ func (x *RunRetentionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunRetentionRequest.ProtoReflect.Descriptor instead.
 func (*RunRetentionRequest) Descriptor() ([]byte, []int) {
-	return file_proto_admin_proto_rawDescGZIP(), []int{14}
+	return file_proto_admin_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *RunRetentionRequest) GetPartitionId() int32 {
@@ -1073,7 +1869,7 @@ type RunRetentionResponse struct {
 
 func (x *RunRetentionResponse) Reset() {
 	*x = RunRetentionResponse{}
-	mi := &file_proto_admin_proto_msgTypes[15]
+	mi := &file_proto_admin_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1085,7 +1881,7 @@ func (x *RunRetentionResponse) String() string {
 func (*RunRetentionResponse) ProtoMessage() {}
 
 func (x *RunRetentionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_admin_proto_msgTypes[15]
+	mi := &file_proto_admin_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1098,7 +1894,7 @@ func (x *RunRetentionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunRetentionResponse.ProtoReflect.Descriptor instead.
 func (*RunRetentionResponse) Descriptor() ([]byte, []int) {
-	return file_proto_admin_proto_rawDescGZIP(), []int{15}
+	return file_proto_admin_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *RunRetentionResponse) GetSuccess() bool {
@@ -1140,7 +1936,7 @@ type RunCompactionRequest struct {
 
 func (x *RunCompactionRequest) Reset() {
 	*x = RunCompactionRequest{}
-	mi := &file_proto_admin_proto_msgTypes[16]
+	mi := &file_proto_admin_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1152,7 +1948,7 @@ func (x *RunCompactionRequest) String() string {
 func (*RunCompactionRequest) ProtoMessage() {}
 
 func (x *RunCompactionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_admin_proto_msgTypes[16]
+	mi := &file_proto_admin_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1165,7 +1961,7 @@ func (x *RunCompactionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunCompactionRequest.ProtoReflect.Descriptor instead.
 func (*RunCompactionRequest) Descriptor() ([]byte, []int) {
-	return file_proto_admin_proto_rawDescGZIP(), []int{16}
+	return file_proto_admin_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *RunCompactionRequest) GetPartitionId() int32 {
@@ -1194,7 +1990,7 @@ type RunCompactionResponse struct {
 
 func (x *RunCompactionResponse) Reset() {
 	*x = RunCompactionResponse{}
-	mi := &file_proto_admin_proto_msgTypes[17]
+	mi := &file_proto_admin_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1206,7 +2002,7 @@ func (x *RunCompactionResponse) String() string {
 func (*RunCompactionResponse) ProtoMessage() {}
 
 func (x *RunCompactionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_admin_proto_msgTypes[17]
+	mi := &file_proto_admin_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1219,7 +2015,7 @@ func (x *RunCompactionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RunCompactionResponse.ProtoReflect.Descriptor instead.
 func (*RunCompactionResponse) Descriptor() ([]byte, []int) {
-	return file_proto_admin_proto_rawDescGZIP(), []int{17}
+	return file_proto_admin_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *RunCompactionResponse) GetSuccess() bool {
@@ -1261,7 +2057,7 @@ type SchemaSummary struct {
 
 func (x *SchemaSummary) Reset() {
 	*x = SchemaSummary{}
-	mi := &file_proto_admin_proto_msgTypes[18]
+	mi := &file_proto_admin_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1273,7 +2069,7 @@ func (x *SchemaSummary) String() string {
 func (*SchemaSummary) ProtoMessage() {}
 
 func (x *SchemaSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_admin_proto_msgTypes[18]
+	mi := &file_proto_admin_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1286,7 +2082,7 @@ func (x *SchemaSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SchemaSummary.ProtoReflect.Descriptor instead.
 func (*SchemaSummary) Descriptor() ([]byte, []int) {
-	return file_proto_admin_proto_rawDescGZIP(), []int{18}
+	return file_proto_admin_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *SchemaSummary) GetTopic() string {
@@ -1318,7 +2114,7 @@ type ListSchemasRequest struct {
 
 func (x *ListSchemasRequest) Reset() {
 	*x = ListSchemasRequest{}
-	mi := &file_proto_admin_proto_msgTypes[19]
+	mi := &file_proto_admin_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1330,7 +2126,7 @@ func (x *ListSchemasRequest) String() string {
 func (*ListSchemasRequest) ProtoMessage() {}
 
 func (x *ListSchemasRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_admin_proto_msgTypes[19]
+	mi := &file_proto_admin_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1343,7 +2139,7 @@ func (x *ListSchemasRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSchemasRequest.ProtoReflect.Descriptor instead.
 func (*ListSchemasRequest) Descriptor() ([]byte, []int) {
-	return file_proto_admin_proto_rawDescGZIP(), []int{19}
+	return file_proto_admin_proto_rawDescGZIP(), []int{32}
 }
 
 type ListSchemasResponse struct {
@@ -1355,7 +2151,7 @@ type ListSchemasResponse struct {
 
 func (x *ListSchemasResponse) Reset() {
 	*x = ListSchemasResponse{}
-	mi := &file_proto_admin_proto_msgTypes[20]
+	mi := &file_proto_admin_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1367,7 +2163,7 @@ func (x *ListSchemasResponse) String() string {
 func (*ListSchemasResponse) ProtoMessage() {}
 
 func (x *ListSchemasResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_admin_proto_msgTypes[20]
+	mi := &file_proto_admin_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1380,7 +2176,7 @@ func (x *ListSchemasResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSchemasResponse.ProtoReflect.Descriptor instead.
 func (*ListSchemasResponse) Descriptor() ([]byte, []int) {
-	return file_proto_admin_proto_rawDescGZIP(), []int{20}
+	return file_proto_admin_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *ListSchemasResponse) GetSchemas() []*SchemaSummary {
@@ -1400,7 +2196,7 @@ type GetSchemaRequest struct {
 
 func (x *GetSchemaRequest) Reset() {
 	*x = GetSchemaRequest{}
-	mi := &file_proto_admin_proto_msgTypes[21]
+	mi := &file_proto_admin_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1412,7 +2208,7 @@ func (x *GetSchemaRequest) String() string {
 func (*GetSchemaRequest) ProtoMessage() {}
 
 func (x *GetSchemaRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_admin_proto_msgTypes[21]
+	mi := &file_proto_admin_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1425,7 +2221,7 @@ func (x *GetSchemaRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSchemaRequest.ProtoReflect.Descriptor instead.
 func (*GetSchemaRequest) Descriptor() ([]byte, []int) {
-	return file_proto_admin_proto_rawDescGZIP(), []int{21}
+	return file_proto_admin_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *GetSchemaRequest) GetTopic() string {
@@ -1454,7 +2250,7 @@ type GetSchemaResponse struct {
 
 func (x *GetSchemaResponse) Reset() {
 	*x = GetSchemaResponse{}
-	mi := &file_proto_admin_proto_msgTypes[22]
+	mi := &file_proto_admin_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1466,7 +2262,7 @@ func (x *GetSchemaResponse) String() string {
 func (*GetSchemaResponse) ProtoMessage() {}
 
 func (x *GetSchemaResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_admin_proto_msgTypes[22]
+	mi := &file_proto_admin_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1479,7 +2275,7 @@ func (x *GetSchemaResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSchemaResponse.ProtoReflect.Descriptor instead.
 func (*GetSchemaResponse) Descriptor() ([]byte, []int) {
-	return file_proto_admin_proto_rawDescGZIP(), []int{22}
+	return file_proto_admin_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *GetSchemaResponse) GetTopic() string {
@@ -1519,7 +2315,7 @@ type TenantUsage struct {
 
 func (x *TenantUsage) Reset() {
 	*x = TenantUsage{}
-	mi := &file_proto_admin_proto_msgTypes[23]
+	mi := &file_proto_admin_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1531,7 +2327,7 @@ func (x *TenantUsage) String() string {
 func (*TenantUsage) ProtoMessage() {}
 
 func (x *TenantUsage) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_admin_proto_msgTypes[23]
+	mi := &file_proto_admin_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1544,7 +2340,7 @@ func (x *TenantUsage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TenantUsage.ProtoReflect.Descriptor instead.
 func (*TenantUsage) Descriptor() ([]byte, []int) {
-	return file_proto_admin_proto_rawDescGZIP(), []int{23}
+	return file_proto_admin_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *TenantUsage) GetTenantId() string {
@@ -1568,7 +2364,7 @@ type TenantUsageResponse struct {
 
 func (x *TenantUsageResponse) Reset() {
 	*x = TenantUsageResponse{}
-	mi := &file_proto_admin_proto_msgTypes[24]
+	mi := &file_proto_admin_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1580,7 +2376,7 @@ func (x *TenantUsageResponse) String() string {
 func (*TenantUsageResponse) ProtoMessage() {}
 
 func (x *TenantUsageResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_admin_proto_msgTypes[24]
+	mi := &file_proto_admin_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1593,7 +2389,7 @@ func (x *TenantUsageResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TenantUsageResponse.ProtoReflect.Descriptor instead.
 func (*TenantUsageResponse) Descriptor() ([]byte, []int) {
-	return file_proto_admin_proto_rawDescGZIP(), []int{24}
+	return file_proto_admin_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *TenantUsageResponse) GetTenantId() string {
@@ -1646,7 +2442,7 @@ type RebalanceRequest struct {
 
 func (x *RebalanceRequest) Reset() {
 	*x = RebalanceRequest{}
-	mi := &file_proto_admin_proto_msgTypes[25]
+	mi := &file_proto_admin_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1658,7 +2454,7 @@ func (x *RebalanceRequest) String() string {
 func (*RebalanceRequest) ProtoMessage() {}
 
 func (x *RebalanceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_admin_proto_msgTypes[25]
+	mi := &file_proto_admin_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1671,7 +2467,7 @@ func (x *RebalanceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RebalanceRequest.ProtoReflect.Descriptor instead.
 func (*RebalanceRequest) Descriptor() ([]byte, []int) {
-	return file_proto_admin_proto_rawDescGZIP(), []int{25}
+	return file_proto_admin_proto_rawDescGZIP(), []int{38}
 }
 
 type RebalanceResponse struct {
@@ -1685,7 +2481,7 @@ type RebalanceResponse struct {
 
 func (x *RebalanceResponse) Reset() {
 	*x = RebalanceResponse{}
-	mi := &file_proto_admin_proto_msgTypes[26]
+	mi := &file_proto_admin_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1697,7 +2493,7 @@ func (x *RebalanceResponse) String() string {
 func (*RebalanceResponse) ProtoMessage() {}
 
 func (x *RebalanceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_admin_proto_msgTypes[26]
+	mi := &file_proto_admin_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1710,7 +2506,7 @@ func (x *RebalanceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RebalanceResponse.ProtoReflect.Descriptor instead.
 func (*RebalanceResponse) Descriptor() ([]byte, []int) {
-	return file_proto_admin_proto_rawDescGZIP(), []int{26}
+	return file_proto_admin_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *RebalanceResponse) GetSuccess() bool {
@@ -1825,7 +2621,74 @@ const file_proto_admin_proto_rawDesc = "" +
 	"\fpartition_id\x18\x02 \x01(\x05R\vpartitionId\x12)\n" +
 	"\x10committed_offset\x18\x03 \x01(\x03R\x0fcommittedOffset\x128\n" +
 	"\x18partition_high_watermark\x18\x04 \x01(\x03R\x16partitionHighWatermark\x12\x10\n" +
-	"\x03lag\x18\x05 \x01(\x03R\x03lag\"\x98\x01\n" +
+	"\x03lag\x18\x05 \x01(\x03R\x03lag\"p\n" +
+	"\x1aDeleteConsumerGroupRequest\x12\x19\n" +
+	"\bgroup_id\x18\x01 \x01(\tR\agroupId\x12&\n" +
+	"\fpartition_id\x18\x02 \x01(\x05H\x00R\vpartitionId\x88\x01\x01B\x0f\n" +
+	"\r_partition_id\"e\n" +
+	"\x1bDeleteConsumerGroupResponse\x12F\n" +
+	"\n" +
+	"partitions\x18\x01 \x03(\v2&.cronos_db_admin.DeletedGroupPartitionR\n" +
+	"partitions\"m\n" +
+	"\x15DeletedGroupPartition\x12!\n" +
+	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x121\n" +
+	"\x14unconfirmed_replicas\x18\x02 \x03(\tR\x13unconfirmedReplicas\"\x9b\x03\n" +
+	"\n" +
+	"DeadLetter\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12!\n" +
+	"\fpartition_id\x18\x02 \x01(\x05R\vpartitionId\x12\x16\n" +
+	"\x06offset\x18\x03 \x01(\x03R\x06offset\x12\x1d\n" +
+	"\n" +
+	"message_id\x18\x04 \x01(\tR\tmessageId\x12\x14\n" +
+	"\x05topic\x18\x05 \x01(\tR\x05topic\x12%\n" +
+	"\x0econsumer_group\x18\x06 \x01(\tR\rconsumerGroup\x12\x1e\n" +
+	"\n" +
+	"subscriber\x18\a \x01(\tR\n" +
+	"subscriber\x12\x1a\n" +
+	"\battempts\x18\b \x01(\x05R\battempts\x12\x1d\n" +
+	"\n" +
+	"last_error\x18\t \x01(\tR\tlastError\x12)\n" +
+	"\x11failed_at_unix_ms\x18\n" +
+	" \x01(\x03R\x0efailedAtUnixMs\x12\x1f\n" +
+	"\vschedule_ts\x18\v \x01(\x03R\n" +
+	"scheduleTs\x12#\n" +
+	"\rpayload_bytes\x18\f \x01(\x03R\fpayloadBytes\x12\x1a\n" +
+	"\bretrying\x18\r \x01(\bR\bretrying\"\x9e\x01\n" +
+	"\x16ListDeadLettersRequest\x12!\n" +
+	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x12%\n" +
+	"\x0econsumer_group\x18\x02 \x01(\tR\rconsumerGroup\x12\x1b\n" +
+	"\tpage_size\x18\x03 \x01(\x05R\bpageSize\x12\x1d\n" +
+	"\n" +
+	"page_token\x18\x04 \x01(\tR\tpageToken\"\x81\x01\n" +
+	"\x17ListDeadLettersResponse\x12>\n" +
+	"\fdead_letters\x18\x01 \x03(\v2\x1b.cronos_db_admin.DeadLetterR\vdeadLetters\x12&\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"I\n" +
+	"\x14GetDeadLetterRequest\x12!\n" +
+	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x12\x0e\n" +
+	"\x02id\x18\x02 \x01(\tR\x02id\"\x80\x02\n" +
+	"\x15GetDeadLetterResponse\x12<\n" +
+	"\vdead_letter\x18\x01 \x01(\v2\x1b.cronos_db_admin.DeadLetterR\n" +
+	"deadLetter\x12\x10\n" +
+	"\x03key\x18\x02 \x01(\tR\x03key\x12\x18\n" +
+	"\apayload\x18\x03 \x01(\fR\apayload\x12D\n" +
+	"\x04meta\x18\x04 \x03(\v20.cronos_db_admin.GetDeadLetterResponse.MetaEntryR\x04meta\x1a7\n" +
+	"\tMetaEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x81\x01\n" +
+	"\x11SelectDeadLetters\x12!\n" +
+	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x12\x10\n" +
+	"\x03ids\x18\x02 \x03(\tR\x03ids\x12\x10\n" +
+	"\x03all\x18\x03 \x01(\bR\x03all\x12%\n" +
+	"\x0econsumer_group\x18\x04 \x01(\tR\rconsumerGroup\"\x7f\n" +
+	"\x17RetryDeadLettersRequest\x12:\n" +
+	"\x06select\x18\x01 \x01(\v2\".cronos_db_admin.SelectDeadLettersR\x06select\x12(\n" +
+	"\x10deliver_to_group\x18\x02 \x01(\tR\x0edeliverToGroup\"6\n" +
+	"\x18RetryDeadLettersResponse\x12\x1a\n" +
+	"\bretrying\x18\x01 \x01(\x05R\bretrying\"V\n" +
+	"\x18DeleteDeadLettersRequest\x12:\n" +
+	"\x06select\x18\x01 \x01(\v2\".cronos_db_admin.SelectDeadLettersR\x06select\"5\n" +
+	"\x19DeleteDeadLettersResponse\x12\x18\n" +
+	"\adeleted\x18\x01 \x01(\x05R\adeleted\"\x98\x01\n" +
 	"\x13RunRetentionRequest\x12&\n" +
 	"\fpartition_id\x18\x01 \x01(\x05H\x00R\vpartitionId\x88\x01\x01\x12\"\n" +
 	"\rmax_age_hours\x18\x02 \x01(\x03R\vmaxAgeHours\x12$\n" +
@@ -1877,13 +2740,18 @@ const file_proto_admin_proto_rawDesc = "" +
 	"\x11RebalanceResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12)\n" +
-	"\x10partitions_moved\x18\x03 \x01(\x05R\x0fpartitionsMoved2\xb7\b\n" +
+	"\x10partitions_moved\x18\x03 \x01(\x05R\x0fpartitionsMoved2\xc4\f\n" +
 	"\fAdminService\x12b\n" +
 	"\x12GetClusterTopology\x12*.cronos_db_admin.GetClusterTopologyRequest\x1a .cronos_db_admin.ClusterTopology\x12`\n" +
 	"\x12GetPartitionHealth\x12 .cronos_db_admin.PartitionHealth\x1a(.cronos_db_admin.PartitionHealthResponse\x12]\n" +
 	"\x11GetReplicationLag\x12\x1f.cronos_db_admin.ReplicationLag\x1a'.cronos_db_admin.ReplicationLagResponse\x12w\n" +
 	"\x12ListConsumerGroups\x12/.cronos_db_admin.AdminListConsumerGroupsRequest\x1a0.cronos_db_admin.AdminListConsumerGroupsResponse\x12m\n" +
-	"\x13GetConsumerGroupLag\x12&.cronos_db_admin.AdminConsumerGroupLag\x1a..cronos_db_admin.AdminConsumerGroupLagResponse\x12[\n" +
+	"\x13GetConsumerGroupLag\x12&.cronos_db_admin.AdminConsumerGroupLag\x1a..cronos_db_admin.AdminConsumerGroupLagResponse\x12p\n" +
+	"\x13DeleteConsumerGroup\x12+.cronos_db_admin.DeleteConsumerGroupRequest\x1a,.cronos_db_admin.DeleteConsumerGroupResponse\x12d\n" +
+	"\x0fListDeadLetters\x12'.cronos_db_admin.ListDeadLettersRequest\x1a(.cronos_db_admin.ListDeadLettersResponse\x12^\n" +
+	"\rGetDeadLetter\x12%.cronos_db_admin.GetDeadLetterRequest\x1a&.cronos_db_admin.GetDeadLetterResponse\x12g\n" +
+	"\x10RetryDeadLetters\x12(.cronos_db_admin.RetryDeadLettersRequest\x1a).cronos_db_admin.RetryDeadLettersResponse\x12j\n" +
+	"\x11DeleteDeadLetters\x12).cronos_db_admin.DeleteDeadLettersRequest\x1a*.cronos_db_admin.DeleteDeadLettersResponse\x12[\n" +
 	"\fRunRetention\x12$.cronos_db_admin.RunRetentionRequest\x1a%.cronos_db_admin.RunRetentionResponse\x12^\n" +
 	"\rRunCompaction\x12%.cronos_db_admin.RunCompactionRequest\x1a&.cronos_db_admin.RunCompactionResponse\x12X\n" +
 	"\vListSchemas\x12#.cronos_db_admin.ListSchemasRequest\x1a$.cronos_db_admin.ListSchemasResponse\x12R\n" +
@@ -1903,7 +2771,7 @@ func file_proto_admin_proto_rawDescGZIP() []byte {
 	return file_proto_admin_proto_rawDescData
 }
 
-var file_proto_admin_proto_msgTypes = make([]protoimpl.MessageInfo, 28)
+var file_proto_admin_proto_msgTypes = make([]protoimpl.MessageInfo, 42)
 var file_proto_admin_proto_goTypes = []any{
 	(*AdminNode)(nil),                       // 0: cronos_db_admin.AdminNode
 	(*AdminPartition)(nil),                  // 1: cronos_db_admin.AdminPartition
@@ -1919,55 +2787,85 @@ var file_proto_admin_proto_goTypes = []any{
 	(*AdminListConsumerGroupsResponse)(nil), // 11: cronos_db_admin.AdminListConsumerGroupsResponse
 	(*AdminConsumerGroupLag)(nil),           // 12: cronos_db_admin.AdminConsumerGroupLag
 	(*AdminConsumerGroupLagResponse)(nil),   // 13: cronos_db_admin.AdminConsumerGroupLagResponse
-	(*RunRetentionRequest)(nil),             // 14: cronos_db_admin.RunRetentionRequest
-	(*RunRetentionResponse)(nil),            // 15: cronos_db_admin.RunRetentionResponse
-	(*RunCompactionRequest)(nil),            // 16: cronos_db_admin.RunCompactionRequest
-	(*RunCompactionResponse)(nil),           // 17: cronos_db_admin.RunCompactionResponse
-	(*SchemaSummary)(nil),                   // 18: cronos_db_admin.SchemaSummary
-	(*ListSchemasRequest)(nil),              // 19: cronos_db_admin.ListSchemasRequest
-	(*ListSchemasResponse)(nil),             // 20: cronos_db_admin.ListSchemasResponse
-	(*GetSchemaRequest)(nil),                // 21: cronos_db_admin.GetSchemaRequest
-	(*GetSchemaResponse)(nil),               // 22: cronos_db_admin.GetSchemaResponse
-	(*TenantUsage)(nil),                     // 23: cronos_db_admin.TenantUsage
-	(*TenantUsageResponse)(nil),             // 24: cronos_db_admin.TenantUsageResponse
-	(*RebalanceRequest)(nil),                // 25: cronos_db_admin.RebalanceRequest
-	(*RebalanceResponse)(nil),               // 26: cronos_db_admin.RebalanceResponse
-	nil,                                     // 27: cronos_db_admin.AdminPartition.FollowerOffsetsEntry
+	(*DeleteConsumerGroupRequest)(nil),      // 14: cronos_db_admin.DeleteConsumerGroupRequest
+	(*DeleteConsumerGroupResponse)(nil),     // 15: cronos_db_admin.DeleteConsumerGroupResponse
+	(*DeletedGroupPartition)(nil),           // 16: cronos_db_admin.DeletedGroupPartition
+	(*DeadLetter)(nil),                      // 17: cronos_db_admin.DeadLetter
+	(*ListDeadLettersRequest)(nil),          // 18: cronos_db_admin.ListDeadLettersRequest
+	(*ListDeadLettersResponse)(nil),         // 19: cronos_db_admin.ListDeadLettersResponse
+	(*GetDeadLetterRequest)(nil),            // 20: cronos_db_admin.GetDeadLetterRequest
+	(*GetDeadLetterResponse)(nil),           // 21: cronos_db_admin.GetDeadLetterResponse
+	(*SelectDeadLetters)(nil),               // 22: cronos_db_admin.SelectDeadLetters
+	(*RetryDeadLettersRequest)(nil),         // 23: cronos_db_admin.RetryDeadLettersRequest
+	(*RetryDeadLettersResponse)(nil),        // 24: cronos_db_admin.RetryDeadLettersResponse
+	(*DeleteDeadLettersRequest)(nil),        // 25: cronos_db_admin.DeleteDeadLettersRequest
+	(*DeleteDeadLettersResponse)(nil),       // 26: cronos_db_admin.DeleteDeadLettersResponse
+	(*RunRetentionRequest)(nil),             // 27: cronos_db_admin.RunRetentionRequest
+	(*RunRetentionResponse)(nil),            // 28: cronos_db_admin.RunRetentionResponse
+	(*RunCompactionRequest)(nil),            // 29: cronos_db_admin.RunCompactionRequest
+	(*RunCompactionResponse)(nil),           // 30: cronos_db_admin.RunCompactionResponse
+	(*SchemaSummary)(nil),                   // 31: cronos_db_admin.SchemaSummary
+	(*ListSchemasRequest)(nil),              // 32: cronos_db_admin.ListSchemasRequest
+	(*ListSchemasResponse)(nil),             // 33: cronos_db_admin.ListSchemasResponse
+	(*GetSchemaRequest)(nil),                // 34: cronos_db_admin.GetSchemaRequest
+	(*GetSchemaResponse)(nil),               // 35: cronos_db_admin.GetSchemaResponse
+	(*TenantUsage)(nil),                     // 36: cronos_db_admin.TenantUsage
+	(*TenantUsageResponse)(nil),             // 37: cronos_db_admin.TenantUsageResponse
+	(*RebalanceRequest)(nil),                // 38: cronos_db_admin.RebalanceRequest
+	(*RebalanceResponse)(nil),               // 39: cronos_db_admin.RebalanceResponse
+	nil,                                     // 40: cronos_db_admin.AdminPartition.FollowerOffsetsEntry
+	nil,                                     // 41: cronos_db_admin.GetDeadLetterResponse.MetaEntry
 }
 var file_proto_admin_proto_depIdxs = []int32{
-	27, // 0: cronos_db_admin.AdminPartition.follower_offsets:type_name -> cronos_db_admin.AdminPartition.FollowerOffsetsEntry
+	40, // 0: cronos_db_admin.AdminPartition.follower_offsets:type_name -> cronos_db_admin.AdminPartition.FollowerOffsetsEntry
 	0,  // 1: cronos_db_admin.ClusterTopology.nodes:type_name -> cronos_db_admin.AdminNode
 	1,  // 2: cronos_db_admin.ClusterTopology.partitions:type_name -> cronos_db_admin.AdminPartition
 	8,  // 3: cronos_db_admin.ReplicationLagResponse.followers:type_name -> cronos_db_admin.FollowerLag
 	9,  // 4: cronos_db_admin.AdminListConsumerGroupsResponse.groups:type_name -> cronos_db_admin.AdminConsumerGroupSummary
-	18, // 5: cronos_db_admin.ListSchemasResponse.schemas:type_name -> cronos_db_admin.SchemaSummary
-	3,  // 6: cronos_db_admin.AdminService.GetClusterTopology:input_type -> cronos_db_admin.GetClusterTopologyRequest
-	4,  // 7: cronos_db_admin.AdminService.GetPartitionHealth:input_type -> cronos_db_admin.PartitionHealth
-	6,  // 8: cronos_db_admin.AdminService.GetReplicationLag:input_type -> cronos_db_admin.ReplicationLag
-	10, // 9: cronos_db_admin.AdminService.ListConsumerGroups:input_type -> cronos_db_admin.AdminListConsumerGroupsRequest
-	12, // 10: cronos_db_admin.AdminService.GetConsumerGroupLag:input_type -> cronos_db_admin.AdminConsumerGroupLag
-	14, // 11: cronos_db_admin.AdminService.RunRetention:input_type -> cronos_db_admin.RunRetentionRequest
-	16, // 12: cronos_db_admin.AdminService.RunCompaction:input_type -> cronos_db_admin.RunCompactionRequest
-	19, // 13: cronos_db_admin.AdminService.ListSchemas:input_type -> cronos_db_admin.ListSchemasRequest
-	21, // 14: cronos_db_admin.AdminService.GetSchema:input_type -> cronos_db_admin.GetSchemaRequest
-	23, // 15: cronos_db_admin.AdminService.GetTenantUsage:input_type -> cronos_db_admin.TenantUsage
-	25, // 16: cronos_db_admin.AdminService.TriggerRebalance:input_type -> cronos_db_admin.RebalanceRequest
-	2,  // 17: cronos_db_admin.AdminService.GetClusterTopology:output_type -> cronos_db_admin.ClusterTopology
-	5,  // 18: cronos_db_admin.AdminService.GetPartitionHealth:output_type -> cronos_db_admin.PartitionHealthResponse
-	7,  // 19: cronos_db_admin.AdminService.GetReplicationLag:output_type -> cronos_db_admin.ReplicationLagResponse
-	11, // 20: cronos_db_admin.AdminService.ListConsumerGroups:output_type -> cronos_db_admin.AdminListConsumerGroupsResponse
-	13, // 21: cronos_db_admin.AdminService.GetConsumerGroupLag:output_type -> cronos_db_admin.AdminConsumerGroupLagResponse
-	15, // 22: cronos_db_admin.AdminService.RunRetention:output_type -> cronos_db_admin.RunRetentionResponse
-	17, // 23: cronos_db_admin.AdminService.RunCompaction:output_type -> cronos_db_admin.RunCompactionResponse
-	20, // 24: cronos_db_admin.AdminService.ListSchemas:output_type -> cronos_db_admin.ListSchemasResponse
-	22, // 25: cronos_db_admin.AdminService.GetSchema:output_type -> cronos_db_admin.GetSchemaResponse
-	24, // 26: cronos_db_admin.AdminService.GetTenantUsage:output_type -> cronos_db_admin.TenantUsageResponse
-	26, // 27: cronos_db_admin.AdminService.TriggerRebalance:output_type -> cronos_db_admin.RebalanceResponse
-	17, // [17:28] is the sub-list for method output_type
-	6,  // [6:17] is the sub-list for method input_type
-	6,  // [6:6] is the sub-list for extension type_name
-	6,  // [6:6] is the sub-list for extension extendee
-	0,  // [0:6] is the sub-list for field type_name
+	16, // 5: cronos_db_admin.DeleteConsumerGroupResponse.partitions:type_name -> cronos_db_admin.DeletedGroupPartition
+	17, // 6: cronos_db_admin.ListDeadLettersResponse.dead_letters:type_name -> cronos_db_admin.DeadLetter
+	17, // 7: cronos_db_admin.GetDeadLetterResponse.dead_letter:type_name -> cronos_db_admin.DeadLetter
+	41, // 8: cronos_db_admin.GetDeadLetterResponse.meta:type_name -> cronos_db_admin.GetDeadLetterResponse.MetaEntry
+	22, // 9: cronos_db_admin.RetryDeadLettersRequest.select:type_name -> cronos_db_admin.SelectDeadLetters
+	22, // 10: cronos_db_admin.DeleteDeadLettersRequest.select:type_name -> cronos_db_admin.SelectDeadLetters
+	31, // 11: cronos_db_admin.ListSchemasResponse.schemas:type_name -> cronos_db_admin.SchemaSummary
+	3,  // 12: cronos_db_admin.AdminService.GetClusterTopology:input_type -> cronos_db_admin.GetClusterTopologyRequest
+	4,  // 13: cronos_db_admin.AdminService.GetPartitionHealth:input_type -> cronos_db_admin.PartitionHealth
+	6,  // 14: cronos_db_admin.AdminService.GetReplicationLag:input_type -> cronos_db_admin.ReplicationLag
+	10, // 15: cronos_db_admin.AdminService.ListConsumerGroups:input_type -> cronos_db_admin.AdminListConsumerGroupsRequest
+	12, // 16: cronos_db_admin.AdminService.GetConsumerGroupLag:input_type -> cronos_db_admin.AdminConsumerGroupLag
+	14, // 17: cronos_db_admin.AdminService.DeleteConsumerGroup:input_type -> cronos_db_admin.DeleteConsumerGroupRequest
+	18, // 18: cronos_db_admin.AdminService.ListDeadLetters:input_type -> cronos_db_admin.ListDeadLettersRequest
+	20, // 19: cronos_db_admin.AdminService.GetDeadLetter:input_type -> cronos_db_admin.GetDeadLetterRequest
+	23, // 20: cronos_db_admin.AdminService.RetryDeadLetters:input_type -> cronos_db_admin.RetryDeadLettersRequest
+	25, // 21: cronos_db_admin.AdminService.DeleteDeadLetters:input_type -> cronos_db_admin.DeleteDeadLettersRequest
+	27, // 22: cronos_db_admin.AdminService.RunRetention:input_type -> cronos_db_admin.RunRetentionRequest
+	29, // 23: cronos_db_admin.AdminService.RunCompaction:input_type -> cronos_db_admin.RunCompactionRequest
+	32, // 24: cronos_db_admin.AdminService.ListSchemas:input_type -> cronos_db_admin.ListSchemasRequest
+	34, // 25: cronos_db_admin.AdminService.GetSchema:input_type -> cronos_db_admin.GetSchemaRequest
+	36, // 26: cronos_db_admin.AdminService.GetTenantUsage:input_type -> cronos_db_admin.TenantUsage
+	38, // 27: cronos_db_admin.AdminService.TriggerRebalance:input_type -> cronos_db_admin.RebalanceRequest
+	2,  // 28: cronos_db_admin.AdminService.GetClusterTopology:output_type -> cronos_db_admin.ClusterTopology
+	5,  // 29: cronos_db_admin.AdminService.GetPartitionHealth:output_type -> cronos_db_admin.PartitionHealthResponse
+	7,  // 30: cronos_db_admin.AdminService.GetReplicationLag:output_type -> cronos_db_admin.ReplicationLagResponse
+	11, // 31: cronos_db_admin.AdminService.ListConsumerGroups:output_type -> cronos_db_admin.AdminListConsumerGroupsResponse
+	13, // 32: cronos_db_admin.AdminService.GetConsumerGroupLag:output_type -> cronos_db_admin.AdminConsumerGroupLagResponse
+	15, // 33: cronos_db_admin.AdminService.DeleteConsumerGroup:output_type -> cronos_db_admin.DeleteConsumerGroupResponse
+	19, // 34: cronos_db_admin.AdminService.ListDeadLetters:output_type -> cronos_db_admin.ListDeadLettersResponse
+	21, // 35: cronos_db_admin.AdminService.GetDeadLetter:output_type -> cronos_db_admin.GetDeadLetterResponse
+	24, // 36: cronos_db_admin.AdminService.RetryDeadLetters:output_type -> cronos_db_admin.RetryDeadLettersResponse
+	26, // 37: cronos_db_admin.AdminService.DeleteDeadLetters:output_type -> cronos_db_admin.DeleteDeadLettersResponse
+	28, // 38: cronos_db_admin.AdminService.RunRetention:output_type -> cronos_db_admin.RunRetentionResponse
+	30, // 39: cronos_db_admin.AdminService.RunCompaction:output_type -> cronos_db_admin.RunCompactionResponse
+	33, // 40: cronos_db_admin.AdminService.ListSchemas:output_type -> cronos_db_admin.ListSchemasResponse
+	35, // 41: cronos_db_admin.AdminService.GetSchema:output_type -> cronos_db_admin.GetSchemaResponse
+	37, // 42: cronos_db_admin.AdminService.GetTenantUsage:output_type -> cronos_db_admin.TenantUsageResponse
+	39, // 43: cronos_db_admin.AdminService.TriggerRebalance:output_type -> cronos_db_admin.RebalanceResponse
+	28, // [28:44] is the sub-list for method output_type
+	12, // [12:28] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_proto_admin_proto_init() }
@@ -1977,14 +2875,15 @@ func file_proto_admin_proto_init() {
 	}
 	file_proto_admin_proto_msgTypes[6].OneofWrappers = []any{}
 	file_proto_admin_proto_msgTypes[14].OneofWrappers = []any{}
-	file_proto_admin_proto_msgTypes[16].OneofWrappers = []any{}
+	file_proto_admin_proto_msgTypes[27].OneofWrappers = []any{}
+	file_proto_admin_proto_msgTypes[29].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_admin_proto_rawDesc), len(file_proto_admin_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   28,
+			NumMessages:   42,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

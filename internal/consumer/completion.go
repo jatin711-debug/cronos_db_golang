@@ -683,6 +683,7 @@ func (g *GroupManager) ExportProgress(partitionID int32) (version uint64, groups
 			Topic:            group.Topic,
 			CommittedOffset:  cursor,
 			CompletedOffsets: g.completedFromLocked(group.GroupID, partitionID, cursor),
+			CreatedTs:        group.CreatedTS,
 		})
 	}
 	sort.Slice(groups, func(i, j int) bool { return groups[i].GroupId < groups[j].GroupId })
@@ -708,6 +709,18 @@ func (g *GroupManager) completedFromLocked(group string, partition int32, from i
 func (g *GroupManager) ApplyReplicatedProgress(partitionID int32, logEnd int64, groups []*types.ConsumerGroupProgress) error {
 	g.commitMu.Lock()
 	defer g.commitMu.Unlock()
+
+	created := make(map[string]int64, len(groups))
+	g.mu.Lock()
+	for _, progress := range groups {
+		at, err := g.acceptFromLeaderLocked(progress.GetGroupId(), progress.GetCreatedTs())
+		if err != nil {
+			g.mu.Unlock()
+			return err
+		}
+		created[progress.GetGroupId()] = at
+	}
+	g.mu.Unlock()
 
 	g.mu.RLock()
 	plans := make(map[string]*completionPlan, len(groups))
@@ -759,9 +772,13 @@ func (g *GroupManager) ApplyReplicatedProgress(partitionID int32, logEnd int64, 
 				CommittedOffsets: make(map[int32]int64),
 				MemberOffsets:    make(map[string]int64),
 				Members:          make(map[string]*types.ConsumerMember),
-				CreatedTS:        now,
+				CreatedTS:        created[groupID],
 			}
 			g.groups[groupID] = group
+			changed = true
+		}
+		if group.CreatedTS != created[groupID] {
+			group.CreatedTS = created[groupID]
 			changed = true
 		}
 		if _, tracked := group.CommittedOffsets[partitionID]; !tracked {

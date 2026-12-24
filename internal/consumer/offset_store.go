@@ -63,18 +63,6 @@ func (s *OffsetStore) PersistGroup(group *types.ConsumerGroup) error {
 	s.groupMu.Lock()
 	s.groups[group.GroupID] = group
 	s.pendingGroups[group.GroupID] = data
-	delete(s.pendingGroupDels, group.GroupID)
-	s.groupMu.Unlock()
-	s.dirty.Store(true)
-	return nil
-}
-
-// DeletePersistedGroup marks a group for deletion from the store.
-func (s *OffsetStore) DeletePersistedGroup(groupID string) error {
-	s.groupMu.Lock()
-	delete(s.groups, groupID)
-	delete(s.pendingGroups, groupID)
-	s.pendingGroupDels[groupID] = struct{}{}
 	s.groupMu.Unlock()
 	s.dirty.Store(true)
 	return nil
@@ -130,10 +118,12 @@ type OffsetStore struct {
 	pendingCommitIDs  map[string]struct{} // commit IDs waiting to be persisted
 	pendingCommitDels map[string]struct{} // commit IDs waiting to be deleted from DB
 
-	groupMu          sync.RWMutex
-	groups           map[string]*types.ConsumerGroup
-	pendingGroups    map[string][]byte // encoded group records awaiting flush
-	pendingGroupDels map[string]struct{}
+	groupMu       sync.RWMutex
+	groups        map[string]*types.ConsumerGroup
+	pendingGroups map[string][]byte // encoded group records awaiting flush
+
+	// deletedGroups is when groups were deleted, as read on opening.
+	deletedGroups map[string]int64
 }
 
 // NewOffsetStore opens (or creates) a Pebble-backed offset store under dataDir
@@ -169,7 +159,6 @@ func NewOffsetStore(dataDir string, partitionID int32, mem *pebblemem.Budget) (*
 		pendingCommitDels: make(map[string]struct{}),
 		groups:            make(map[string]*types.ConsumerGroup),
 		pendingGroups:     make(map[string][]byte),
-		pendingGroupDels:  make(map[string]struct{}),
 	}
 
 	// Load persisted state so in-memory maps are consistent after restart.
@@ -180,6 +169,10 @@ func NewOffsetStore(dataDir string, partitionID int32, mem *pebblemem.Budget) (*
 	if err := store.loadPersistedGroups(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("load groups: %w", err)
+	}
+	if store.deletedGroups, err = store.loadDeletedGroups(); err != nil {
+		db.Close()
+		return nil, err
 	}
 
 	store.startFlushLoop()
@@ -328,11 +321,9 @@ func (s *OffsetStore) flushPendingLocked() error {
 	s.groupMu.Lock()
 	toGroups := s.pendingGroups
 	s.pendingGroups = make(map[string][]byte)
-	toGroupDels := s.pendingGroupDels
-	s.pendingGroupDels = make(map[string]struct{})
 	s.groupMu.Unlock()
 
-	if len(toFlush) == 0 && len(toCommitIDs) == 0 && len(toCommitDels) == 0 && len(toGroups) == 0 && len(toGroupDels) == 0 {
+	if len(toFlush) == 0 && len(toCommitIDs) == 0 && len(toCommitDels) == 0 && len(toGroups) == 0 {
 		return nil
 	}
 
@@ -357,9 +348,6 @@ func (s *OffsetStore) flushPendingLocked() error {
 	}
 	for id, data := range toGroups {
 		_ = batch.Set(s.groupMetaKey(id), data, pebble.NoSync)
-	}
-	for id := range toGroupDels {
-		_ = batch.Delete(s.groupMetaKey(id), pebble.NoSync)
 	}
 
 	// Sync commit writes pending offsets to Pebble's WAL and fsyncs without
@@ -540,28 +528,6 @@ func (s *OffsetStore) Close() error {
 // isClosed reports whether Close has been called, without waiting for calls
 // that are inside withDB.
 func (s *OffsetStore) isClosed() bool { return s.closedFlag.Load() }
-
-// deleteProgress removes the stored floors and completion blocks of the
-// groups and partitions whose completion prefixes are given.
-func (s *OffsetStore) deleteProgress(prefixes []string) error {
-	if len(prefixes) == 0 {
-		return nil
-	}
-	return s.withDB(func(db *pebble.DB) error {
-		batch := db.NewBatch()
-		defer batch.Close()
-		for _, prefix := range prefixes {
-			// Its blocks, and any records of earlier releases.
-			if err := batch.DeleteRange([]byte(prefix), []byte(prefix+":"), nil); err != nil {
-				return err
-			}
-			if err := batch.Delete([]byte(floorKeyPrefix+prefix), nil); err != nil {
-				return err
-			}
-		}
-		return batch.Commit(pebble.NoSync)
-	})
-}
 
 var errOffsetStoreClosed = errors.New("consumer offset store is closed")
 

@@ -492,6 +492,13 @@ func (h *ReplicationServiceHandler) SyncConsumerProgress(ctx context.Context, re
 			}
 		}
 	}
+	if len(req.GetDeletedGroups()) > 0 {
+		if err := p.ConsumerGroup.ApplyReplicatedDeletions(req.GetDeletedGroups()); err != nil {
+			p.ReplicateMu.Unlock()
+			p.ReleaseStores()
+			return &types.ReplicationProgressResponse{Error: err.Error()}, nil
+		}
+	}
 	if err := p.ConsumerGroup.ApplyReplicatedProgress(req.GetPartitionId(), p.Wal.GetNextOffset(), req.GetGroups()); err != nil {
 		p.ReplicateMu.Unlock()
 		p.ReleaseStores()
@@ -520,7 +527,7 @@ func (h *ReplicationServiceHandler) SyncConsumerProgress(ctx context.Context, re
 				"error", err)
 		}
 	}
-	return &types.ReplicationProgressResponse{Success: true, DeadLettersDurable: req.GetRequireDeadLetterAck()}, nil
+	return &types.ReplicationProgressResponse{Success: true, DeadLettersDurable: req.GetRequireDeadLetterAck(), GroupsDeleted: true}, nil
 }
 
 // Sync streams events from local WAL to followers for catch-up replication.

@@ -458,6 +458,18 @@ message ConsumerGroupProgress {
 
   // Completed offsets at or above committed_offset.
   repeated int64 completed_offsets = 4;
+
+  // When the group was created, in Unix milliseconds: it tells the group from
+  // one of the same name that was deleted before. 0 from builds up to
+  // v1.0.0-rc.1.
+  int64 created_ts = 5;
+}
+
+// DeletedConsumerGroup says that a consumer group was deleted, and what was
+// created under its name up to then with it.
+message DeletedConsumerGroup {
+  string group_id = 1;
+  int64 deleted_ts = 2; // Unix milliseconds
 }
 
 // ReplicationProgressRequest carries the leader's consumer progress for a
@@ -481,12 +493,17 @@ message ReplicationProgressRequest {
   // its dead-letter journal through its last compaction; the follower may
   // compact its own DLQ journal after applying any preceding records.
   bool compact_dead_letters = 9;
+  // Consumer groups the leader has deleted. The follower removes them, durably,
+  // before it installs any progress. Builds up to v1.0.0-rc.1 ignore the field.
+  repeated DeletedConsumerGroup deleted_groups = 10;
 }
 
 message ReplicationProgressResponse {
   bool success = 1;
   string error = 2;
   bool dead_letters_durable = 3;
+  // The groups in deleted_groups are gone here as well.
+  bool groups_deleted = 4;
 }
 
 message DeadLetterRecord {
@@ -498,6 +515,9 @@ message DeadLetterRecord {
   string subscriber = 6;
   int32 partition_id = 7;
   bool tombstone = 8;
+  // The consumer group that failed to process the event; empty from builds up
+  // to v1.0.0-rc.1.
+  string consumer_group = 9;
 }
 
 message ReplicationSyncRequest {

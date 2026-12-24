@@ -49,6 +49,21 @@ func (d *Dispatcher) SubscribeWithInit(sub *Subscription, initialize func() erro
 	return nil
 }
 
+// WithoutConsumers calls fn unless a consumer of group is connected, which it
+// reports instead. None can subscribe until fn returns.
+func (d *Dispatcher) WithoutConsumers(group string, fn func() error) (connected bool, err error) {
+	for _, shard := range d.shards {
+		shard.mu.Lock()
+		defer shard.mu.Unlock()
+		for _, sub := range shard.subscriptions {
+			if sub.ConsumerGroup == group {
+				return true, nil
+			}
+		}
+	}
+	return false, fn()
+}
+
 // Unsubscribe removes a subscription and abandons its in-flight deliveries.
 func (d *Dispatcher) Unsubscribe(subscriptionID string) error {
 	shard := d.getShard(subscriptionID)

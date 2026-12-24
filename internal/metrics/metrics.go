@@ -274,6 +274,13 @@ func SetConsumerGroupMetrics(groupID, partitionID string, lag int64, memberCount
 	consumerGroupMembers.WithLabelValues(groupID).Set(float64(memberCount))
 }
 
+// DeleteConsumerGroupMetrics stops reporting a group that was deleted on a
+// partition.
+func DeleteConsumerGroupMetrics(groupID, partitionID string) {
+	consumerGroupLag.DeleteLabelValues(groupID, partitionID)
+	consumerGroupMembers.DeleteLabelValues(groupID)
+}
+
 // SetWALMetrics sets WAL metrics for a partition.
 func SetWALMetrics(partitionID string, segmentCount int, segmentSizeBytes int64, highWatermark int64) {
 	walSegmentCount.WithLabelValues(partitionID).Set(float64(segmentCount))

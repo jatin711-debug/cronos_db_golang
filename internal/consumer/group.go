@@ -115,6 +115,11 @@ type GroupManager struct {
 	committing    bool
 	// progressVersion changes whenever any group's progress or membership does.
 	progressVersion atomic.Uint64
+	// deleted holds when groups were deleted, in Unix milliseconds, for the
+	// followers (see group_deletion.go). Guarded by mu. deletionVersion changes
+	// with it.
+	deleted         map[string]int64
+	deletionVersion atomic.Uint64
 	// journal keeps each partition's recent completions for followers that
 	// need only what changed (see ExportProgressDelta). Its lock may be taken
 	// while mu is held, never the other way round.
@@ -183,6 +188,7 @@ func NewGroupManagerWithStore(offsetStore *OffsetStore) *GroupManager {
 			}
 			gm.groups[id] = group
 		}
+		gm.loadDeletedGroups(offsetStore.deletedGroups)
 	}
 	return gm
 }
@@ -217,7 +223,7 @@ func (g *GroupManager) CreateGroup(groupID, topic string, partitions []int32) er
 		CommittedOffsets: make(map[int32]int64),
 		MemberOffsets:    make(map[string]int64),
 		Members:          make(map[string]*types.ConsumerMember),
-		CreatedTS:        time.Now().UnixMilli(),
+		CreatedTS:        g.createdAfterDeletionLocked(groupID),
 		UpdatedTS:        time.Now().UnixMilli(),
 	}
 
@@ -340,7 +346,7 @@ func (g *GroupManager) JoinGroup(groupID, memberID, address, topic string, parti
 			CommittedOffsets: make(map[int32]int64),
 			MemberOffsets:    make(map[string]int64),
 			Members:          make(map[string]*types.ConsumerMember),
-			CreatedTS:        time.Now().UnixMilli(),
+			CreatedTS:        g.createdAfterDeletionLocked(groupID),
 			UpdatedTS:        time.Now().UnixMilli(),
 		}
 		group.CommittedOffsets[partitionID] = -1
@@ -577,41 +583,6 @@ func (g *GroupManager) ListGroups() []*types.ConsumerGroup {
 	}
 
 	return groups
-}
-
-// DeleteGroup deletes a consumer group, its persisted metadata and its
-// progress. A group created later under the same name starts afresh: up to
-// v0.13.1 it found the old group's floor and completions and skipped what
-// they covered.
-func (g *GroupManager) DeleteGroup(groupID string) error {
-	g.commitMu.Lock()
-	defer g.commitMu.Unlock()
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	group, exists := g.groups[groupID]
-	if !exists {
-		return fmt.Errorf("group %s not found", groupID)
-	}
-
-	delete(g.groups, groupID)
-	var prefixes []string
-	for partitionID := range group.CommittedOffsets {
-		prefix := completionPrefix(groupID, partitionID)
-		prefixes = append(prefixes, prefix)
-		delete(g.sets, prefix)
-		delete(g.floors, prefix)
-		g.completedMaxMu.Lock()
-		delete(g.completedMax, prefix)
-		delete(g.completedRaised, prefix)
-		g.completedMaxMu.Unlock()
-	}
-	if g.offsetStore != nil {
-		_ = g.offsetStore.DeletePersistedGroup(groupID)
-		_ = g.offsetStore.deleteProgress(prefixes)
-	}
-	g.progressVersion.Add(1)
-	return nil
 }
 
 // Subscribe creates a Subscription from req and joins the corresponding consumer group.

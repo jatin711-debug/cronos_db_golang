@@ -341,6 +341,7 @@ func (pm *PartitionManager) PromoteToLeader(partitionID int32, epoch int64) erro
 		return consumerGroup.ExportProgressDelta(partitionID, since)
 	})
 	leader.SetDeadLetterSource(partition.DLQ.Version, partition.DLQ.ExportPage)
+	leader.SetGroupDeletionSource(consumerGroup.DeletionVersion, consumerGroup.DeletedGroups)
 	// A publish whose replication failed is finished once catch-up has taken
 	// its events to a quorum, even if nobody retries it.
 	leader.SetQuorumObserver(func(offset int64) {

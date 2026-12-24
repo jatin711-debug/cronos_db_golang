@@ -822,6 +822,11 @@ func run() int {
 					}
 
 					if p.ConsumerGroup != nil && p.Wal != nil {
+						for _, deleted := range p.ConsumerGroup.DeletedGroups() {
+							if p.ConsumerGroup.GroupDeleted(deleted.GetGroupId()) {
+								metrics.DeleteConsumerGroupMetrics(deleted.GetGroupId(), partitionLabel)
+							}
+						}
 						for _, group := range p.ConsumerGroup.ListGroups() {
 							for _, part := range group.Partitions {
 								lag := p.ConsumerLag(group.CommittedOffsets[part])

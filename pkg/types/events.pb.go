@@ -2522,8 +2522,12 @@ type ConsumerGroupProgress struct {
 	CommittedOffset int64 `protobuf:"varint,3,opt,name=committed_offset,json=committedOffset,proto3" json:"committed_offset,omitempty"`
 	// Completed offsets at or above committed_offset.
 	CompletedOffsets []int64 `protobuf:"varint,4,rep,packed,name=completed_offsets,json=completedOffsets,proto3" json:"completed_offsets,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// When the group was created, in Unix milliseconds: it tells the group from
+	// one of the same name that was deleted before. 0 from builds up to
+	// v1.0.0-rc.1.
+	CreatedTs     int64 `protobuf:"varint,5,opt,name=created_ts,json=createdTs,proto3" json:"created_ts,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ConsumerGroupProgress) Reset() {
@@ -2584,6 +2588,67 @@ func (x *ConsumerGroupProgress) GetCompletedOffsets() []int64 {
 	return nil
 }
 
+func (x *ConsumerGroupProgress) GetCreatedTs() int64 {
+	if x != nil {
+		return x.CreatedTs
+	}
+	return 0
+}
+
+// DeletedConsumerGroup says that a consumer group was deleted, and what was
+// created under its name up to then with it.
+type DeletedConsumerGroup struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	GroupId       string                 `protobuf:"bytes,1,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	DeletedTs     int64                  `protobuf:"varint,2,opt,name=deleted_ts,json=deletedTs,proto3" json:"deleted_ts,omitempty"` // Unix milliseconds
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeletedConsumerGroup) Reset() {
+	*x = DeletedConsumerGroup{}
+	mi := &file_proto_events_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeletedConsumerGroup) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeletedConsumerGroup) ProtoMessage() {}
+
+func (x *DeletedConsumerGroup) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_events_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeletedConsumerGroup.ProtoReflect.Descriptor instead.
+func (*DeletedConsumerGroup) Descriptor() ([]byte, []int) {
+	return file_proto_events_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *DeletedConsumerGroup) GetGroupId() string {
+	if x != nil {
+		return x.GroupId
+	}
+	return ""
+}
+
+func (x *DeletedConsumerGroup) GetDeletedTs() int64 {
+	if x != nil {
+		return x.DeletedTs
+	}
+	return 0
+}
+
 // ReplicationProgressRequest carries the leader's consumer progress for a
 // partition so a follower that takes over does not redeliver finished work.
 type ReplicationProgressRequest struct {
@@ -2605,13 +2670,16 @@ type ReplicationProgressRequest struct {
 	// its dead-letter journal through its last compaction; the follower may
 	// compact its own DLQ journal after applying any preceding records.
 	CompactDeadLetters bool `protobuf:"varint,9,opt,name=compact_dead_letters,json=compactDeadLetters,proto3" json:"compact_dead_letters,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Consumer groups the leader has deleted. The follower removes them, durably,
+	// before it installs any progress. Builds up to v1.0.0-rc.1 ignore the field.
+	DeletedGroups []*DeletedConsumerGroup `protobuf:"bytes,10,rep,name=deleted_groups,json=deletedGroups,proto3" json:"deleted_groups,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ReplicationProgressRequest) Reset() {
 	*x = ReplicationProgressRequest{}
-	mi := &file_proto_events_proto_msgTypes[33]
+	mi := &file_proto_events_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2623,7 +2691,7 @@ func (x *ReplicationProgressRequest) String() string {
 func (*ReplicationProgressRequest) ProtoMessage() {}
 
 func (x *ReplicationProgressRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[33]
+	mi := &file_proto_events_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2636,7 +2704,7 @@ func (x *ReplicationProgressRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicationProgressRequest.ProtoReflect.Descriptor instead.
 func (*ReplicationProgressRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{33}
+	return file_proto_events_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *ReplicationProgressRequest) GetPartitionId() int32 {
@@ -2702,18 +2770,27 @@ func (x *ReplicationProgressRequest) GetCompactDeadLetters() bool {
 	return false
 }
 
+func (x *ReplicationProgressRequest) GetDeletedGroups() []*DeletedConsumerGroup {
+	if x != nil {
+		return x.DeletedGroups
+	}
+	return nil
+}
+
 type ReplicationProgressResponse struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	Success            bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
 	Error              string                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
 	DeadLettersDurable bool                   `protobuf:"varint,3,opt,name=dead_letters_durable,json=deadLettersDurable,proto3" json:"dead_letters_durable,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// The groups in deleted_groups are gone here as well.
+	GroupsDeleted bool `protobuf:"varint,4,opt,name=groups_deleted,json=groupsDeleted,proto3" json:"groups_deleted,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ReplicationProgressResponse) Reset() {
 	*x = ReplicationProgressResponse{}
-	mi := &file_proto_events_proto_msgTypes[34]
+	mi := &file_proto_events_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2725,7 +2802,7 @@ func (x *ReplicationProgressResponse) String() string {
 func (*ReplicationProgressResponse) ProtoMessage() {}
 
 func (x *ReplicationProgressResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[34]
+	mi := &file_proto_events_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2738,7 +2815,7 @@ func (x *ReplicationProgressResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicationProgressResponse.ProtoReflect.Descriptor instead.
 func (*ReplicationProgressResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{34}
+	return file_proto_events_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *ReplicationProgressResponse) GetSuccess() bool {
@@ -2762,23 +2839,33 @@ func (x *ReplicationProgressResponse) GetDeadLettersDurable() bool {
 	return false
 }
 
+func (x *ReplicationProgressResponse) GetGroupsDeleted() bool {
+	if x != nil {
+		return x.GroupsDeleted
+	}
+	return false
+}
+
 type DeadLetterRecord struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Event         *Event                 `protobuf:"bytes,1,opt,name=event,proto3" json:"event,omitempty"`
-	DeliveryId    string                 `protobuf:"bytes,2,opt,name=delivery_id,json=deliveryId,proto3" json:"delivery_id,omitempty"`
-	Attempts      int32                  `protobuf:"varint,3,opt,name=attempts,proto3" json:"attempts,omitempty"`
-	LastError     string                 `protobuf:"bytes,4,opt,name=last_error,json=lastError,proto3" json:"last_error,omitempty"`
-	FailedAt      int64                  `protobuf:"varint,5,opt,name=failed_at,json=failedAt,proto3" json:"failed_at,omitempty"`
-	Subscriber    string                 `protobuf:"bytes,6,opt,name=subscriber,proto3" json:"subscriber,omitempty"`
-	PartitionId   int32                  `protobuf:"varint,7,opt,name=partition_id,json=partitionId,proto3" json:"partition_id,omitempty"`
-	Tombstone     bool                   `protobuf:"varint,8,opt,name=tombstone,proto3" json:"tombstone,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Event       *Event                 `protobuf:"bytes,1,opt,name=event,proto3" json:"event,omitempty"`
+	DeliveryId  string                 `protobuf:"bytes,2,opt,name=delivery_id,json=deliveryId,proto3" json:"delivery_id,omitempty"`
+	Attempts    int32                  `protobuf:"varint,3,opt,name=attempts,proto3" json:"attempts,omitempty"`
+	LastError   string                 `protobuf:"bytes,4,opt,name=last_error,json=lastError,proto3" json:"last_error,omitempty"`
+	FailedAt    int64                  `protobuf:"varint,5,opt,name=failed_at,json=failedAt,proto3" json:"failed_at,omitempty"`
+	Subscriber  string                 `protobuf:"bytes,6,opt,name=subscriber,proto3" json:"subscriber,omitempty"`
+	PartitionId int32                  `protobuf:"varint,7,opt,name=partition_id,json=partitionId,proto3" json:"partition_id,omitempty"`
+	Tombstone   bool                   `protobuf:"varint,8,opt,name=tombstone,proto3" json:"tombstone,omitempty"`
+	// The consumer group that failed to process the event; empty from builds up
+	// to v1.0.0-rc.1.
+	ConsumerGroup string `protobuf:"bytes,9,opt,name=consumer_group,json=consumerGroup,proto3" json:"consumer_group,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DeadLetterRecord) Reset() {
 	*x = DeadLetterRecord{}
-	mi := &file_proto_events_proto_msgTypes[35]
+	mi := &file_proto_events_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2790,7 +2877,7 @@ func (x *DeadLetterRecord) String() string {
 func (*DeadLetterRecord) ProtoMessage() {}
 
 func (x *DeadLetterRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[35]
+	mi := &file_proto_events_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2803,7 +2890,7 @@ func (x *DeadLetterRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeadLetterRecord.ProtoReflect.Descriptor instead.
 func (*DeadLetterRecord) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{35}
+	return file_proto_events_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *DeadLetterRecord) GetEvent() *Event {
@@ -2862,6 +2949,13 @@ func (x *DeadLetterRecord) GetTombstone() bool {
 	return false
 }
 
+func (x *DeadLetterRecord) GetConsumerGroup() string {
+	if x != nil {
+		return x.ConsumerGroup
+	}
+	return ""
+}
+
 type ReplicationSyncRequest struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	PartitionId int32                  `protobuf:"varint,1,opt,name=partition_id,json=partitionId,proto3" json:"partition_id,omitempty"`
@@ -2875,7 +2969,7 @@ type ReplicationSyncRequest struct {
 
 func (x *ReplicationSyncRequest) Reset() {
 	*x = ReplicationSyncRequest{}
-	mi := &file_proto_events_proto_msgTypes[36]
+	mi := &file_proto_events_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2887,7 +2981,7 @@ func (x *ReplicationSyncRequest) String() string {
 func (*ReplicationSyncRequest) ProtoMessage() {}
 
 func (x *ReplicationSyncRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[36]
+	mi := &file_proto_events_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2900,7 +2994,7 @@ func (x *ReplicationSyncRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicationSyncRequest.ProtoReflect.Descriptor instead.
 func (*ReplicationSyncRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{36}
+	return file_proto_events_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *ReplicationSyncRequest) GetPartitionId() int32 {
@@ -2937,7 +3031,7 @@ type ReplicationSyncResponse struct {
 
 func (x *ReplicationSyncResponse) Reset() {
 	*x = ReplicationSyncResponse{}
-	mi := &file_proto_events_proto_msgTypes[37]
+	mi := &file_proto_events_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2949,7 +3043,7 @@ func (x *ReplicationSyncResponse) String() string {
 func (*ReplicationSyncResponse) ProtoMessage() {}
 
 func (x *ReplicationSyncResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[37]
+	mi := &file_proto_events_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2962,7 +3056,7 @@ func (x *ReplicationSyncResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicationSyncResponse.ProtoReflect.Descriptor instead.
 func (*ReplicationSyncResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{37}
+	return file_proto_events_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *ReplicationSyncResponse) GetSuccess() bool {
@@ -3019,7 +3113,7 @@ type ReplicationSnapshotRequest struct {
 
 func (x *ReplicationSnapshotRequest) Reset() {
 	*x = ReplicationSnapshotRequest{}
-	mi := &file_proto_events_proto_msgTypes[38]
+	mi := &file_proto_events_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3031,7 +3125,7 @@ func (x *ReplicationSnapshotRequest) String() string {
 func (*ReplicationSnapshotRequest) ProtoMessage() {}
 
 func (x *ReplicationSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[38]
+	mi := &file_proto_events_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3044,7 +3138,7 @@ func (x *ReplicationSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicationSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*ReplicationSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{38}
+	return file_proto_events_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *ReplicationSnapshotRequest) GetPartitionId() int32 {
@@ -3126,7 +3220,7 @@ type ReplicationSnapshotHeader struct {
 
 func (x *ReplicationSnapshotHeader) Reset() {
 	*x = ReplicationSnapshotHeader{}
-	mi := &file_proto_events_proto_msgTypes[39]
+	mi := &file_proto_events_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3138,7 +3232,7 @@ func (x *ReplicationSnapshotHeader) String() string {
 func (*ReplicationSnapshotHeader) ProtoMessage() {}
 
 func (x *ReplicationSnapshotHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[39]
+	mi := &file_proto_events_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3151,7 +3245,7 @@ func (x *ReplicationSnapshotHeader) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicationSnapshotHeader.ProtoReflect.Descriptor instead.
 func (*ReplicationSnapshotHeader) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{39}
+	return file_proto_events_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *ReplicationSnapshotHeader) GetFilename() string {
@@ -3223,7 +3317,7 @@ type ReplicationSnapshotTrailer struct {
 
 func (x *ReplicationSnapshotTrailer) Reset() {
 	*x = ReplicationSnapshotTrailer{}
-	mi := &file_proto_events_proto_msgTypes[40]
+	mi := &file_proto_events_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3235,7 +3329,7 @@ func (x *ReplicationSnapshotTrailer) String() string {
 func (*ReplicationSnapshotTrailer) ProtoMessage() {}
 
 func (x *ReplicationSnapshotTrailer) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[40]
+	mi := &file_proto_events_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3248,7 +3342,7 @@ func (x *ReplicationSnapshotTrailer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicationSnapshotTrailer.ProtoReflect.Descriptor instead.
 func (*ReplicationSnapshotTrailer) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{40}
+	return file_proto_events_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *ReplicationSnapshotTrailer) GetSuccess() bool {
@@ -3310,7 +3404,7 @@ type ReplicationSnapshotDeadLetters struct {
 
 func (x *ReplicationSnapshotDeadLetters) Reset() {
 	*x = ReplicationSnapshotDeadLetters{}
-	mi := &file_proto_events_proto_msgTypes[41]
+	mi := &file_proto_events_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3322,7 +3416,7 @@ func (x *ReplicationSnapshotDeadLetters) String() string {
 func (*ReplicationSnapshotDeadLetters) ProtoMessage() {}
 
 func (x *ReplicationSnapshotDeadLetters) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[41]
+	mi := &file_proto_events_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3335,7 +3429,7 @@ func (x *ReplicationSnapshotDeadLetters) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicationSnapshotDeadLetters.ProtoReflect.Descriptor instead.
 func (*ReplicationSnapshotDeadLetters) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{41}
+	return file_proto_events_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *ReplicationSnapshotDeadLetters) GetRecords() []*DeadLetterRecord {
@@ -3367,7 +3461,7 @@ type ReplicationSnapshotChunk struct {
 
 func (x *ReplicationSnapshotChunk) Reset() {
 	*x = ReplicationSnapshotChunk{}
-	mi := &file_proto_events_proto_msgTypes[42]
+	mi := &file_proto_events_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3379,7 +3473,7 @@ func (x *ReplicationSnapshotChunk) String() string {
 func (*ReplicationSnapshotChunk) ProtoMessage() {}
 
 func (x *ReplicationSnapshotChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[42]
+	mi := &file_proto_events_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3392,7 +3486,7 @@ func (x *ReplicationSnapshotChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicationSnapshotChunk.ProtoReflect.Descriptor instead.
 func (*ReplicationSnapshotChunk) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{42}
+	return file_proto_events_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *ReplicationSnapshotChunk) GetPayload() isReplicationSnapshotChunk_Payload {
@@ -3488,7 +3582,7 @@ type PartitionInfo struct {
 
 func (x *PartitionInfo) Reset() {
 	*x = PartitionInfo{}
-	mi := &file_proto_events_proto_msgTypes[43]
+	mi := &file_proto_events_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3500,7 +3594,7 @@ func (x *PartitionInfo) String() string {
 func (*PartitionInfo) ProtoMessage() {}
 
 func (x *PartitionInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[43]
+	mi := &file_proto_events_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3513,7 +3607,7 @@ func (x *PartitionInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PartitionInfo.ProtoReflect.Descriptor instead.
 func (*PartitionInfo) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{43}
+	return file_proto_events_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *PartitionInfo) GetPartitionId() int32 {
@@ -3581,7 +3675,7 @@ type GetPartitionRequest struct {
 
 func (x *GetPartitionRequest) Reset() {
 	*x = GetPartitionRequest{}
-	mi := &file_proto_events_proto_msgTypes[44]
+	mi := &file_proto_events_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3593,7 +3687,7 @@ func (x *GetPartitionRequest) String() string {
 func (*GetPartitionRequest) ProtoMessage() {}
 
 func (x *GetPartitionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[44]
+	mi := &file_proto_events_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3606,7 +3700,7 @@ func (x *GetPartitionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetPartitionRequest.ProtoReflect.Descriptor instead.
 func (*GetPartitionRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{44}
+	return file_proto_events_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *GetPartitionRequest) GetPartitionId() int32 {
@@ -3625,7 +3719,7 @@ type ListPartitionsRequest struct {
 
 func (x *ListPartitionsRequest) Reset() {
 	*x = ListPartitionsRequest{}
-	mi := &file_proto_events_proto_msgTypes[45]
+	mi := &file_proto_events_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3637,7 +3731,7 @@ func (x *ListPartitionsRequest) String() string {
 func (*ListPartitionsRequest) ProtoMessage() {}
 
 func (x *ListPartitionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[45]
+	mi := &file_proto_events_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3650,7 +3744,7 @@ func (x *ListPartitionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListPartitionsRequest.ProtoReflect.Descriptor instead.
 func (*ListPartitionsRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{45}
+	return file_proto_events_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *ListPartitionsRequest) GetTopic() string {
@@ -3673,7 +3767,7 @@ type ListPartitionsResponse struct {
 
 func (x *ListPartitionsResponse) Reset() {
 	*x = ListPartitionsResponse{}
-	mi := &file_proto_events_proto_msgTypes[46]
+	mi := &file_proto_events_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3685,7 +3779,7 @@ func (x *ListPartitionsResponse) String() string {
 func (*ListPartitionsResponse) ProtoMessage() {}
 
 func (x *ListPartitionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[46]
+	mi := &file_proto_events_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3698,7 +3792,7 @@ func (x *ListPartitionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListPartitionsResponse.ProtoReflect.Descriptor instead.
 func (*ListPartitionsResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{46}
+	return file_proto_events_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *ListPartitionsResponse) GetPartitions() []*PartitionInfo {
@@ -3731,7 +3825,7 @@ type GetWALStatusRequest struct {
 
 func (x *GetWALStatusRequest) Reset() {
 	*x = GetWALStatusRequest{}
-	mi := &file_proto_events_proto_msgTypes[47]
+	mi := &file_proto_events_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3743,7 +3837,7 @@ func (x *GetWALStatusRequest) String() string {
 func (*GetWALStatusRequest) ProtoMessage() {}
 
 func (x *GetWALStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[47]
+	mi := &file_proto_events_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3756,7 +3850,7 @@ func (x *GetWALStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetWALStatusRequest.ProtoReflect.Descriptor instead.
 func (*GetWALStatusRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{47}
+	return file_proto_events_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *GetWALStatusRequest) GetPartitionId() int32 {
@@ -3787,7 +3881,7 @@ type WALStatus struct {
 
 func (x *WALStatus) Reset() {
 	*x = WALStatus{}
-	mi := &file_proto_events_proto_msgTypes[48]
+	mi := &file_proto_events_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3799,7 +3893,7 @@ func (x *WALStatus) String() string {
 func (*WALStatus) ProtoMessage() {}
 
 func (x *WALStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[48]
+	mi := &file_proto_events_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3812,7 +3906,7 @@ func (x *WALStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WALStatus.ProtoReflect.Descriptor instead.
 func (*WALStatus) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{48}
+	return file_proto_events_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *WALStatus) GetPartitionId() int32 {
@@ -3887,7 +3981,7 @@ type GetSchedulerStatusRequest struct {
 
 func (x *GetSchedulerStatusRequest) Reset() {
 	*x = GetSchedulerStatusRequest{}
-	mi := &file_proto_events_proto_msgTypes[49]
+	mi := &file_proto_events_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3899,7 +3993,7 @@ func (x *GetSchedulerStatusRequest) String() string {
 func (*GetSchedulerStatusRequest) ProtoMessage() {}
 
 func (x *GetSchedulerStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[49]
+	mi := &file_proto_events_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3912,7 +4006,7 @@ func (x *GetSchedulerStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSchedulerStatusRequest.ProtoReflect.Descriptor instead.
 func (*GetSchedulerStatusRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{49}
+	return file_proto_events_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *GetSchedulerStatusRequest) GetPartitionId() int32 {
@@ -3941,7 +4035,7 @@ type SchedulerStatus struct {
 
 func (x *SchedulerStatus) Reset() {
 	*x = SchedulerStatus{}
-	mi := &file_proto_events_proto_msgTypes[50]
+	mi := &file_proto_events_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3953,7 +4047,7 @@ func (x *SchedulerStatus) String() string {
 func (*SchedulerStatus) ProtoMessage() {}
 
 func (x *SchedulerStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[50]
+	mi := &file_proto_events_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3966,7 +4060,7 @@ func (x *SchedulerStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SchedulerStatus.ProtoReflect.Descriptor instead.
 func (*SchedulerStatus) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{50}
+	return file_proto_events_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *SchedulerStatus) GetPartitionId() int32 {
@@ -4031,7 +4125,7 @@ type CompactRequest struct {
 
 func (x *CompactRequest) Reset() {
 	*x = CompactRequest{}
-	mi := &file_proto_events_proto_msgTypes[51]
+	mi := &file_proto_events_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4043,7 +4137,7 @@ func (x *CompactRequest) String() string {
 func (*CompactRequest) ProtoMessage() {}
 
 func (x *CompactRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[51]
+	mi := &file_proto_events_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4056,7 +4150,7 @@ func (x *CompactRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompactRequest.ProtoReflect.Descriptor instead.
 func (*CompactRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{51}
+	return file_proto_events_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *CompactRequest) GetPartitionId() int32 {
@@ -4094,7 +4188,7 @@ type CompactResponse struct {
 
 func (x *CompactResponse) Reset() {
 	*x = CompactResponse{}
-	mi := &file_proto_events_proto_msgTypes[52]
+	mi := &file_proto_events_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4106,7 +4200,7 @@ func (x *CompactResponse) String() string {
 func (*CompactResponse) ProtoMessage() {}
 
 func (x *CompactResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[52]
+	mi := &file_proto_events_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4119,7 +4213,7 @@ func (x *CompactResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompactResponse.ProtoReflect.Descriptor instead.
 func (*CompactResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{52}
+	return file_proto_events_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *CompactResponse) GetSuccess() bool {
@@ -4165,7 +4259,7 @@ type RetentionRequest struct {
 
 func (x *RetentionRequest) Reset() {
 	*x = RetentionRequest{}
-	mi := &file_proto_events_proto_msgTypes[53]
+	mi := &file_proto_events_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4177,7 +4271,7 @@ func (x *RetentionRequest) String() string {
 func (*RetentionRequest) ProtoMessage() {}
 
 func (x *RetentionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[53]
+	mi := &file_proto_events_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4190,7 +4284,7 @@ func (x *RetentionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RetentionRequest.ProtoReflect.Descriptor instead.
 func (*RetentionRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{53}
+	return file_proto_events_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *RetentionRequest) GetPartitionId() int32 {
@@ -4235,7 +4329,7 @@ type RetentionResponse struct {
 
 func (x *RetentionResponse) Reset() {
 	*x = RetentionResponse{}
-	mi := &file_proto_events_proto_msgTypes[54]
+	mi := &file_proto_events_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4247,7 +4341,7 @@ func (x *RetentionResponse) String() string {
 func (*RetentionResponse) ProtoMessage() {}
 
 func (x *RetentionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[54]
+	mi := &file_proto_events_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4260,7 +4354,7 @@ func (x *RetentionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RetentionResponse.ProtoReflect.Descriptor instead.
 func (*RetentionResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{54}
+	return file_proto_events_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *RetentionResponse) GetSuccess() bool {
@@ -4302,7 +4396,7 @@ type SplitPartitionRequest struct {
 
 func (x *SplitPartitionRequest) Reset() {
 	*x = SplitPartitionRequest{}
-	mi := &file_proto_events_proto_msgTypes[55]
+	mi := &file_proto_events_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4314,7 +4408,7 @@ func (x *SplitPartitionRequest) String() string {
 func (*SplitPartitionRequest) ProtoMessage() {}
 
 func (x *SplitPartitionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[55]
+	mi := &file_proto_events_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4327,7 +4421,7 @@ func (x *SplitPartitionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SplitPartitionRequest.ProtoReflect.Descriptor instead.
 func (*SplitPartitionRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{55}
+	return file_proto_events_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *SplitPartitionRequest) GetSourcePartitionId() int32 {
@@ -4363,7 +4457,7 @@ type SplitPartitionResponse struct {
 
 func (x *SplitPartitionResponse) Reset() {
 	*x = SplitPartitionResponse{}
-	mi := &file_proto_events_proto_msgTypes[56]
+	mi := &file_proto_events_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4375,7 +4469,7 @@ func (x *SplitPartitionResponse) String() string {
 func (*SplitPartitionResponse) ProtoMessage() {}
 
 func (x *SplitPartitionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[56]
+	mi := &file_proto_events_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4388,7 +4482,7 @@ func (x *SplitPartitionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SplitPartitionResponse.ProtoReflect.Descriptor instead.
 func (*SplitPartitionResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{56}
+	return file_proto_events_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *SplitPartitionResponse) GetSuccess() bool {
@@ -4429,7 +4523,7 @@ type RaftJoinRequest struct {
 
 func (x *RaftJoinRequest) Reset() {
 	*x = RaftJoinRequest{}
-	mi := &file_proto_events_proto_msgTypes[57]
+	mi := &file_proto_events_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4441,7 +4535,7 @@ func (x *RaftJoinRequest) String() string {
 func (*RaftJoinRequest) ProtoMessage() {}
 
 func (x *RaftJoinRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[57]
+	mi := &file_proto_events_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4454,7 +4548,7 @@ func (x *RaftJoinRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RaftJoinRequest.ProtoReflect.Descriptor instead.
 func (*RaftJoinRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{57}
+	return file_proto_events_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *RaftJoinRequest) GetNodeId() string {
@@ -4482,7 +4576,7 @@ type RaftJoinResponse struct {
 
 func (x *RaftJoinResponse) Reset() {
 	*x = RaftJoinResponse{}
-	mi := &file_proto_events_proto_msgTypes[58]
+	mi := &file_proto_events_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4494,7 +4588,7 @@ func (x *RaftJoinResponse) String() string {
 func (*RaftJoinResponse) ProtoMessage() {}
 
 func (x *RaftJoinResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[58]
+	mi := &file_proto_events_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4507,7 +4601,7 @@ func (x *RaftJoinResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RaftJoinResponse.ProtoReflect.Descriptor instead.
 func (*RaftJoinResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{58}
+	return file_proto_events_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *RaftJoinResponse) GetSuccess() bool {
@@ -4540,7 +4634,7 @@ type RaftLeaveRequest struct {
 
 func (x *RaftLeaveRequest) Reset() {
 	*x = RaftLeaveRequest{}
-	mi := &file_proto_events_proto_msgTypes[59]
+	mi := &file_proto_events_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4552,7 +4646,7 @@ func (x *RaftLeaveRequest) String() string {
 func (*RaftLeaveRequest) ProtoMessage() {}
 
 func (x *RaftLeaveRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[59]
+	mi := &file_proto_events_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4565,7 +4659,7 @@ func (x *RaftLeaveRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RaftLeaveRequest.ProtoReflect.Descriptor instead.
 func (*RaftLeaveRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{59}
+	return file_proto_events_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *RaftLeaveRequest) GetNodeId() string {
@@ -4585,7 +4679,7 @@ type RaftLeaveResponse struct {
 
 func (x *RaftLeaveResponse) Reset() {
 	*x = RaftLeaveResponse{}
-	mi := &file_proto_events_proto_msgTypes[60]
+	mi := &file_proto_events_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4597,7 +4691,7 @@ func (x *RaftLeaveResponse) String() string {
 func (*RaftLeaveResponse) ProtoMessage() {}
 
 func (x *RaftLeaveResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[60]
+	mi := &file_proto_events_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4610,7 +4704,7 @@ func (x *RaftLeaveResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RaftLeaveResponse.ProtoReflect.Descriptor instead.
 func (*RaftLeaveResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{60}
+	return file_proto_events_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *RaftLeaveResponse) GetSuccess() bool {
@@ -4635,7 +4729,7 @@ type RaftStatusRequest struct {
 
 func (x *RaftStatusRequest) Reset() {
 	*x = RaftStatusRequest{}
-	mi := &file_proto_events_proto_msgTypes[61]
+	mi := &file_proto_events_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4647,7 +4741,7 @@ func (x *RaftStatusRequest) String() string {
 func (*RaftStatusRequest) ProtoMessage() {}
 
 func (x *RaftStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[61]
+	mi := &file_proto_events_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4660,7 +4754,7 @@ func (x *RaftStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RaftStatusRequest.ProtoReflect.Descriptor instead.
 func (*RaftStatusRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{61}
+	return file_proto_events_proto_rawDescGZIP(), []int{62}
 }
 
 type RaftStatusResponse struct {
@@ -4677,7 +4771,7 @@ type RaftStatusResponse struct {
 
 func (x *RaftStatusResponse) Reset() {
 	*x = RaftStatusResponse{}
-	mi := &file_proto_events_proto_msgTypes[62]
+	mi := &file_proto_events_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4689,7 +4783,7 @@ func (x *RaftStatusResponse) String() string {
 func (*RaftStatusResponse) ProtoMessage() {}
 
 func (x *RaftStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[62]
+	mi := &file_proto_events_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4702,7 +4796,7 @@ func (x *RaftStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RaftStatusResponse.ProtoReflect.Descriptor instead.
 func (*RaftStatusResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{62}
+	return file_proto_events_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *RaftStatusResponse) GetNodeId() string {
@@ -4760,7 +4854,7 @@ type RaftSchemaVersion struct {
 
 func (x *RaftSchemaVersion) Reset() {
 	*x = RaftSchemaVersion{}
-	mi := &file_proto_events_proto_msgTypes[63]
+	mi := &file_proto_events_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4772,7 +4866,7 @@ func (x *RaftSchemaVersion) String() string {
 func (*RaftSchemaVersion) ProtoMessage() {}
 
 func (x *RaftSchemaVersion) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[63]
+	mi := &file_proto_events_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4785,7 +4879,7 @@ func (x *RaftSchemaVersion) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RaftSchemaVersion.ProtoReflect.Descriptor instead.
 func (*RaftSchemaVersion) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{63}
+	return file_proto_events_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *RaftSchemaVersion) GetVersion() int32 {
@@ -4835,7 +4929,7 @@ type RaftSchemaRequest struct {
 
 func (x *RaftSchemaRequest) Reset() {
 	*x = RaftSchemaRequest{}
-	mi := &file_proto_events_proto_msgTypes[64]
+	mi := &file_proto_events_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4847,7 +4941,7 @@ func (x *RaftSchemaRequest) String() string {
 func (*RaftSchemaRequest) ProtoMessage() {}
 
 func (x *RaftSchemaRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[64]
+	mi := &file_proto_events_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4860,7 +4954,7 @@ func (x *RaftSchemaRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RaftSchemaRequest.ProtoReflect.Descriptor instead.
 func (*RaftSchemaRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{64}
+	return file_proto_events_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *RaftSchemaRequest) GetOperation() RaftSchemaOperation {
@@ -4939,7 +5033,7 @@ type RaftSchemaResponse struct {
 
 func (x *RaftSchemaResponse) Reset() {
 	*x = RaftSchemaResponse{}
-	mi := &file_proto_events_proto_msgTypes[65]
+	mi := &file_proto_events_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4951,7 +5045,7 @@ func (x *RaftSchemaResponse) String() string {
 func (*RaftSchemaResponse) ProtoMessage() {}
 
 func (x *RaftSchemaResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[65]
+	mi := &file_proto_events_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4964,7 +5058,7 @@ func (x *RaftSchemaResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RaftSchemaResponse.ProtoReflect.Descriptor instead.
 func (*RaftSchemaResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{65}
+	return file_proto_events_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *RaftSchemaResponse) GetVersion() int32 {
@@ -5015,7 +5109,7 @@ type RegionReplicateRequest struct {
 
 func (x *RegionReplicateRequest) Reset() {
 	*x = RegionReplicateRequest{}
-	mi := &file_proto_events_proto_msgTypes[66]
+	mi := &file_proto_events_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5027,7 +5121,7 @@ func (x *RegionReplicateRequest) String() string {
 func (*RegionReplicateRequest) ProtoMessage() {}
 
 func (x *RegionReplicateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[66]
+	mi := &file_proto_events_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5040,7 +5134,7 @@ func (x *RegionReplicateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegionReplicateRequest.ProtoReflect.Descriptor instead.
 func (*RegionReplicateRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{66}
+	return file_proto_events_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *RegionReplicateRequest) GetRegionId() string {
@@ -5083,7 +5177,7 @@ type RegionReplicateResponse struct {
 
 func (x *RegionReplicateResponse) Reset() {
 	*x = RegionReplicateResponse{}
-	mi := &file_proto_events_proto_msgTypes[67]
+	mi := &file_proto_events_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5095,7 +5189,7 @@ func (x *RegionReplicateResponse) String() string {
 func (*RegionReplicateResponse) ProtoMessage() {}
 
 func (x *RegionReplicateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[67]
+	mi := &file_proto_events_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5108,7 +5202,7 @@ func (x *RegionReplicateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegionReplicateResponse.ProtoReflect.Descriptor instead.
 func (*RegionReplicateResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{67}
+	return file_proto_events_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *RegionReplicateResponse) GetSuccess() bool {
@@ -5145,7 +5239,7 @@ type RegionFetchRequest struct {
 
 func (x *RegionFetchRequest) Reset() {
 	*x = RegionFetchRequest{}
-	mi := &file_proto_events_proto_msgTypes[68]
+	mi := &file_proto_events_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5157,7 +5251,7 @@ func (x *RegionFetchRequest) String() string {
 func (*RegionFetchRequest) ProtoMessage() {}
 
 func (x *RegionFetchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[68]
+	mi := &file_proto_events_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5170,7 +5264,7 @@ func (x *RegionFetchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegionFetchRequest.ProtoReflect.Descriptor instead.
 func (*RegionFetchRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{68}
+	return file_proto_events_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *RegionFetchRequest) GetRegionId() string {
@@ -5216,7 +5310,7 @@ type RegionFetchResponse struct {
 
 func (x *RegionFetchResponse) Reset() {
 	*x = RegionFetchResponse{}
-	mi := &file_proto_events_proto_msgTypes[69]
+	mi := &file_proto_events_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5228,7 +5322,7 @@ func (x *RegionFetchResponse) String() string {
 func (*RegionFetchResponse) ProtoMessage() {}
 
 func (x *RegionFetchResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[69]
+	mi := &file_proto_events_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5241,7 +5335,7 @@ func (x *RegionFetchResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegionFetchResponse.ProtoReflect.Descriptor instead.
 func (*RegionFetchResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{69}
+	return file_proto_events_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *RegionFetchResponse) GetSuccess() bool {
@@ -5289,7 +5383,7 @@ type BeginTransactionRequest struct {
 
 func (x *BeginTransactionRequest) Reset() {
 	*x = BeginTransactionRequest{}
-	mi := &file_proto_events_proto_msgTypes[70]
+	mi := &file_proto_events_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5301,7 +5395,7 @@ func (x *BeginTransactionRequest) String() string {
 func (*BeginTransactionRequest) ProtoMessage() {}
 
 func (x *BeginTransactionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[70]
+	mi := &file_proto_events_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5314,7 +5408,7 @@ func (x *BeginTransactionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginTransactionRequest.ProtoReflect.Descriptor instead.
 func (*BeginTransactionRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{70}
+	return file_proto_events_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *BeginTransactionRequest) GetTransactionId() string {
@@ -5342,7 +5436,7 @@ type BeginTransactionResponse struct {
 
 func (x *BeginTransactionResponse) Reset() {
 	*x = BeginTransactionResponse{}
-	mi := &file_proto_events_proto_msgTypes[71]
+	mi := &file_proto_events_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5354,7 +5448,7 @@ func (x *BeginTransactionResponse) String() string {
 func (*BeginTransactionResponse) ProtoMessage() {}
 
 func (x *BeginTransactionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[71]
+	mi := &file_proto_events_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5367,7 +5461,7 @@ func (x *BeginTransactionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginTransactionResponse.ProtoReflect.Descriptor instead.
 func (*BeginTransactionResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{71}
+	return file_proto_events_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *BeginTransactionResponse) GetSuccess() bool {
@@ -5400,7 +5494,7 @@ type PrepareTransactionRequest struct {
 
 func (x *PrepareTransactionRequest) Reset() {
 	*x = PrepareTransactionRequest{}
-	mi := &file_proto_events_proto_msgTypes[72]
+	mi := &file_proto_events_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5412,7 +5506,7 @@ func (x *PrepareTransactionRequest) String() string {
 func (*PrepareTransactionRequest) ProtoMessage() {}
 
 func (x *PrepareTransactionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[72]
+	mi := &file_proto_events_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5425,7 +5519,7 @@ func (x *PrepareTransactionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareTransactionRequest.ProtoReflect.Descriptor instead.
 func (*PrepareTransactionRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{72}
+	return file_proto_events_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *PrepareTransactionRequest) GetTransactionId() string {
@@ -5446,7 +5540,7 @@ type PrepareTransactionResponse struct {
 
 func (x *PrepareTransactionResponse) Reset() {
 	*x = PrepareTransactionResponse{}
-	mi := &file_proto_events_proto_msgTypes[73]
+	mi := &file_proto_events_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5458,7 +5552,7 @@ func (x *PrepareTransactionResponse) String() string {
 func (*PrepareTransactionResponse) ProtoMessage() {}
 
 func (x *PrepareTransactionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[73]
+	mi := &file_proto_events_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5471,7 +5565,7 @@ func (x *PrepareTransactionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareTransactionResponse.ProtoReflect.Descriptor instead.
 func (*PrepareTransactionResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{73}
+	return file_proto_events_proto_rawDescGZIP(), []int{74}
 }
 
 func (x *PrepareTransactionResponse) GetSuccess() bool {
@@ -5504,7 +5598,7 @@ type CommitTransactionRequest struct {
 
 func (x *CommitTransactionRequest) Reset() {
 	*x = CommitTransactionRequest{}
-	mi := &file_proto_events_proto_msgTypes[74]
+	mi := &file_proto_events_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5516,7 +5610,7 @@ func (x *CommitTransactionRequest) String() string {
 func (*CommitTransactionRequest) ProtoMessage() {}
 
 func (x *CommitTransactionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[74]
+	mi := &file_proto_events_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5529,7 +5623,7 @@ func (x *CommitTransactionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitTransactionRequest.ProtoReflect.Descriptor instead.
 func (*CommitTransactionRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{74}
+	return file_proto_events_proto_rawDescGZIP(), []int{75}
 }
 
 func (x *CommitTransactionRequest) GetTransactionId() string {
@@ -5549,7 +5643,7 @@ type CommitTransactionResponse struct {
 
 func (x *CommitTransactionResponse) Reset() {
 	*x = CommitTransactionResponse{}
-	mi := &file_proto_events_proto_msgTypes[75]
+	mi := &file_proto_events_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5561,7 +5655,7 @@ func (x *CommitTransactionResponse) String() string {
 func (*CommitTransactionResponse) ProtoMessage() {}
 
 func (x *CommitTransactionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[75]
+	mi := &file_proto_events_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5574,7 +5668,7 @@ func (x *CommitTransactionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitTransactionResponse.ProtoReflect.Descriptor instead.
 func (*CommitTransactionResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{75}
+	return file_proto_events_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *CommitTransactionResponse) GetSuccess() bool {
@@ -5600,7 +5694,7 @@ type AbortTransactionRequest struct {
 
 func (x *AbortTransactionRequest) Reset() {
 	*x = AbortTransactionRequest{}
-	mi := &file_proto_events_proto_msgTypes[76]
+	mi := &file_proto_events_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5612,7 +5706,7 @@ func (x *AbortTransactionRequest) String() string {
 func (*AbortTransactionRequest) ProtoMessage() {}
 
 func (x *AbortTransactionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[76]
+	mi := &file_proto_events_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5625,7 +5719,7 @@ func (x *AbortTransactionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AbortTransactionRequest.ProtoReflect.Descriptor instead.
 func (*AbortTransactionRequest) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{76}
+	return file_proto_events_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *AbortTransactionRequest) GetTransactionId() string {
@@ -5645,7 +5739,7 @@ type AbortTransactionResponse struct {
 
 func (x *AbortTransactionResponse) Reset() {
 	*x = AbortTransactionResponse{}
-	mi := &file_proto_events_proto_msgTypes[77]
+	mi := &file_proto_events_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5657,7 +5751,7 @@ func (x *AbortTransactionResponse) String() string {
 func (*AbortTransactionResponse) ProtoMessage() {}
 
 func (x *AbortTransactionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_events_proto_msgTypes[77]
+	mi := &file_proto_events_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5670,7 +5764,7 @@ func (x *AbortTransactionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AbortTransactionResponse.ProtoReflect.Descriptor instead.
 func (*AbortTransactionResponse) Descriptor() ([]byte, []int) {
-	return file_proto_events_proto_rawDescGZIP(), []int{77}
+	return file_proto_events_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *AbortTransactionResponse) GetSuccess() bool {
@@ -5905,12 +5999,18 @@ const file_proto_events_proto_rawDesc = "" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12@\n" +
 	"\n" +
 	"partitions\x18\x02 \x03(\v2 .cronos_db.LeaderPartitionReportR\n" +
-	"partitions\"\xa0\x01\n" +
+	"partitions\"\xbf\x01\n" +
 	"\x15ConsumerGroupProgress\x12\x19\n" +
 	"\bgroup_id\x18\x01 \x01(\tR\agroupId\x12\x14\n" +
 	"\x05topic\x18\x02 \x01(\tR\x05topic\x12)\n" +
 	"\x10committed_offset\x18\x03 \x01(\x03R\x0fcommittedOffset\x12+\n" +
-	"\x11completed_offsets\x18\x04 \x03(\x03R\x10completedOffsets\"\xb6\x03\n" +
+	"\x11completed_offsets\x18\x04 \x03(\x03R\x10completedOffsets\x12\x1d\n" +
+	"\n" +
+	"created_ts\x18\x05 \x01(\x03R\tcreatedTs\"P\n" +
+	"\x14DeletedConsumerGroup\x12\x19\n" +
+	"\bgroup_id\x18\x01 \x01(\tR\agroupId\x12\x1d\n" +
+	"\n" +
+	"deleted_ts\x18\x02 \x01(\x03R\tdeletedTs\"\xfe\x03\n" +
 	"\x1aReplicationProgressRequest\x12!\n" +
 	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x12\x12\n" +
 	"\x04term\x18\x02 \x01(\x03R\x04term\x12\x1b\n" +
@@ -5920,11 +6020,14 @@ const file_proto_events_proto_rawDesc = "" +
 	"\x12change_feed_offset\x18\x06 \x01(\x03R\x10changeFeedOffset\x12>\n" +
 	"\fdead_letters\x18\a \x03(\v2\x1b.cronos_db.DeadLetterRecordR\vdeadLetters\x125\n" +
 	"\x17require_dead_letter_ack\x18\b \x01(\bR\x14requireDeadLetterAck\x120\n" +
-	"\x14compact_dead_letters\x18\t \x01(\bR\x12compactDeadLetters\"\x7f\n" +
+	"\x14compact_dead_letters\x18\t \x01(\bR\x12compactDeadLetters\x12F\n" +
+	"\x0edeleted_groups\x18\n" +
+	" \x03(\v2\x1f.cronos_db.DeletedConsumerGroupR\rdeletedGroups\"\xa6\x01\n" +
 	"\x1bReplicationProgressResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x120\n" +
-	"\x14dead_letters_durable\x18\x03 \x01(\bR\x12deadLettersDurable\"\x94\x02\n" +
+	"\x14dead_letters_durable\x18\x03 \x01(\bR\x12deadLettersDurable\x12%\n" +
+	"\x0egroups_deleted\x18\x04 \x01(\bR\rgroupsDeleted\"\xbb\x02\n" +
 	"\x10DeadLetterRecord\x12&\n" +
 	"\x05event\x18\x01 \x01(\v2\x10.cronos_db.EventR\x05event\x12\x1f\n" +
 	"\vdelivery_id\x18\x02 \x01(\tR\n" +
@@ -5937,7 +6040,8 @@ const file_proto_events_proto_rawDesc = "" +
 	"subscriber\x18\x06 \x01(\tR\n" +
 	"subscriber\x12!\n" +
 	"\fpartition_id\x18\a \x01(\x05R\vpartitionId\x12\x1c\n" +
-	"\ttombstone\x18\b \x01(\bR\ttombstone\"{\n" +
+	"\ttombstone\x18\b \x01(\bR\ttombstone\x12%\n" +
+	"\x0econsumer_group\x18\t \x01(\tR\rconsumerGroup\"{\n" +
 	"\x16ReplicationSyncRequest\x12!\n" +
 	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x12!\n" +
 	"\fstart_offset\x18\x02 \x01(\x03R\vstartOffset\x12\x1b\n" +
@@ -6224,7 +6328,7 @@ func file_proto_events_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_events_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_proto_events_proto_msgTypes = make([]protoimpl.MessageInfo, 84)
+var file_proto_events_proto_msgTypes = make([]protoimpl.MessageInfo, 85)
 var file_proto_events_proto_goTypes = []any{
 	(RaftSchemaOperation)(0),                  // 0: cronos_db.RaftSchemaOperation
 	(RaftSchemaImportResult)(0),               // 1: cronos_db.RaftSchemaImportResult
@@ -6261,60 +6365,61 @@ var file_proto_events_proto_goTypes = []any{
 	(*LeaderPartitionReport)(nil),             // 32: cronos_db.LeaderPartitionReport
 	(*ReplicationLeaderReportResponse)(nil),   // 33: cronos_db.ReplicationLeaderReportResponse
 	(*ConsumerGroupProgress)(nil),             // 34: cronos_db.ConsumerGroupProgress
-	(*ReplicationProgressRequest)(nil),        // 35: cronos_db.ReplicationProgressRequest
-	(*ReplicationProgressResponse)(nil),       // 36: cronos_db.ReplicationProgressResponse
-	(*DeadLetterRecord)(nil),                  // 37: cronos_db.DeadLetterRecord
-	(*ReplicationSyncRequest)(nil),            // 38: cronos_db.ReplicationSyncRequest
-	(*ReplicationSyncResponse)(nil),           // 39: cronos_db.ReplicationSyncResponse
-	(*ReplicationSnapshotRequest)(nil),        // 40: cronos_db.ReplicationSnapshotRequest
-	(*ReplicationSnapshotHeader)(nil),         // 41: cronos_db.ReplicationSnapshotHeader
-	(*ReplicationSnapshotTrailer)(nil),        // 42: cronos_db.ReplicationSnapshotTrailer
-	(*ReplicationSnapshotDeadLetters)(nil),    // 43: cronos_db.ReplicationSnapshotDeadLetters
-	(*ReplicationSnapshotChunk)(nil),          // 44: cronos_db.ReplicationSnapshotChunk
-	(*PartitionInfo)(nil),                     // 45: cronos_db.PartitionInfo
-	(*GetPartitionRequest)(nil),               // 46: cronos_db.GetPartitionRequest
-	(*ListPartitionsRequest)(nil),             // 47: cronos_db.ListPartitionsRequest
-	(*ListPartitionsResponse)(nil),            // 48: cronos_db.ListPartitionsResponse
-	(*GetWALStatusRequest)(nil),               // 49: cronos_db.GetWALStatusRequest
-	(*WALStatus)(nil),                         // 50: cronos_db.WALStatus
-	(*GetSchedulerStatusRequest)(nil),         // 51: cronos_db.GetSchedulerStatusRequest
-	(*SchedulerStatus)(nil),                   // 52: cronos_db.SchedulerStatus
-	(*CompactRequest)(nil),                    // 53: cronos_db.CompactRequest
-	(*CompactResponse)(nil),                   // 54: cronos_db.CompactResponse
-	(*RetentionRequest)(nil),                  // 55: cronos_db.RetentionRequest
-	(*RetentionResponse)(nil),                 // 56: cronos_db.RetentionResponse
-	(*SplitPartitionRequest)(nil),             // 57: cronos_db.SplitPartitionRequest
-	(*SplitPartitionResponse)(nil),            // 58: cronos_db.SplitPartitionResponse
-	(*RaftJoinRequest)(nil),                   // 59: cronos_db.RaftJoinRequest
-	(*RaftJoinResponse)(nil),                  // 60: cronos_db.RaftJoinResponse
-	(*RaftLeaveRequest)(nil),                  // 61: cronos_db.RaftLeaveRequest
-	(*RaftLeaveResponse)(nil),                 // 62: cronos_db.RaftLeaveResponse
-	(*RaftStatusRequest)(nil),                 // 63: cronos_db.RaftStatusRequest
-	(*RaftStatusResponse)(nil),                // 64: cronos_db.RaftStatusResponse
-	(*RaftSchemaVersion)(nil),                 // 65: cronos_db.RaftSchemaVersion
-	(*RaftSchemaRequest)(nil),                 // 66: cronos_db.RaftSchemaRequest
-	(*RaftSchemaResponse)(nil),                // 67: cronos_db.RaftSchemaResponse
-	(*RegionReplicateRequest)(nil),            // 68: cronos_db.RegionReplicateRequest
-	(*RegionReplicateResponse)(nil),           // 69: cronos_db.RegionReplicateResponse
-	(*RegionFetchRequest)(nil),                // 70: cronos_db.RegionFetchRequest
-	(*RegionFetchResponse)(nil),               // 71: cronos_db.RegionFetchResponse
-	(*BeginTransactionRequest)(nil),           // 72: cronos_db.BeginTransactionRequest
-	(*BeginTransactionResponse)(nil),          // 73: cronos_db.BeginTransactionResponse
-	(*PrepareTransactionRequest)(nil),         // 74: cronos_db.PrepareTransactionRequest
-	(*PrepareTransactionResponse)(nil),        // 75: cronos_db.PrepareTransactionResponse
-	(*CommitTransactionRequest)(nil),          // 76: cronos_db.CommitTransactionRequest
-	(*CommitTransactionResponse)(nil),         // 77: cronos_db.CommitTransactionResponse
-	(*AbortTransactionRequest)(nil),           // 78: cronos_db.AbortTransactionRequest
-	(*AbortTransactionResponse)(nil),          // 79: cronos_db.AbortTransactionResponse
-	nil,                                       // 80: cronos_db.Event.MetaEntry
-	nil,                                       // 81: cronos_db.ConsumerGroupMetadata.CommittedOffsetsEntry
-	nil,                                       // 82: cronos_db.ConsumerGroupMetadata.MemberOffsetsEntry
-	nil,                                       // 83: cronos_db.RebalanceConsumerGroupResponse.PartitionAssignmentsEntry
-	nil,                                       // 84: cronos_db.LeaderPartitionReport.ReplicaOffsetsEntry
-	nil,                                       // 85: cronos_db.ListPartitionsResponse.NodeAddressesEntry
+	(*DeletedConsumerGroup)(nil),              // 35: cronos_db.DeletedConsumerGroup
+	(*ReplicationProgressRequest)(nil),        // 36: cronos_db.ReplicationProgressRequest
+	(*ReplicationProgressResponse)(nil),       // 37: cronos_db.ReplicationProgressResponse
+	(*DeadLetterRecord)(nil),                  // 38: cronos_db.DeadLetterRecord
+	(*ReplicationSyncRequest)(nil),            // 39: cronos_db.ReplicationSyncRequest
+	(*ReplicationSyncResponse)(nil),           // 40: cronos_db.ReplicationSyncResponse
+	(*ReplicationSnapshotRequest)(nil),        // 41: cronos_db.ReplicationSnapshotRequest
+	(*ReplicationSnapshotHeader)(nil),         // 42: cronos_db.ReplicationSnapshotHeader
+	(*ReplicationSnapshotTrailer)(nil),        // 43: cronos_db.ReplicationSnapshotTrailer
+	(*ReplicationSnapshotDeadLetters)(nil),    // 44: cronos_db.ReplicationSnapshotDeadLetters
+	(*ReplicationSnapshotChunk)(nil),          // 45: cronos_db.ReplicationSnapshotChunk
+	(*PartitionInfo)(nil),                     // 46: cronos_db.PartitionInfo
+	(*GetPartitionRequest)(nil),               // 47: cronos_db.GetPartitionRequest
+	(*ListPartitionsRequest)(nil),             // 48: cronos_db.ListPartitionsRequest
+	(*ListPartitionsResponse)(nil),            // 49: cronos_db.ListPartitionsResponse
+	(*GetWALStatusRequest)(nil),               // 50: cronos_db.GetWALStatusRequest
+	(*WALStatus)(nil),                         // 51: cronos_db.WALStatus
+	(*GetSchedulerStatusRequest)(nil),         // 52: cronos_db.GetSchedulerStatusRequest
+	(*SchedulerStatus)(nil),                   // 53: cronos_db.SchedulerStatus
+	(*CompactRequest)(nil),                    // 54: cronos_db.CompactRequest
+	(*CompactResponse)(nil),                   // 55: cronos_db.CompactResponse
+	(*RetentionRequest)(nil),                  // 56: cronos_db.RetentionRequest
+	(*RetentionResponse)(nil),                 // 57: cronos_db.RetentionResponse
+	(*SplitPartitionRequest)(nil),             // 58: cronos_db.SplitPartitionRequest
+	(*SplitPartitionResponse)(nil),            // 59: cronos_db.SplitPartitionResponse
+	(*RaftJoinRequest)(nil),                   // 60: cronos_db.RaftJoinRequest
+	(*RaftJoinResponse)(nil),                  // 61: cronos_db.RaftJoinResponse
+	(*RaftLeaveRequest)(nil),                  // 62: cronos_db.RaftLeaveRequest
+	(*RaftLeaveResponse)(nil),                 // 63: cronos_db.RaftLeaveResponse
+	(*RaftStatusRequest)(nil),                 // 64: cronos_db.RaftStatusRequest
+	(*RaftStatusResponse)(nil),                // 65: cronos_db.RaftStatusResponse
+	(*RaftSchemaVersion)(nil),                 // 66: cronos_db.RaftSchemaVersion
+	(*RaftSchemaRequest)(nil),                 // 67: cronos_db.RaftSchemaRequest
+	(*RaftSchemaResponse)(nil),                // 68: cronos_db.RaftSchemaResponse
+	(*RegionReplicateRequest)(nil),            // 69: cronos_db.RegionReplicateRequest
+	(*RegionReplicateResponse)(nil),           // 70: cronos_db.RegionReplicateResponse
+	(*RegionFetchRequest)(nil),                // 71: cronos_db.RegionFetchRequest
+	(*RegionFetchResponse)(nil),               // 72: cronos_db.RegionFetchResponse
+	(*BeginTransactionRequest)(nil),           // 73: cronos_db.BeginTransactionRequest
+	(*BeginTransactionResponse)(nil),          // 74: cronos_db.BeginTransactionResponse
+	(*PrepareTransactionRequest)(nil),         // 75: cronos_db.PrepareTransactionRequest
+	(*PrepareTransactionResponse)(nil),        // 76: cronos_db.PrepareTransactionResponse
+	(*CommitTransactionRequest)(nil),          // 77: cronos_db.CommitTransactionRequest
+	(*CommitTransactionResponse)(nil),         // 78: cronos_db.CommitTransactionResponse
+	(*AbortTransactionRequest)(nil),           // 79: cronos_db.AbortTransactionRequest
+	(*AbortTransactionResponse)(nil),          // 80: cronos_db.AbortTransactionResponse
+	nil,                                       // 81: cronos_db.Event.MetaEntry
+	nil,                                       // 82: cronos_db.ConsumerGroupMetadata.CommittedOffsetsEntry
+	nil,                                       // 83: cronos_db.ConsumerGroupMetadata.MemberOffsetsEntry
+	nil,                                       // 84: cronos_db.RebalanceConsumerGroupResponse.PartitionAssignmentsEntry
+	nil,                                       // 85: cronos_db.LeaderPartitionReport.ReplicaOffsetsEntry
+	nil,                                       // 86: cronos_db.ListPartitionsResponse.NodeAddressesEntry
 }
 var file_proto_events_proto_depIdxs = []int32{
-	80, // 0: cronos_db.Event.meta:type_name -> cronos_db.Event.MetaEntry
+	81, // 0: cronos_db.Event.meta:type_name -> cronos_db.Event.MetaEntry
 	2,  // 1: cronos_db.PublishRequest.event:type_name -> cronos_db.Event
 	5,  // 2: cronos_db.EventStateRequest.reference:type_name -> cronos_db.EventReference
 	5,  // 3: cronos_db.EventStateResponse.reference:type_name -> cronos_db.EventReference
@@ -6324,110 +6429,111 @@ var file_proto_events_proto_depIdxs = []int32{
 	2,  // 7: cronos_db.Delivery.event:type_name -> cronos_db.Event
 	2,  // 8: cronos_db.Delivery.batch:type_name -> cronos_db.Event
 	2,  // 9: cronos_db.ReplayEvent.event:type_name -> cronos_db.Event
-	81, // 10: cronos_db.ConsumerGroupMetadata.committed_offsets:type_name -> cronos_db.ConsumerGroupMetadata.CommittedOffsetsEntry
-	82, // 11: cronos_db.ConsumerGroupMetadata.member_offsets:type_name -> cronos_db.ConsumerGroupMetadata.MemberOffsetsEntry
+	82, // 10: cronos_db.ConsumerGroupMetadata.committed_offsets:type_name -> cronos_db.ConsumerGroupMetadata.CommittedOffsetsEntry
+	83, // 11: cronos_db.ConsumerGroupMetadata.member_offsets:type_name -> cronos_db.ConsumerGroupMetadata.MemberOffsetsEntry
 	17, // 12: cronos_db.ListConsumerGroupsResponse.groups:type_name -> cronos_db.ConsumerGroupMetadata
-	83, // 13: cronos_db.RebalanceConsumerGroupResponse.partition_assignments:type_name -> cronos_db.RebalanceConsumerGroupResponse.PartitionAssignmentsEntry
+	84, // 13: cronos_db.RebalanceConsumerGroupResponse.partition_assignments:type_name -> cronos_db.RebalanceConsumerGroupResponse.PartitionAssignmentsEntry
 	2,  // 14: cronos_db.ReplicationAppendRequest.events:type_name -> cronos_db.Event
 	25, // 15: cronos_db.ReplicationLifecycleAppendRequest.append:type_name -> cronos_db.ReplicationAppendRequest
 	25, // 16: cronos_db.ReplicationTermAppendRequest.append:type_name -> cronos_db.ReplicationAppendRequest
-	84, // 17: cronos_db.LeaderPartitionReport.replica_offsets:type_name -> cronos_db.LeaderPartitionReport.ReplicaOffsetsEntry
+	85, // 17: cronos_db.LeaderPartitionReport.replica_offsets:type_name -> cronos_db.LeaderPartitionReport.ReplicaOffsetsEntry
 	32, // 18: cronos_db.ReplicationLeaderReportResponse.partitions:type_name -> cronos_db.LeaderPartitionReport
 	34, // 19: cronos_db.ReplicationProgressRequest.groups:type_name -> cronos_db.ConsumerGroupProgress
-	37, // 20: cronos_db.ReplicationProgressRequest.dead_letters:type_name -> cronos_db.DeadLetterRecord
-	2,  // 21: cronos_db.DeadLetterRecord.event:type_name -> cronos_db.Event
-	2,  // 22: cronos_db.ReplicationSyncResponse.events:type_name -> cronos_db.Event
-	41, // 23: cronos_db.ReplicationSnapshotRequest.have:type_name -> cronos_db.ReplicationSnapshotHeader
-	37, // 24: cronos_db.ReplicationSnapshotDeadLetters.records:type_name -> cronos_db.DeadLetterRecord
-	41, // 25: cronos_db.ReplicationSnapshotChunk.header:type_name -> cronos_db.ReplicationSnapshotHeader
-	42, // 26: cronos_db.ReplicationSnapshotChunk.trailer:type_name -> cronos_db.ReplicationSnapshotTrailer
-	43, // 27: cronos_db.ReplicationSnapshotChunk.dead_letters:type_name -> cronos_db.ReplicationSnapshotDeadLetters
-	45, // 28: cronos_db.ListPartitionsResponse.partitions:type_name -> cronos_db.PartitionInfo
-	85, // 29: cronos_db.ListPartitionsResponse.node_addresses:type_name -> cronos_db.ListPartitionsResponse.NodeAddressesEntry
-	0,  // 30: cronos_db.RaftSchemaRequest.operation:type_name -> cronos_db.RaftSchemaOperation
-	65, // 31: cronos_db.RaftSchemaRequest.versions:type_name -> cronos_db.RaftSchemaVersion
-	1,  // 32: cronos_db.RaftSchemaResponse.import_result:type_name -> cronos_db.RaftSchemaImportResult
-	2,  // 33: cronos_db.RegionReplicateRequest.events:type_name -> cronos_db.Event
-	2,  // 34: cronos_db.RegionFetchResponse.events:type_name -> cronos_db.Event
-	6,  // 35: cronos_db.EventService.GetEventState:input_type -> cronos_db.EventStateRequest
-	8,  // 36: cronos_db.EventService.CancelEvent:input_type -> cronos_db.EventMutationRequest
-	8,  // 37: cronos_db.EventService.RescheduleEvent:input_type -> cronos_db.EventMutationRequest
-	3,  // 38: cronos_db.EventService.Publish:input_type -> cronos_db.PublishRequest
-	9,  // 39: cronos_db.EventService.PublishBatch:input_type -> cronos_db.PublishBatchRequest
-	11, // 40: cronos_db.EventService.Subscribe:input_type -> cronos_db.SubscribeRequest
-	13, // 41: cronos_db.EventService.Ack:input_type -> cronos_db.AckRequest
-	15, // 42: cronos_db.EventService.Replay:input_type -> cronos_db.ReplayRequest
-	46, // 43: cronos_db.PartitionService.GetPartition:input_type -> cronos_db.GetPartitionRequest
-	47, // 44: cronos_db.PartitionService.ListPartitions:input_type -> cronos_db.ListPartitionsRequest
-	49, // 45: cronos_db.PartitionService.GetWALStatus:input_type -> cronos_db.GetWALStatusRequest
-	51, // 46: cronos_db.PartitionService.GetSchedulerStatus:input_type -> cronos_db.GetSchedulerStatusRequest
-	53, // 47: cronos_db.PartitionService.Compact:input_type -> cronos_db.CompactRequest
-	55, // 48: cronos_db.PartitionService.RunRetention:input_type -> cronos_db.RetentionRequest
-	57, // 49: cronos_db.PartitionService.SplitPartition:input_type -> cronos_db.SplitPartitionRequest
-	18, // 50: cronos_db.ConsumerGroupService.CreateConsumerGroup:input_type -> cronos_db.CreateConsumerGroupRequest
-	20, // 51: cronos_db.ConsumerGroupService.GetConsumerGroup:input_type -> cronos_db.GetConsumerGroupRequest
-	21, // 52: cronos_db.ConsumerGroupService.ListConsumerGroups:input_type -> cronos_db.ListConsumerGroupsRequest
-	23, // 53: cronos_db.ConsumerGroupService.RebalanceConsumerGroup:input_type -> cronos_db.RebalanceConsumerGroupRequest
-	25, // 54: cronos_db.ReplicationService.Append:input_type -> cronos_db.ReplicationAppendRequest
-	26, // 55: cronos_db.ReplicationService.AppendLifecycle:input_type -> cronos_db.ReplicationLifecycleAppendRequest
-	27, // 56: cronos_db.ReplicationService.AppendTermStart:input_type -> cronos_db.ReplicationTermAppendRequest
-	38, // 57: cronos_db.ReplicationService.Sync:input_type -> cronos_db.ReplicationSyncRequest
-	40, // 58: cronos_db.ReplicationService.Snapshot:input_type -> cronos_db.ReplicationSnapshotRequest
-	29, // 59: cronos_db.ReplicationService.Position:input_type -> cronos_db.ReplicationPositionRequest
-	31, // 60: cronos_db.ReplicationService.LeaderReport:input_type -> cronos_db.ReplicationLeaderReportRequest
-	35, // 61: cronos_db.ReplicationService.SyncConsumerProgress:input_type -> cronos_db.ReplicationProgressRequest
-	59, // 62: cronos_db.RaftService.Join:input_type -> cronos_db.RaftJoinRequest
-	61, // 63: cronos_db.RaftService.Leave:input_type -> cronos_db.RaftLeaveRequest
-	63, // 64: cronos_db.RaftService.Status:input_type -> cronos_db.RaftStatusRequest
-	66, // 65: cronos_db.RaftService.ProposeSchema:input_type -> cronos_db.RaftSchemaRequest
-	68, // 66: cronos_db.CrossRegionService.ReplicateEvents:input_type -> cronos_db.RegionReplicateRequest
-	70, // 67: cronos_db.CrossRegionService.FetchEvents:input_type -> cronos_db.RegionFetchRequest
-	72, // 68: cronos_db.TransactionService.BeginTransaction:input_type -> cronos_db.BeginTransactionRequest
-	74, // 69: cronos_db.TransactionService.PrepareTransaction:input_type -> cronos_db.PrepareTransactionRequest
-	76, // 70: cronos_db.TransactionService.CommitTransaction:input_type -> cronos_db.CommitTransactionRequest
-	78, // 71: cronos_db.TransactionService.AbortTransaction:input_type -> cronos_db.AbortTransactionRequest
-	7,  // 72: cronos_db.EventService.GetEventState:output_type -> cronos_db.EventStateResponse
-	7,  // 73: cronos_db.EventService.CancelEvent:output_type -> cronos_db.EventStateResponse
-	7,  // 74: cronos_db.EventService.RescheduleEvent:output_type -> cronos_db.EventStateResponse
-	4,  // 75: cronos_db.EventService.Publish:output_type -> cronos_db.PublishResponse
-	10, // 76: cronos_db.EventService.PublishBatch:output_type -> cronos_db.PublishBatchResponse
-	12, // 77: cronos_db.EventService.Subscribe:output_type -> cronos_db.Delivery
-	14, // 78: cronos_db.EventService.Ack:output_type -> cronos_db.AckResponse
-	16, // 79: cronos_db.EventService.Replay:output_type -> cronos_db.ReplayEvent
-	45, // 80: cronos_db.PartitionService.GetPartition:output_type -> cronos_db.PartitionInfo
-	48, // 81: cronos_db.PartitionService.ListPartitions:output_type -> cronos_db.ListPartitionsResponse
-	50, // 82: cronos_db.PartitionService.GetWALStatus:output_type -> cronos_db.WALStatus
-	52, // 83: cronos_db.PartitionService.GetSchedulerStatus:output_type -> cronos_db.SchedulerStatus
-	54, // 84: cronos_db.PartitionService.Compact:output_type -> cronos_db.CompactResponse
-	56, // 85: cronos_db.PartitionService.RunRetention:output_type -> cronos_db.RetentionResponse
-	58, // 86: cronos_db.PartitionService.SplitPartition:output_type -> cronos_db.SplitPartitionResponse
-	19, // 87: cronos_db.ConsumerGroupService.CreateConsumerGroup:output_type -> cronos_db.CreateConsumerGroupResponse
-	17, // 88: cronos_db.ConsumerGroupService.GetConsumerGroup:output_type -> cronos_db.ConsumerGroupMetadata
-	22, // 89: cronos_db.ConsumerGroupService.ListConsumerGroups:output_type -> cronos_db.ListConsumerGroupsResponse
-	24, // 90: cronos_db.ConsumerGroupService.RebalanceConsumerGroup:output_type -> cronos_db.RebalanceConsumerGroupResponse
-	28, // 91: cronos_db.ReplicationService.Append:output_type -> cronos_db.ReplicationAppendResponse
-	28, // 92: cronos_db.ReplicationService.AppendLifecycle:output_type -> cronos_db.ReplicationAppendResponse
-	28, // 93: cronos_db.ReplicationService.AppendTermStart:output_type -> cronos_db.ReplicationAppendResponse
-	39, // 94: cronos_db.ReplicationService.Sync:output_type -> cronos_db.ReplicationSyncResponse
-	44, // 95: cronos_db.ReplicationService.Snapshot:output_type -> cronos_db.ReplicationSnapshotChunk
-	30, // 96: cronos_db.ReplicationService.Position:output_type -> cronos_db.ReplicationPositionResponse
-	33, // 97: cronos_db.ReplicationService.LeaderReport:output_type -> cronos_db.ReplicationLeaderReportResponse
-	36, // 98: cronos_db.ReplicationService.SyncConsumerProgress:output_type -> cronos_db.ReplicationProgressResponse
-	60, // 99: cronos_db.RaftService.Join:output_type -> cronos_db.RaftJoinResponse
-	62, // 100: cronos_db.RaftService.Leave:output_type -> cronos_db.RaftLeaveResponse
-	64, // 101: cronos_db.RaftService.Status:output_type -> cronos_db.RaftStatusResponse
-	67, // 102: cronos_db.RaftService.ProposeSchema:output_type -> cronos_db.RaftSchemaResponse
-	69, // 103: cronos_db.CrossRegionService.ReplicateEvents:output_type -> cronos_db.RegionReplicateResponse
-	71, // 104: cronos_db.CrossRegionService.FetchEvents:output_type -> cronos_db.RegionFetchResponse
-	73, // 105: cronos_db.TransactionService.BeginTransaction:output_type -> cronos_db.BeginTransactionResponse
-	75, // 106: cronos_db.TransactionService.PrepareTransaction:output_type -> cronos_db.PrepareTransactionResponse
-	77, // 107: cronos_db.TransactionService.CommitTransaction:output_type -> cronos_db.CommitTransactionResponse
-	79, // 108: cronos_db.TransactionService.AbortTransaction:output_type -> cronos_db.AbortTransactionResponse
-	72, // [72:109] is the sub-list for method output_type
-	35, // [35:72] is the sub-list for method input_type
-	35, // [35:35] is the sub-list for extension type_name
-	35, // [35:35] is the sub-list for extension extendee
-	0,  // [0:35] is the sub-list for field type_name
+	38, // 20: cronos_db.ReplicationProgressRequest.dead_letters:type_name -> cronos_db.DeadLetterRecord
+	35, // 21: cronos_db.ReplicationProgressRequest.deleted_groups:type_name -> cronos_db.DeletedConsumerGroup
+	2,  // 22: cronos_db.DeadLetterRecord.event:type_name -> cronos_db.Event
+	2,  // 23: cronos_db.ReplicationSyncResponse.events:type_name -> cronos_db.Event
+	42, // 24: cronos_db.ReplicationSnapshotRequest.have:type_name -> cronos_db.ReplicationSnapshotHeader
+	38, // 25: cronos_db.ReplicationSnapshotDeadLetters.records:type_name -> cronos_db.DeadLetterRecord
+	42, // 26: cronos_db.ReplicationSnapshotChunk.header:type_name -> cronos_db.ReplicationSnapshotHeader
+	43, // 27: cronos_db.ReplicationSnapshotChunk.trailer:type_name -> cronos_db.ReplicationSnapshotTrailer
+	44, // 28: cronos_db.ReplicationSnapshotChunk.dead_letters:type_name -> cronos_db.ReplicationSnapshotDeadLetters
+	46, // 29: cronos_db.ListPartitionsResponse.partitions:type_name -> cronos_db.PartitionInfo
+	86, // 30: cronos_db.ListPartitionsResponse.node_addresses:type_name -> cronos_db.ListPartitionsResponse.NodeAddressesEntry
+	0,  // 31: cronos_db.RaftSchemaRequest.operation:type_name -> cronos_db.RaftSchemaOperation
+	66, // 32: cronos_db.RaftSchemaRequest.versions:type_name -> cronos_db.RaftSchemaVersion
+	1,  // 33: cronos_db.RaftSchemaResponse.import_result:type_name -> cronos_db.RaftSchemaImportResult
+	2,  // 34: cronos_db.RegionReplicateRequest.events:type_name -> cronos_db.Event
+	2,  // 35: cronos_db.RegionFetchResponse.events:type_name -> cronos_db.Event
+	6,  // 36: cronos_db.EventService.GetEventState:input_type -> cronos_db.EventStateRequest
+	8,  // 37: cronos_db.EventService.CancelEvent:input_type -> cronos_db.EventMutationRequest
+	8,  // 38: cronos_db.EventService.RescheduleEvent:input_type -> cronos_db.EventMutationRequest
+	3,  // 39: cronos_db.EventService.Publish:input_type -> cronos_db.PublishRequest
+	9,  // 40: cronos_db.EventService.PublishBatch:input_type -> cronos_db.PublishBatchRequest
+	11, // 41: cronos_db.EventService.Subscribe:input_type -> cronos_db.SubscribeRequest
+	13, // 42: cronos_db.EventService.Ack:input_type -> cronos_db.AckRequest
+	15, // 43: cronos_db.EventService.Replay:input_type -> cronos_db.ReplayRequest
+	47, // 44: cronos_db.PartitionService.GetPartition:input_type -> cronos_db.GetPartitionRequest
+	48, // 45: cronos_db.PartitionService.ListPartitions:input_type -> cronos_db.ListPartitionsRequest
+	50, // 46: cronos_db.PartitionService.GetWALStatus:input_type -> cronos_db.GetWALStatusRequest
+	52, // 47: cronos_db.PartitionService.GetSchedulerStatus:input_type -> cronos_db.GetSchedulerStatusRequest
+	54, // 48: cronos_db.PartitionService.Compact:input_type -> cronos_db.CompactRequest
+	56, // 49: cronos_db.PartitionService.RunRetention:input_type -> cronos_db.RetentionRequest
+	58, // 50: cronos_db.PartitionService.SplitPartition:input_type -> cronos_db.SplitPartitionRequest
+	18, // 51: cronos_db.ConsumerGroupService.CreateConsumerGroup:input_type -> cronos_db.CreateConsumerGroupRequest
+	20, // 52: cronos_db.ConsumerGroupService.GetConsumerGroup:input_type -> cronos_db.GetConsumerGroupRequest
+	21, // 53: cronos_db.ConsumerGroupService.ListConsumerGroups:input_type -> cronos_db.ListConsumerGroupsRequest
+	23, // 54: cronos_db.ConsumerGroupService.RebalanceConsumerGroup:input_type -> cronos_db.RebalanceConsumerGroupRequest
+	25, // 55: cronos_db.ReplicationService.Append:input_type -> cronos_db.ReplicationAppendRequest
+	26, // 56: cronos_db.ReplicationService.AppendLifecycle:input_type -> cronos_db.ReplicationLifecycleAppendRequest
+	27, // 57: cronos_db.ReplicationService.AppendTermStart:input_type -> cronos_db.ReplicationTermAppendRequest
+	39, // 58: cronos_db.ReplicationService.Sync:input_type -> cronos_db.ReplicationSyncRequest
+	41, // 59: cronos_db.ReplicationService.Snapshot:input_type -> cronos_db.ReplicationSnapshotRequest
+	29, // 60: cronos_db.ReplicationService.Position:input_type -> cronos_db.ReplicationPositionRequest
+	31, // 61: cronos_db.ReplicationService.LeaderReport:input_type -> cronos_db.ReplicationLeaderReportRequest
+	36, // 62: cronos_db.ReplicationService.SyncConsumerProgress:input_type -> cronos_db.ReplicationProgressRequest
+	60, // 63: cronos_db.RaftService.Join:input_type -> cronos_db.RaftJoinRequest
+	62, // 64: cronos_db.RaftService.Leave:input_type -> cronos_db.RaftLeaveRequest
+	64, // 65: cronos_db.RaftService.Status:input_type -> cronos_db.RaftStatusRequest
+	67, // 66: cronos_db.RaftService.ProposeSchema:input_type -> cronos_db.RaftSchemaRequest
+	69, // 67: cronos_db.CrossRegionService.ReplicateEvents:input_type -> cronos_db.RegionReplicateRequest
+	71, // 68: cronos_db.CrossRegionService.FetchEvents:input_type -> cronos_db.RegionFetchRequest
+	73, // 69: cronos_db.TransactionService.BeginTransaction:input_type -> cronos_db.BeginTransactionRequest
+	75, // 70: cronos_db.TransactionService.PrepareTransaction:input_type -> cronos_db.PrepareTransactionRequest
+	77, // 71: cronos_db.TransactionService.CommitTransaction:input_type -> cronos_db.CommitTransactionRequest
+	79, // 72: cronos_db.TransactionService.AbortTransaction:input_type -> cronos_db.AbortTransactionRequest
+	7,  // 73: cronos_db.EventService.GetEventState:output_type -> cronos_db.EventStateResponse
+	7,  // 74: cronos_db.EventService.CancelEvent:output_type -> cronos_db.EventStateResponse
+	7,  // 75: cronos_db.EventService.RescheduleEvent:output_type -> cronos_db.EventStateResponse
+	4,  // 76: cronos_db.EventService.Publish:output_type -> cronos_db.PublishResponse
+	10, // 77: cronos_db.EventService.PublishBatch:output_type -> cronos_db.PublishBatchResponse
+	12, // 78: cronos_db.EventService.Subscribe:output_type -> cronos_db.Delivery
+	14, // 79: cronos_db.EventService.Ack:output_type -> cronos_db.AckResponse
+	16, // 80: cronos_db.EventService.Replay:output_type -> cronos_db.ReplayEvent
+	46, // 81: cronos_db.PartitionService.GetPartition:output_type -> cronos_db.PartitionInfo
+	49, // 82: cronos_db.PartitionService.ListPartitions:output_type -> cronos_db.ListPartitionsResponse
+	51, // 83: cronos_db.PartitionService.GetWALStatus:output_type -> cronos_db.WALStatus
+	53, // 84: cronos_db.PartitionService.GetSchedulerStatus:output_type -> cronos_db.SchedulerStatus
+	55, // 85: cronos_db.PartitionService.Compact:output_type -> cronos_db.CompactResponse
+	57, // 86: cronos_db.PartitionService.RunRetention:output_type -> cronos_db.RetentionResponse
+	59, // 87: cronos_db.PartitionService.SplitPartition:output_type -> cronos_db.SplitPartitionResponse
+	19, // 88: cronos_db.ConsumerGroupService.CreateConsumerGroup:output_type -> cronos_db.CreateConsumerGroupResponse
+	17, // 89: cronos_db.ConsumerGroupService.GetConsumerGroup:output_type -> cronos_db.ConsumerGroupMetadata
+	22, // 90: cronos_db.ConsumerGroupService.ListConsumerGroups:output_type -> cronos_db.ListConsumerGroupsResponse
+	24, // 91: cronos_db.ConsumerGroupService.RebalanceConsumerGroup:output_type -> cronos_db.RebalanceConsumerGroupResponse
+	28, // 92: cronos_db.ReplicationService.Append:output_type -> cronos_db.ReplicationAppendResponse
+	28, // 93: cronos_db.ReplicationService.AppendLifecycle:output_type -> cronos_db.ReplicationAppendResponse
+	28, // 94: cronos_db.ReplicationService.AppendTermStart:output_type -> cronos_db.ReplicationAppendResponse
+	40, // 95: cronos_db.ReplicationService.Sync:output_type -> cronos_db.ReplicationSyncResponse
+	45, // 96: cronos_db.ReplicationService.Snapshot:output_type -> cronos_db.ReplicationSnapshotChunk
+	30, // 97: cronos_db.ReplicationService.Position:output_type -> cronos_db.ReplicationPositionResponse
+	33, // 98: cronos_db.ReplicationService.LeaderReport:output_type -> cronos_db.ReplicationLeaderReportResponse
+	37, // 99: cronos_db.ReplicationService.SyncConsumerProgress:output_type -> cronos_db.ReplicationProgressResponse
+	61, // 100: cronos_db.RaftService.Join:output_type -> cronos_db.RaftJoinResponse
+	63, // 101: cronos_db.RaftService.Leave:output_type -> cronos_db.RaftLeaveResponse
+	65, // 102: cronos_db.RaftService.Status:output_type -> cronos_db.RaftStatusResponse
+	68, // 103: cronos_db.RaftService.ProposeSchema:output_type -> cronos_db.RaftSchemaResponse
+	70, // 104: cronos_db.CrossRegionService.ReplicateEvents:output_type -> cronos_db.RegionReplicateResponse
+	72, // 105: cronos_db.CrossRegionService.FetchEvents:output_type -> cronos_db.RegionFetchResponse
+	74, // 106: cronos_db.TransactionService.BeginTransaction:output_type -> cronos_db.BeginTransactionResponse
+	76, // 107: cronos_db.TransactionService.PrepareTransaction:output_type -> cronos_db.PrepareTransactionResponse
+	78, // 108: cronos_db.TransactionService.CommitTransaction:output_type -> cronos_db.CommitTransactionResponse
+	80, // 109: cronos_db.TransactionService.AbortTransaction:output_type -> cronos_db.AbortTransactionResponse
+	73, // [73:110] is the sub-list for method output_type
+	36, // [36:73] is the sub-list for method input_type
+	36, // [36:36] is the sub-list for extension type_name
+	36, // [36:36] is the sub-list for extension extendee
+	0,  // [0:36] is the sub-list for field type_name
 }
 
 func init() { file_proto_events_proto_init() }
@@ -6435,7 +6541,7 @@ func file_proto_events_proto_init() {
 	if File_proto_events_proto != nil {
 		return
 	}
-	file_proto_events_proto_msgTypes[42].OneofWrappers = []any{
+	file_proto_events_proto_msgTypes[43].OneofWrappers = []any{
 		(*ReplicationSnapshotChunk_Header)(nil),
 		(*ReplicationSnapshotChunk_Data)(nil),
 		(*ReplicationSnapshotChunk_Trailer)(nil),
@@ -6447,7 +6553,7 @@ func file_proto_events_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_events_proto_rawDesc), len(file_proto_events_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   84,
+			NumMessages:   85,
 			NumExtensions: 0,
 			NumServices:   7,
 		},
