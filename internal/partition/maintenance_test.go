@@ -52,7 +52,7 @@ func TestDLQCompactionReleasesPartitionLocks(t *testing.T) {
 			}
 		}
 	}}
-	p.DLQ, err = delivery.NewEncryptedDeadLetterQueue(t.TempDir(), 5, probe)
+	p.DLQ, err = delivery.NewEncryptedDeadLetterQueue(t.TempDir(), probe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestWALRetentionSucceedsWhenDLQHasDamage(t *testing.T) {
 	if err := os.WriteFile(segPath, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	p.DLQ, err = delivery.NewDeadLetterQueue(p.DataDir, 100)
+	p.DLQ, err = delivery.NewDeadLetterQueue(p.DataDir)
 	if err != nil {
 		t.Fatal(err)
 	}

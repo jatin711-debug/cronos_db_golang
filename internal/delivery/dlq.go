@@ -3,7 +3,9 @@ package delivery
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -13,14 +15,15 @@ import (
 	"time"
 
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
-	"github.com/jatin711-debug/cronos_db_golang/pkg/utils"
 )
 
 // DLQEntry is a durable record of a delivery that exhausted retries (or a tombstone).
 type DLQEntry struct {
-	// Event is the failed event payload (nil on tombstone records).
+	// Event is the failed event. A tombstone has only its offset, message ID and
+	// partition.
 	Event *types.Event `json:"event"`
-	// DeliveryID correlates this entry with the original delivery attempt.
+	// DeliveryID correlates this entry with the original delivery attempt. It
+	// is made of the subscription and the offset, so it can come again.
 	DeliveryID string `json:"delivery_id"`
 	// Attempts is how many delivery attempts were made before DLQ.
 	Attempts int32 `json:"attempts"`
@@ -30,12 +33,48 @@ type DLQEntry struct {
 	FailedAt int64 `json:"failed_at"`
 	// Subscriber is the subscription ID that failed, if known.
 	Subscriber string `json:"subscriber"`
+	// ConsumerGroup is the group that failed to process the event. Builds up to
+	// v1.0.0-rc.1 did not record it.
+	ConsumerGroup string `json:"consumer_group,omitempty"`
 	// PartitionID is the event's partition.
 	PartitionID int32 `json:"partition_id"`
-	// Tombstone marks a log entry that deletes/retracts a prior DLQ entry with
-	// the same DeliveryID. It is used by Remove/Retry so the action survives a
-	// restart; load() skips the original entry when a tombstone is present.
+	// Tombstone marks a record that removes an earlier one, so that the removal
+	// survives a restart and reaches the replicas.
 	Tombstone bool `json:"tombstone,omitempty"`
+	// Removes is, on a tombstone, FailedAt of the entry it removes. The
+	// tombstones of builds up to v1.0.0-rc.1 lack it, and remove whatever the
+	// delivery left behind up to their own FailedAt.
+	Removes int64 `json:"removes,omitempty"`
+}
+
+// deadLetterID names a dead letter. It is the same on every replica, and does
+// not depend on what a build may not have recorded.
+type deadLetterID [16]byte
+
+func makeDeadLetterID(e *DLQEntry, failedAt int64) deadLetterID {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%d\x00%s\x00%d", e.DeliveryID, e.Event.GetOffset(), e.Event.GetMessageId(), failedAt))
+	return deadLetterID(sum[:16])
+}
+
+// id names the entry, or the one that a tombstone removes.
+func (e *DLQEntry) id() deadLetterID {
+	if e.Tombstone {
+		return makeDeadLetterID(e, e.Removes)
+	}
+	return makeDeadLetterID(e, e.FailedAt)
+}
+
+// ID names the entry for an operator.
+func (e *DLQEntry) ID() string {
+	id := e.id()
+	return hex.EncodeToString(id[:])
+}
+
+// legacyKeys are the names under which an old tombstone removes the entry: that
+// of the event within the delivery, since the events of a batch share its ID,
+// and that of the whole delivery.
+func (e *DLQEntry) legacyKeys() (event, delivery string) {
+	return fmt.Sprintf("%s\x00%d\x00%s", e.DeliveryID, e.Event.GetOffset(), e.Event.GetMessageId()), e.DeliveryID
 }
 
 // EntryCipher encrypts dead-letter entries at rest. storage.SegmentCipher,
@@ -49,14 +88,12 @@ type EntryCipher interface {
 // one written before encryption was switched on, which is still read.
 var sealedPrefix = []byte("\x00CRNDLQE1")
 
-// DeadLetterQueue stores failed deliveries in memory and on append-only segments.
-// Remove/Retry append tombstones so actions survive restart; a background
-// retry worker can re-drive entries via a registered callback.
+// DeadLetterQueue keeps the deliveries of a partition that failed for good, in
+// append-only segments. In memory it has only where each of them is: an event
+// can be megabytes, and nobody may look after the queue for a long time.
 type DeadLetterQueue struct {
 	mu      sync.RWMutex
-	entries []*DLQEntry
 	dataDir string
-	maxSize int // max in-memory entries; oldest are dropped on overflow
 	writer  *DLQSegmentWriter
 	// cipher encrypts entries when the node encrypts at rest; nil otherwise.
 	cipher EntryCipher
@@ -64,19 +101,19 @@ type DeadLetterQueue struct {
 	damage     DLQDamage
 	version    atomic.Uint64 // replication reads this without waiting for compaction
 	duplicates bool          // duplicate records found on disk during recovery
-	seen       map[[32]byte]struct{}
-	removed    map[string]bool
 
-	// Background retry worker
-	retryQuit chan struct{}
-	retryWG   sync.WaitGroup
-	retryFn   func(entry *DLQEntry) // callback to re-queue for delivery
+	// live is where the entries are that were not removed.
+	live map[deadLetterID]types.DeadLetterCursor
+	// removed names the entries that tombstones removed, until a compaction
+	// drops both. removedBefore is the same for the tombstones of builds up to
+	// v1.0.0-rc.1: see DLQEntry.legacyKeys, and the time up to which they remove.
+	removed       map[deadLetterID]struct{}
+	removedBefore map[string]int64
 }
 
-// NewDeadLetterQueue creates a DLQ under dataDir/dlq, loading existing segments.
-// A non-positive maxSize defaults to 10000 in-memory entries.
-func NewDeadLetterQueue(dataDir string, maxSize int) (*DeadLetterQueue, error) {
-	return NewEncryptedDeadLetterQueue(dataDir, maxSize, nil)
+// NewDeadLetterQueue opens the queue under dataDir/dlq, or creates it.
+func NewDeadLetterQueue(dataDir string) (*DeadLetterQueue, error) {
+	return NewEncryptedDeadLetterQueue(dataDir, nil)
 }
 
 // NewEncryptedDeadLetterQueue is NewDeadLetterQueue for a node that encrypts
@@ -86,14 +123,10 @@ func NewDeadLetterQueue(dataDir string, maxSize int) (*DeadLetterQueue, error) {
 //
 // It fails rather than start empty when existing entries cannot be read: with
 // the wrong key, or without one for entries that are encrypted.
-func NewEncryptedDeadLetterQueue(dataDir string, maxSize int, cipher EntryCipher) (*DeadLetterQueue, error) {
+func NewEncryptedDeadLetterQueue(dataDir string, cipher EntryCipher) (*DeadLetterQueue, error) {
 	dlqDir := filepath.Join(dataDir, "dlq")
 	if err := os.MkdirAll(dlqDir, 0755); err != nil {
 		return nil, fmt.Errorf("create dlq dir: %w", err)
-	}
-
-	if maxSize <= 0 {
-		maxSize = 10000 // Default max entries
 	}
 
 	writer, err := NewDLQSegmentWriter(dlqDir)
@@ -102,11 +135,12 @@ func NewEncryptedDeadLetterQueue(dataDir string, maxSize int, cipher EntryCipher
 	}
 
 	dlq := &DeadLetterQueue{
-		entries: make([]*DLQEntry, 0),
-		dataDir: dlqDir,
-		maxSize: maxSize,
-		writer:  writer,
-		cipher:  cipher,
+		dataDir:       dlqDir,
+		writer:        writer,
+		cipher:        cipher,
+		live:          make(map[deadLetterID]types.DeadLetterCursor),
+		removed:       make(map[deadLetterID]struct{}),
+		removedBefore: make(map[string]int64),
 	}
 
 	// Load existing entries from segments. Starting empty after a failure
@@ -150,90 +184,62 @@ func (d *DeadLetterQueue) unseal(record []byte) ([]byte, error) {
 	return data, nil
 }
 
-// Add records a failed delivery in memory and appends it to the segment log.
+// decode reads a record of the journal.
+func (d *DeadLetterQueue) decode(record []byte) (*DLQEntry, error) {
+	data, err := d.unseal(record)
+	if err != nil {
+		return nil, err
+	}
+	entry := new(DLQEntry)
+	if err := json.Unmarshal(data, entry); err != nil {
+		return nil, fmt.Errorf("%w: %w", errMalformedEntry, err)
+	}
+	return entry, nil
+}
+
+var errMalformedEntry = errors.New("malformed dead-letter record")
+
+// Add records an event whose delivery failed for good.
 func (d *DeadLetterQueue) Add(event *types.Event, deliveryID string, attempts int32, lastError string, subscriber string) error {
+	return d.AddDelivery(DLQEntry{DeliveryID: deliveryID, Attempts: attempts, LastError: lastError, Subscriber: subscriber}, []*types.Event{event})
+}
+
+// AddDelivery records the events of a delivery that failed for good, as delivery
+// describes it, in one synced write.
+func (d *DeadLetterQueue) AddDelivery(delivery DLQEntry, events []*types.Event) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
-	entry := &DLQEntry{
-		Event:       event,
-		DeliveryID:  deliveryID,
-		Attempts:    attempts,
-		LastError:   lastError,
-		FailedAt:    time.Now().UnixMilli(),
-		Subscriber:  subscriber,
-		PartitionID: event.GetPartitionId(),
-	}
-
-	return d.appendEntry(entry)
-}
-
-// Get returns a copy of all in-memory DLQ entries.
-func (d *DeadLetterQueue) Get() []*DLQEntry {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-
-	entries := make([]*DLQEntry, len(d.entries))
-	copy(entries, d.entries)
-	return entries
-}
-
-// GetByPartition returns in-memory DLQ entries for the given partition.
-func (d *DeadLetterQueue) GetByPartition(partitionID int32) []*DLQEntry {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-
-	var entries []*DLQEntry
-	for _, entry := range d.entries {
-		if entry.PartitionID == partitionID {
-			entries = append(entries, entry)
+	entries := make([]*DLQEntry, len(events))
+	now := time.Now().UnixMilli()
+	for i, event := range events {
+		entry := delivery
+		entry.Event, entry.PartitionID, entry.FailedAt = event, event.GetPartitionId(), now
+		for d.known(&entry) {
+			entry.FailedAt++ // it failed again within the millisecond, or the clock went back
 		}
+		entries[i] = &entry
 	}
-	return entries
+	return d.write(entries)
 }
 
-// Remove removes an entry from the DLQ by appending a tombstone record.
+// Remove removes the oldest entry of a delivery.
 func (d *DeadLetterQueue) Remove(deliveryID string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-
-	for _, entry := range d.entries {
-		if entry.DeliveryID == deliveryID {
-			return d.writeTombstone(entry)
+	var found *DLQEntry
+	_, _, err := d.walkLive(types.DeadLetterCursor{}, func(e *DLQEntry) (bool, error) {
+		if e.DeliveryID == deliveryID {
+			found = e
 		}
+		return found != nil, nil
+	})
+	if err != nil {
+		return err
 	}
-	return fmt.Errorf("entry %s not found", deliveryID)
-}
-
-// Retry moves an entry back to the delivery queue and appends a tombstone
-// record so the entry is not reloaded after a restart.
-func (d *DeadLetterQueue) Retry(deliveryID string) (*DLQEntry, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	for _, entry := range d.entries {
-		if entry.DeliveryID == deliveryID {
-			// Remove from DLQ
-			if err := d.writeTombstone(entry); err != nil {
-				return nil, err
-			}
-			return entry, nil
-		}
+	if found == nil {
+		return fmt.Errorf("delivery %s: %w", deliveryID, ErrDeadLetterNotFound)
 	}
-	return nil, fmt.Errorf("entry %s not found", deliveryID)
-}
-
-// writeTombstone appends a tombstone record for the given delivery ID to the
-// segment log. This makes Remove/Retry durable across restarts.
-func (d *DeadLetterQueue) writeTombstone(entry *DLQEntry) error {
-	tombstone := &DLQEntry{
-		DeliveryID:  entry.DeliveryID,
-		PartitionID: entry.PartitionID,
-		Event:       &types.Event{Offset: entry.Event.GetOffset(), MessageId: entry.Event.GetMessageId(), PartitionId: entry.PartitionID},
-		Tombstone:   true,
-		FailedAt:    time.Now().UnixMilli(),
-	}
-	return d.appendEntry(tombstone)
+	return d.write([]*DLQEntry{tombstoneOf(found)})
 }
 
 // Checkpoint copies the queue's segment files into destDir for a backup. The
@@ -248,72 +254,26 @@ func (d *DeadLetterQueue) Checkpoint(destDir string) error {
 	return d.writer.Checkpoint(destDir)
 }
 
-// Count returns the number of in-memory DLQ entries.
+// Count returns how many dead letters there are.
 func (d *DeadLetterQueue) Count() int {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return len(d.entries)
+	return len(d.live)
 }
 
-// Clear durably tombstones all entries, including those evicted from memory.
-func (d *DeadLetterQueue) Clear() error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	// Keep removals in the journal so disconnected replicas also learn them.
-	var cursor types.DeadLetterCursor
-	for {
-		records, next, done, err := d.writer.readPage(cursor)
-		if err != nil {
-			return err
-		}
-		for _, raw := range records {
-			data, err := d.unseal(raw)
-			if err != nil {
-				return err
-			}
-			var e DLQEntry
-			if err := json.Unmarshal(data, &e); err != nil {
-				return err
-			}
-			if !e.Tombstone && !d.isRemoved(&e) {
-				if err := d.writeTombstone(&e); err != nil {
-					return err
-				}
-			}
-		}
-		if done {
-			return nil
-		}
-		cursor = next
-	}
-
-}
-
-// load reads DLQ from segment files, filtering out entries whose DeliveryID
-// has a tombstone record in the log.
+// load reads the journal and notes where the entries are.
 func (d *DeadLetterQueue) load() error {
-	if d.writer == nil {
-		return nil
-	}
-	// Replay as we read. The payloads of evicted entries need not remain
-	// in memory until the whole journal has been read.
 	var malformed int
-	damage, err := d.writer.scan(func(record []byte) error {
-		data, err := d.unseal(record)
-		if err != nil {
-			return err
-		}
-		entry := new(DLQEntry)
-		if err := json.Unmarshal(data, entry); err != nil {
+	damage, err := d.writer.scan(func(at types.DeadLetterCursor, record []byte) error {
+		entry, err := d.decode(record)
+		if errors.Is(err, errMalformedEntry) {
 			malformed++
 			return nil
 		}
-		canon, err := json.Marshal(entry)
 		if err != nil {
 			return err
 		}
-		d.remember(entry, sha256.Sum256(canon))
+		d.remember(entry, at)
 		return nil
 	})
 	if err != nil {
@@ -321,92 +281,20 @@ func (d *DeadLetterQueue) load() error {
 	}
 	damage.CorruptRecords += malformed
 	d.damage = damage
-	return nil
+	return d.applyOldTombstones()
 }
 
-// DLQStats summarizes dead-letter queue occupancy and entry ages.
+// DLQStats summarizes a dead-letter queue.
 type DLQStats struct {
-	// TotalEntries is the number of in-memory DLQ entries.
+	// TotalEntries is how many dead letters there are.
 	TotalEntries int `json:"total_entries"`
-	// OldestEntryAge is now minus the oldest entry's FailedAt, in milliseconds.
-	OldestEntryAge int64 `json:"oldest_entry_age_ms"`
-	// NewestEntryAge is now minus the newest entry's FailedAt, in milliseconds.
-	NewestEntryAge int64 `json:"newest_entry_age_ms"`
 	// CorruptRecords and UnreadableBytes describe what could not be read from
 	// the queue's files when it was opened. Both are zero for a healthy queue.
 	CorruptRecords  int   `json:"corrupt_records"`
 	UnreadableBytes int64 `json:"unreadable_bytes"`
 }
 
-// SetRetryCallback registers a function that will be called for each DLQ entry
-// during background retry. The function should attempt to re-deliver the event.
-func (d *DeadLetterQueue) SetRetryCallback(fn func(entry *DLQEntry)) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.retryFn = fn
-}
-
-// StartRetryWorker starts a background goroutine that retries DLQ entries
-// at the given interval. Call StopRetryWorker to shut it down.
-func (d *DeadLetterQueue) StartRetryWorker(interval time.Duration) {
-	if interval <= 0 {
-		return
-	}
-	d.mu.Lock()
-	if d.retryQuit != nil {
-		d.mu.Unlock()
-		return // Already running
-	}
-	quit := make(chan struct{})
-	d.retryQuit = quit
-	d.retryWG.Add(1)
-	d.mu.Unlock()
-
-	utils.GoSafe("dlq-retry-worker", func() {
-		defer d.retryWG.Done()
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ticker.C:
-				d.retryAll()
-			case <-quit:
-				return
-			}
-		}
-	})
-}
-
-// StopRetryWorker stops the background retry worker and waits for it to exit.
-func (d *DeadLetterQueue) StopRetryWorker() {
-	d.mu.Lock()
-	if d.retryQuit != nil {
-		close(d.retryQuit)
-		d.retryQuit = nil
-	}
-	d.mu.Unlock()
-	d.retryWG.Wait()
-}
-
-func (d *DeadLetterQueue) retryAll() {
-	d.mu.RLock()
-	entries := make([]*DLQEntry, len(d.entries))
-	copy(entries, d.entries)
-	retryFn := d.retryFn
-	d.mu.RUnlock()
-
-	if retryFn == nil {
-		return
-	}
-
-	for _, entry := range entries {
-		retryFn(entry)
-	}
-}
-
 // NeedsCompaction reports reclaimable records or unfinished file cleanup.
-// Neither evictions from the bounded cache nor rotation makes records garbage.
 // A damaged journal is left untouched so its evidence stays on disk, so only
 // pending cleanup of already-superseded files remains actionable.
 func (d *DeadLetterQueue) NeedsCompaction() bool {
@@ -416,9 +304,13 @@ func (d *DeadLetterQueue) NeedsCompaction() bool {
 		return false
 	}
 	if d.damage.CorruptRecords != 0 || d.damage.UnreadableBytes != 0 {
-		return len(d.removed) == 0 && !d.duplicates && d.writer.hasObsolete()
+		return !d.hasGarbage() && d.writer.hasObsolete()
 	}
-	return len(d.removed) != 0 || d.duplicates || d.writer.hasObsolete()
+	return d.hasGarbage() || d.writer.hasObsolete()
+}
+
+func (d *DeadLetterQueue) hasGarbage() bool {
+	return len(d.removed) != 0 || len(d.removedBefore) != 0 || d.duplicates
 }
 
 // Compact reclaims tombstones and duplicate records. Replicated partitions
@@ -456,42 +348,31 @@ func (d *DeadLetterQueue) compactLocked() error {
 	if d.writer == nil {
 		return nil
 	}
-	if len(d.removed) == 0 && !d.duplicates {
+	if !d.hasGarbage() {
 		return d.writer.retryCleanup()
 	}
 	if d.damage.CorruptRecords != 0 || d.damage.UnreadableBytes != 0 {
 		return fmt.Errorf("refusing to compact damaged dlq journal in %s", d.dataDir)
 	}
 
-	keptSeen := make(map[[32]byte]struct{}, len(d.entries))
-	committed, err := d.writer.compactChecked(func(raw []byte) (bool, error) {
-		data, err := d.unseal(raw)
+	live := make(map[deadLetterID]types.DeadLetterCursor, len(d.live))
+	committed, err := d.writer.compactChecked(func(from, to types.DeadLetterCursor, raw []byte) (bool, error) {
+		e, err := d.decode(raw)
 		if err != nil {
 			return false, err
 		}
-		var e DLQEntry
-		if err := json.Unmarshal(data, &e); err != nil {
-			return false, err
-		}
-		if e.Tombstone || d.isRemoved(&e) {
+		if !d.isLive(e, from) {
 			return false, nil
 		}
-		canon, err := json.Marshal(&e)
-		if err != nil {
-			return false, err
-		}
-		key := sha256.Sum256(canon)
-		if _, dup := keptSeen[key]; dup {
-			return false, nil
-		}
-		keptSeen[key] = struct{}{}
+		live[e.id()] = to
 		return true, nil
 	})
 	// A failed unlink must be reported, but a successful rename already
 	// replaced the journal. Match the state recovery will see.
 	if committed {
-		d.seen = keptSeen
-		d.removed = make(map[string]bool)
+		d.live = live
+		d.removed = make(map[deadLetterID]struct{})
+		d.removedBefore = make(map[string]int64)
 		d.duplicates = false
 	}
 	return err
@@ -499,29 +380,20 @@ func (d *DeadLetterQueue) compactLocked() error {
 
 // Close closes the DLQ and releases file handles.
 func (d *DeadLetterQueue) Close() error {
-	d.StopRetryWorker()
 	if d.writer != nil {
 		return d.writer.Close()
 	}
 	return nil
 }
 
-// GetStats returns occupancy and age statistics for in-memory DLQ entries.
+// GetStats returns the number of dead letters and what of the journal could not
+// be read.
 func (d *DeadLetterQueue) GetStats() *DLQStats {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-
-	stats := &DLQStats{
-		TotalEntries:    len(d.entries),
+	return &DLQStats{
+		TotalEntries:    len(d.live),
 		CorruptRecords:  d.damage.CorruptRecords,
 		UnreadableBytes: d.damage.UnreadableBytes,
 	}
-
-	now := time.Now().UnixMilli()
-	if len(d.entries) > 0 {
-		stats.OldestEntryAge = now - d.entries[0].FailedAt
-		stats.NewestEntryAge = now - d.entries[len(d.entries)-1].FailedAt
-	}
-
-	return stats
 }

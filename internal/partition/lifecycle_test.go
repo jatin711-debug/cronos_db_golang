@@ -246,7 +246,7 @@ func TestLifecycleRestartAndBackupRebuild(t *testing.T) {
 			if !p.ConsumerGroup.IsCompleted("workers", 0, done.Offset) || p.ConsumerGroup.IsCompleted("workers", 0, state.CurrentOffset) {
 				t.Fatal("backup recovery lost consumer progress or completed pending work")
 			}
-			if entries := p.DLQ.GetByPartition(0); len(entries) != 1 || entries[0].Event.MessageId != done.MessageId {
+			if entries := p.DLQ.Get(); len(entries) != 1 || entries[0].Event.MessageId != done.MessageId {
 				t.Fatal("backup recovery lost the dead letter behind a completion")
 			}
 		})

@@ -1,7 +1,6 @@
 package delivery
 
 import (
-	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -190,16 +189,4 @@ func TestAudit_WorkerRestartStopAndBreakerIsOpen(t *testing.T) {
 	if cb.State() != CircuitOpen {
 		t.Fatalf("expected IsOpen() not to mutate state, got %v", cb.State())
 	}
-
-	// Ensure DLQ StartRetryWorker ignores non-positive interval and StopRetryWorker waits cleanly.
-	dlq, err := NewDeadLetterQueue(t.TempDir(), 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dlq.StartRetryWorker(0)
-	dlq.StartRetryWorker(10 * time.Millisecond)
-	if err := dlq.Close(); err != nil {
-		t.Fatalf("dlq.Close: %v", err)
-	}
-	_ = errors.New("ok")
 }

@@ -2859,6 +2859,9 @@ type DeadLetterRecord struct {
 	// The consumer group that failed to process the event; empty from builds up
 	// to v1.0.0-rc.1.
 	ConsumerGroup string `protobuf:"bytes,9,opt,name=consumer_group,json=consumerGroup,proto3" json:"consumer_group,omitempty"`
+	// On a tombstone: failed_at of the record it removes. 0 from builds up to
+	// v1.0.0-rc.1, whose tombstones remove what the delivery left up to theirs.
+	Removes       int64 `protobuf:"varint,10,opt,name=removes,proto3" json:"removes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2954,6 +2957,13 @@ func (x *DeadLetterRecord) GetConsumerGroup() string {
 		return x.ConsumerGroup
 	}
 	return ""
+}
+
+func (x *DeadLetterRecord) GetRemoves() int64 {
+	if x != nil {
+		return x.Removes
+	}
+	return 0
 }
 
 type ReplicationSyncRequest struct {
@@ -6027,7 +6037,7 @@ const file_proto_events_proto_rawDesc = "" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x120\n" +
 	"\x14dead_letters_durable\x18\x03 \x01(\bR\x12deadLettersDurable\x12%\n" +
-	"\x0egroups_deleted\x18\x04 \x01(\bR\rgroupsDeleted\"\xbb\x02\n" +
+	"\x0egroups_deleted\x18\x04 \x01(\bR\rgroupsDeleted\"\xd5\x02\n" +
 	"\x10DeadLetterRecord\x12&\n" +
 	"\x05event\x18\x01 \x01(\v2\x10.cronos_db.EventR\x05event\x12\x1f\n" +
 	"\vdelivery_id\x18\x02 \x01(\tR\n" +
@@ -6041,7 +6051,9 @@ const file_proto_events_proto_rawDesc = "" +
 	"subscriber\x12!\n" +
 	"\fpartition_id\x18\a \x01(\x05R\vpartitionId\x12\x1c\n" +
 	"\ttombstone\x18\b \x01(\bR\ttombstone\x12%\n" +
-	"\x0econsumer_group\x18\t \x01(\tR\rconsumerGroup\"{\n" +
+	"\x0econsumer_group\x18\t \x01(\tR\rconsumerGroup\x12\x18\n" +
+	"\aremoves\x18\n" +
+	" \x01(\x03R\aremoves\"{\n" +
 	"\x16ReplicationSyncRequest\x12!\n" +
 	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x12!\n" +
 	"\fstart_offset\x18\x02 \x01(\x03R\vstartOffset\x12\x1b\n" +

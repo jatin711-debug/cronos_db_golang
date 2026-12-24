@@ -154,13 +154,17 @@ func (d *Dispatcher) sendToDLQ(active *ActiveDelivery, reason string) {
 		release(false)
 		return
 	}
-	for _, event := range events {
-		if err := dlq.Add(event, active.Delivery.DeliveryID, active.Attempt, reason, subscriber); err != nil {
-			// Not dead-lettered, so not final: leave it to be delivered again.
-			log.Printf("[DISPATCHER] DLQ write failed: %v", err)
-			release(true)
-			return
-		}
+	if err := dlq.AddDelivery(DLQEntry{
+		DeliveryID:    active.Delivery.DeliveryID,
+		Attempts:      active.Attempt,
+		LastError:     reason,
+		Subscriber:    subscriber,
+		ConsumerGroup: group,
+	}, events); err != nil {
+		// Not dead-lettered, so not final: leave it to be delivered again.
+		log.Printf("[DISPATCHER] DLQ write failed: %v", err)
+		release(true)
+		return
 	}
 	if d.OnDeadLettered != nil && active.Subscription != nil {
 		d.OnDeadLettered(group, events)

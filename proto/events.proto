@@ -518,6 +518,9 @@ message DeadLetterRecord {
   // The consumer group that failed to process the event; empty from builds up
   // to v1.0.0-rc.1.
   string consumer_group = 9;
+  // On a tombstone: failed_at of the record it removes. 0 from builds up to
+  // v1.0.0-rc.1, whose tombstones remove what the delivery left up to theirs.
+  int64 removes = 10;
 }
 
 message ReplicationSyncRequest {

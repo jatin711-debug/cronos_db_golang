@@ -7,14 +7,14 @@ import (
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 )
 
-func TestDeadLetterPagesIncludeEvictedEntriesAndDurableRemovals(t *testing.T) {
-	source, err := NewDeadLetterQueue(t.TempDir(), 2)
+func TestDeadLetterPagesIncludeEveryEntryAndDurableRemovals(t *testing.T) {
+	source, err := NewDeadLetterQueue(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer source.Close()
 	dir := t.TempDir()
-	replica, err := NewDeadLetterQueue(dir, 1000)
+	replica, err := NewDeadLetterQueue(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestDeadLetterPagesIncludeEvictedEntriesAndDurableRemovals(t *testing.T) {
 	if err := replica.Close(); err != nil {
 		t.Fatal(err)
 	}
-	replica, err = NewDeadLetterQueue(dir, 1000)
+	replica, err = NewDeadLetterQueue(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,12 +70,12 @@ func TestDeadLetterPagesIncludeEvictedEntriesAndDurableRemovals(t *testing.T) {
 	if replica.Count() != 269 {
 		t.Fatalf("restart/retry resurrected entries: %d", replica.Count())
 	}
-	if err := source.Clear(); err != nil {
-		t.Fatal(err)
+	if n, err := source.DeleteAll(""); err != nil || n != 269 {
+		t.Fatalf("removed %d entries, %v; want 269", n, err)
 	}
 	transfer()
 	if replica.Count() != 0 {
-		t.Fatalf("clear missed evicted entries: %d", replica.Count())
+		t.Fatalf("removing all of them missed entries: %d", replica.Count())
 	}
 }
 
@@ -83,9 +83,9 @@ func TestDeadLetterPagesIncludeEvictedEntriesAndDurableRemovals(t *testing.T) {
 // tombstone, while the former leader has compacted both away. Interrupting
 // replication after any page must not put the removed payload back.
 func TestDeadLetterInterruptedTransferAfterCompaction(t *testing.T) {
-	source := openCompactionQueue(t, t.TempDir(), 5)
+	source := openCompactionQueue(t, t.TempDir())
 	dir := t.TempDir()
-	target := openCompactionQueue(t, dir, 5)
+	target := openCompactionQueue(t, dir)
 	event := makeDLQEvent(3, "removed", "orders")
 	event.Payload = make([]byte, 512<<10) // the tombstone is on another page
 	for _, q := range []*DeadLetterQueue{source, target} {
@@ -109,7 +109,7 @@ func TestDeadLetterInterruptedTransferAfterCompaction(t *testing.T) {
 	if err := target.Close(); err != nil {
 		t.Fatal(err)
 	}
-	target = openCompactionQueue(t, dir, 5)
+	target = openCompactionQueue(t, dir)
 	if target.Count() != 0 {
 		t.Fatal("a page from the uncompacted replica resurrected a removed delivery")
 	}
@@ -120,7 +120,7 @@ func TestDeadLetterInterruptedTransferAfterCompaction(t *testing.T) {
 }
 
 func TestDeadLetterFailedWriteIsNotVisible(t *testing.T) {
-	d, err := NewDeadLetterQueue(t.TempDir(), 2)
+	d, err := NewDeadLetterQueue(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,9 +135,9 @@ func TestDeadLetterFailedWriteIsNotVisible(t *testing.T) {
 	}
 }
 
-func TestDeadLetterRetryPreservesOtherEventsFromSameBatch(t *testing.T) {
+func TestDeadLetterRemovalPreservesOtherEventsFromSameBatch(t *testing.T) {
 	dir := t.TempDir()
-	d, err := NewDeadLetterQueue(dir, 10)
+	d, err := NewDeadLetterQueue(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,18 +146,18 @@ func TestDeadLetterRetryPreservesOtherEventsFromSameBatch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := d.Retry("batch"); err != nil {
+	if err := d.Remove("batch"); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
-	d, err = NewDeadLetterQueue(dir, 10)
+	d, err = NewDeadLetterQueue(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer d.Close()
 	if d.Count() != 1 || d.Get()[0].Event.Offset != 1 {
-		t.Fatal("retry lost another event in the batch")
+		t.Fatal("the removal took another event of the batch along")
 	}
 }

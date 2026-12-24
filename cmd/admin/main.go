@@ -80,6 +80,7 @@ func main() {
 	rootCmd.AddCommand(
 		partitionCmd(),
 		consumerCmd(),
+		deadLettersCmd(),
 		clusterCmd(),
 		adminCmd(),
 		schemaCmd(),

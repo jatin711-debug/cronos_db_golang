@@ -141,6 +141,14 @@ var (
 		[]string{"group"},
 	)
 
+	deadLetters = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "cronos_dead_letters",
+			Help: "Deliveries that failed for good and were neither retried nor deleted since, in this node's copy of the partition",
+		},
+		[]string{"partition"},
+	)
+
 	walSegmentCount = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "cronos_wal_segment_count",
@@ -279,6 +287,11 @@ func SetConsumerGroupMetrics(groupID, partitionID string, lag int64, memberCount
 func DeleteConsumerGroupMetrics(groupID, partitionID string) {
 	consumerGroupLag.DeleteLabelValues(groupID, partitionID)
 	consumerGroupMembers.DeleteLabelValues(groupID)
+}
+
+// SetDeadLetters sets how many dead letters a partition has.
+func SetDeadLetters(partitionID string, count int) {
+	deadLetters.WithLabelValues(partitionID).Set(float64(count))
 }
 
 // SetWALMetrics sets WAL metrics for a partition.

@@ -151,7 +151,7 @@ func TestDispatcher_UnsubscribeQueuesAbandonedDeliveries(t *testing.T) {
 // to report it so it is recorded complete; otherwise the WAL redrive would
 // deliver the poison message again and again.
 func TestDispatcher_DeadLetteredEventsAreReportedFinal(t *testing.T) {
-	dlq, err := NewDeadLetterQueue(t.TempDir(), 100)
+	dlq, err := NewDeadLetterQueue(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

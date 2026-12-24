@@ -184,7 +184,7 @@ func (pm *PartitionManager) createPartitionLocked(partitionID int32, topic strin
 	if cipher != nil {
 		dlqCipher = cipher
 	}
-	dlq, err := delivery.NewEncryptedDeadLetterQueue(dataDir, 0, dlqCipher) // 0 → default max entries
+	dlq, err := delivery.NewEncryptedDeadLetterQueue(dataDir, dlqCipher)
 	if err != nil {
 		return fmt.Errorf("create dead-letter queue: %w", err)
 	}

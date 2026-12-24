@@ -105,7 +105,7 @@ func TestAuditWorkerOwnsDispatchSlice(t *testing.T) {
 }
 func TestAuditDLQRetainsEntryAfterRestart(t *testing.T) {
 	dir := t.TempDir()
-	d, err := NewDeadLetterQueue(dir, 100)
+	d, err := NewDeadLetterQueue(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestAuditDLQRetainsEntryAfterRestart(t *testing.T) {
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
-	d2, err := NewDeadLetterQueue(dir, 100)
+	d2, err := NewDeadLetterQueue(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -37,7 +37,7 @@ func quickRetryConfig(retryAfter time.Duration) *Config {
 // returns what it would have recorded as finished.
 func deadLetters(t *testing.T, d *Dispatcher) *atomic.Int32 {
 	t.Helper()
-	dlq, err := NewDeadLetterQueue(t.TempDir(), 0)
+	dlq, err := NewDeadLetterQueue(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

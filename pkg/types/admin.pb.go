@@ -1473,9 +1473,8 @@ func (x *GetDeadLetterRequest) GetId() string {
 type GetDeadLetterResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	DeadLetter    *DeadLetter            `protobuf:"bytes,1,opt,name=dead_letter,json=deadLetter,proto3" json:"dead_letter,omitempty"`
-	Key           string                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
-	Payload       []byte                 `protobuf:"bytes,3,opt,name=payload,proto3" json:"payload,omitempty"`
-	Meta          map[string]string      `protobuf:"bytes,4,rep,name=meta,proto3" json:"meta,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Payload       []byte                 `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
+	Meta          map[string]string      `protobuf:"bytes,3,rep,name=meta,proto3" json:"meta,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1515,13 +1514,6 @@ func (x *GetDeadLetterResponse) GetDeadLetter() *DeadLetter {
 		return x.DeadLetter
 	}
 	return nil
-}
-
-func (x *GetDeadLetterResponse) GetKey() string {
-	if x != nil {
-		return x.Key
-	}
-	return ""
 }
 
 func (x *GetDeadLetterResponse) GetPayload() []byte {
@@ -2665,13 +2657,12 @@ const file_proto_admin_proto_rawDesc = "" +
 	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\"I\n" +
 	"\x14GetDeadLetterRequest\x12!\n" +
 	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x12\x0e\n" +
-	"\x02id\x18\x02 \x01(\tR\x02id\"\x80\x02\n" +
+	"\x02id\x18\x02 \x01(\tR\x02id\"\xee\x01\n" +
 	"\x15GetDeadLetterResponse\x12<\n" +
 	"\vdead_letter\x18\x01 \x01(\v2\x1b.cronos_db_admin.DeadLetterR\n" +
-	"deadLetter\x12\x10\n" +
-	"\x03key\x18\x02 \x01(\tR\x03key\x12\x18\n" +
-	"\apayload\x18\x03 \x01(\fR\apayload\x12D\n" +
-	"\x04meta\x18\x04 \x03(\v20.cronos_db_admin.GetDeadLetterResponse.MetaEntryR\x04meta\x1a7\n" +
+	"deadLetter\x12\x18\n" +
+	"\apayload\x18\x02 \x01(\fR\apayload\x12D\n" +
+	"\x04meta\x18\x03 \x03(\v20.cronos_db_admin.GetDeadLetterResponse.MetaEntryR\x04meta\x1a7\n" +
 	"\tMetaEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x81\x01\n" +

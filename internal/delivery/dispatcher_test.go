@@ -109,7 +109,7 @@ func TestDispatcher_NewDispatcherWithConfig(t *testing.T) {
 
 func TestDispatcher_NewDispatcherWithDLQ(t *testing.T) {
 	tmpDir := t.TempDir()
-	dlq, err := NewDeadLetterQueue(tmpDir, 100)
+	dlq, err := NewDeadLetterQueue(tmpDir)
 	if err != nil {
 		t.Fatalf("NewDeadLetterQueue: %v", err)
 	}
@@ -373,7 +373,7 @@ func TestDispatcher_Drain(t *testing.T) {
 func TestDispatcher_SetDLQ(t *testing.T) {
 	d := NewDispatcher(nil)
 	tmpDir := t.TempDir()
-	dlq, _ := NewDeadLetterQueue(tmpDir, 100)
+	dlq, _ := NewDeadLetterQueue(tmpDir)
 	defer dlq.Close()
 
 	d.SetDLQ(dlq)

@@ -821,6 +821,10 @@ func run() int {
 						metrics.SetDeliveryMetrics(partitionLabel, dispatcherStats.ActiveDeliveries, dispatcherStats.CreditsInUse, workerQueueDepth)
 					}
 
+					if p.DLQ != nil {
+						metrics.SetDeadLetters(partitionLabel, p.DLQ.Count())
+					}
+
 					if p.ConsumerGroup != nil && p.Wal != nil {
 						for _, deleted := range p.ConsumerGroup.DeletedGroups() {
 							if p.ConsumerGroup.GroupDeleted(deleted.GetGroupId()) {
