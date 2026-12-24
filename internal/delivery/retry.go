@@ -49,6 +49,14 @@ func (d *Dispatcher) scanExpiredDeliveries(now time.Time) {
 				// ack normally prevents this, but stay defensive.)
 				continue
 			}
+			out := active.Subscription.out
+			if deadline := out.deadline(active, d.config.DefaultAckTimeout); deadline.After(now) {
+				// The consumer has got through some of what is before it.
+				active.AckDeadline = deadline
+				shard.expiry.add(deliveryID, deadline.UnixNano())
+				continue
+			}
+			out.noteTimedOut(active)
 			delete(shard.activeDeliveries, deliveryID)
 			if err := d.decInFlight(1); err != nil {
 				log.Printf("[DISPATCHER] in-flight underflow: %v", err)
@@ -101,6 +109,36 @@ func (d *Dispatcher) pushRetryIfSubscribed(active *ActiveDelivery, backoff time.
 	return true
 }
 
+// waitingRetry returns the delivery with that ID if it has timed out, or was
+// refused, and waits to be sent again.
+func (d *Dispatcher) waitingRetry(deliveryID string) *ActiveDelivery {
+	d.retryMu.Lock()
+	defer d.retryMu.Unlock()
+	return d.retryHeap.Find(deliveryID)
+}
+
+// takeRetry is waitingRetry for a delivery that is not to be sent again.
+func (d *Dispatcher) takeRetry(deliveryID string) *ActiveDelivery {
+	d.retryMu.Lock()
+	defer d.retryMu.Unlock()
+	return d.retryHeap.Take(deliveryID)
+}
+
+// handled reports whether the group has finished the events of a delivery whose
+// last attempt has ended: its ack is recorded before HandleAck is called, and
+// the attempt can end in between.
+func (d *Dispatcher) handled(active *ActiveDelivery) bool {
+	if d.IsCompleted == nil || active.Subscription == nil || active.Delivery.redelivered() {
+		return false // a dead letter is complete for its group from the start
+	}
+	for _, event := range deliveryEvents(active.Delivery) {
+		if !d.IsCompleted(active.Subscription.ConsumerGroup, event.GetOffset()) {
+			return false
+		}
+	}
+	return true
+}
+
 // processRetries dispatches any retry entries whose backoff has elapsed.
 func (d *Dispatcher) processRetries(now time.Time) {
 	d.retryMu.Lock()
@@ -118,6 +156,10 @@ func (d *Dispatcher) processRetries(now time.Time) {
 		if !d.subscribed(active.Subscription) {
 			// Its consumer left between the timeout and now.
 			d.giveBack(active)
+			continue
+		}
+		if d.handled(active) {
+			d.finish(active)
 			continue
 		}
 

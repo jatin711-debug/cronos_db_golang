@@ -2,7 +2,7 @@ package delivery
 
 import (
 	"cmp"
-	"fmt"
+	"errors"
 	"github.com/jatin711-debug/cronos_db_golang/internal/metrics"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 	"log"
@@ -248,11 +248,7 @@ func (d *Dispatcher) dispatchGroupBatch(partitionID int32, events []*types.Event
 	d.advanceGroupCursors(localCursors, numSubsByGroup)
 
 	var dispatchErr error
-	for sub, batchEvents := range batchesBySub {
-		if len(batchEvents) == 0 {
-			continue
-		}
-
+	for sub, assigned := range batchesBySub {
 		// A batch goes out in offset order. Events reach it in the order the
 		// scheduler hands them over, which mixes timing-wheel slots with events
 		// re-driven from the log, while an acknowledgement names the offset
@@ -260,51 +256,73 @@ func (d *Dispatcher) dispatchGroupBatch(partitionID int32, events []*types.Event
 		// after its highest (ValidateAck). Out of order, every acknowledgement
 		// of the batch was refused, its redeliveries' too, and the
 		// subscription's credits stayed taken for good.
-		sortByOffset(batchEvents)
-		delivery := &DeliveryMessage{Batch: batchEvents}
-		if len(batchEvents) == 1 {
-			// Singleton batches are common; expose the event directly so
-			// single-event consumers see it in Delivery.Event.
-			delivery.Event = batchEvents[0]
-			delivery.Batch = nil
-		}
-		delivery.DeliveryID = makeDeliveryIDBatch(sub.ID, batchEvents[0].Offset, len(batchEvents))
-		delivery.Attempt = 1
-		delivery.AckTimeout = int32(d.config.DefaultAckTimeout / time.Millisecond)
-
-		size := int64(0) // the room taken in the sender while assigning
-		for _, event := range batchEvents {
-			size += retainedEventBytes(event)
-		}
-
-		notSent := func() {
-			d.releasePending(sub.ConsumerGroup, batchEvents)
-			// Credits and room were taken per event while assigning.
-			d.releaseCredits(sub, int32(len(batchEvents)))
-			sub.out.release(size)
-			holdBack(sub.ConsumerGroup, batchEvents...)
-		}
-		if !d.tryReserveInFlight(1) {
-			metrics.IncDispatcherBackpressureSkip(strconv.FormatInt(int64(partitionID), 10), "in_flight_cap", len(batchEvents))
-			notSent()
-			dispatchErr = fmt.Errorf("in-flight limit exceeded")
-			continue
-		}
-		active := d.trackDeliveryIfSubscribed(delivery, sub, int32(len(batchEvents)), size)
-		if active == nil {
-			if err := d.decInFlight(1); err != nil {
-				log.Printf("[DISPATCHER] in-flight underflow: %v", err)
+		sortByOffset(assigned)
+		for batchEvents := range slices.Chunk(assigned, sub.out.eventLimit()) {
+			if err := d.deliverBatch(sub, batchEvents); err != nil {
+				holdBack(sub.ConsumerGroup, batchEvents...)
+				if errors.Is(err, errInFlightLimit) {
+					metrics.IncDispatcherBackpressureSkip(strconv.FormatInt(int64(partitionID), 10), "in_flight_cap", len(batchEvents))
+					dispatchErr = err
+				}
+				continue
 			}
-			notSent()
-			continue
+			dispatched += len(batchEvents)
 		}
-		// Queued under dispatchMu: a subscription's deliveries go out in the
-		// order they were dispatched.
-		d.queueSend(active)
-		dispatched += len(batchEvents)
 	}
 
 	return dispatched, blocked, dispatchErr
+}
+
+var (
+	errInFlightLimit = errors.New("in-flight limit exceeded")
+	errUnsubscribed  = errors.New("the subscription has ended")
+)
+
+// deliverBatch hands events, in offset order, to a subscription as one
+// delivery. A credit and the room in its sender were taken for each of them,
+// and they are marked as pending; all of that is undone if it returns an error.
+// The caller holds dispatchMu.
+func (d *Dispatcher) deliverBatch(sub *Subscription, events []*types.Event) error {
+	delivery := &DeliveryMessage{
+		Batch:      events,
+		DeliveryID: makeDeliveryIDBatch(sub.ID, events[0].Offset, len(events)),
+		Attempt:    1,
+		AckTimeout: int32(d.config.DefaultAckTimeout / time.Millisecond),
+	}
+	if len(events) == 1 {
+		// Singleton batches are common; expose the event directly so
+		// single-event consumers see it in Delivery.Event.
+		delivery.Event, delivery.Batch = events[0], nil
+	}
+	return d.deliver(sub, delivery)
+}
+
+func (d *Dispatcher) deliver(sub *Subscription, delivery *DeliveryMessage) error {
+	events := deliveryEvents(delivery)
+	size := int64(0) // the room taken in the sender while assigning
+	for _, event := range events {
+		size += retainedEventBytes(event)
+	}
+	notSent := func(err error) error {
+		d.releasePending(sub.ConsumerGroup, events)
+		d.releaseCredits(sub, int32(len(events)))
+		sub.out.release(size)
+		return err
+	}
+	if !d.tryReserveInFlight(1) {
+		return notSent(errInFlightLimit)
+	}
+	active := d.trackDeliveryIfSubscribed(delivery, sub, int32(len(events)), size)
+	if active == nil {
+		if err := d.decInFlight(1); err != nil {
+			log.Printf("[DISPATCHER] in-flight underflow: %v", err)
+		}
+		return notSent(errUnsubscribed)
+	}
+	// Queued under dispatchMu: a subscription's deliveries go out in the order
+	// they were dispatched.
+	d.queueSend(active)
+	return nil
 }
 
 // maxDeliveryIDBuf is the on-stack buffer size used to build delivery IDs

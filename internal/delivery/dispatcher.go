@@ -259,6 +259,10 @@ type ActiveDelivery struct {
 	// AckDeadline is when the delivery times out if not acked. It is zero
 	// until the stream has taken the message.
 	AckDeadline time.Time
+	// sentAt is when the stream had taken the message, zero until then.
+	sentAt time.Time
+	// place is the delivery's place among those sent to its subscription.
+	place atomic.Int64
 	// CreditsConsumed is how many credits were taken for this delivery (batch size or 1).
 	CreditsConsumed int32
 	// size is what the delivery takes of the room its subscription's sender

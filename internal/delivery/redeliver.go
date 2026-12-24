@@ -247,32 +247,14 @@ func (d *Dispatcher) dispatchDeadLetter(asked *redelivery, event *types.Event) b
 	cursors[group] = start + 1
 	d.advanceGroupCursors(cursors, map[string]int{group: len(takers)})
 
-	events := []*types.Event{event}
 	d.markPending(group, asked.offset)
-	notSent := func() bool {
-		d.releasePending(group, events)
-		d.releaseCredits(sub, 1)
-		sub.out.release(size)
-		return false
-	}
-	if !d.tryReserveInFlight(1) {
-		return notSent()
-	}
-	active := d.trackDeliveryIfSubscribed(&DeliveryMessage{
+	return d.deliver(sub, &DeliveryMessage{
 		Event:      event,
 		DeliveryID: makeDeliveryIDBatch(sub.ID, asked.offset, 1),
 		Attempt:    1,
 		AckTimeout: int32(d.config.DefaultAckTimeout / time.Millisecond),
 		deadLetter: asked,
-	}, sub, 1, size)
-	if active == nil {
-		if err := d.decInFlight(1); err != nil {
-			log.Printf("[DISPATCHER] in-flight underflow: %v", err)
-		}
-		return notSent()
-	}
-	d.queueSend(active)
-	return true
+	}) == nil
 }
 
 // redelivered removes a dead letter from the queue that a consumer has

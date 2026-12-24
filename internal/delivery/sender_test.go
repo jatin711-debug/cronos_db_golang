@@ -201,9 +201,10 @@ func TestSubscriptionThatTakesNothingIsEnded(t *testing.T) {
 		t.Fatalf("redrive: dispatched=%d blocked=%v, want 30 and not blocked", dispatched, blocked)
 	}
 	settle(t, d)
+	inFlight := d.getInFlight()
 	idle.end()
 	eventually(t, "the send of the ended subscription to return", func() bool { return idle.waiting.Load() == 0 })
-	if !d.Delivering(0) || d.getInFlight() != 1 {
+	if !d.Delivering(0) || !d.Delivering(29) || d.getInFlight() != inFlight {
 		t.Fatal("the end of the old stream took back a delivery of the new one")
 	}
 }

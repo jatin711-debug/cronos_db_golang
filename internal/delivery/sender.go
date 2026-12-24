@@ -60,18 +60,29 @@ type sender struct {
 	// since is when the send in progress began (see monotonic), 0 when there
 	// is none.
 	since atomic.Int64
+	// limit is how many events the next delivery may have (see pace.go).
+	limit atomic.Int32
+	// answered is the place of the delivery that the consumer has acknowledged
+	// or refused last, at answeredAt. Guarded by the subscription's shard.
+	answered   int64
+	answeredAt time.Time
 
 	// mu guards the rest. It may be taken while a shard is locked, never the
 	// other way round.
 	mu      sync.Mutex
 	queue   []*ActiveDelivery
-	running bool // a goroutine works through queue
+	queued  int64 // how many have been in queue
+	running bool  // a goroutine works through queue
 	closed  bool
 	err     error // why the dispatcher ended the subscription; nil if it did not
 	done    chan struct{}
 }
 
-func newSender() *sender { return &sender{done: make(chan struct{})} }
+func newSender() *sender {
+	s := &sender{done: make(chan struct{})}
+	s.limit.Store(firstDeliveryEvents)
+	return s
+}
 
 // reserve makes room for an event of the given size and reports whether there
 // was any.
@@ -138,6 +149,8 @@ func (d *Dispatcher) queueSend(active *ActiveDelivery) {
 	if s.closed {
 		return
 	}
+	s.queued++
+	active.place.Store(s.queued)
 	s.queue = append(s.queue, active)
 	if !s.running {
 		s.running = true

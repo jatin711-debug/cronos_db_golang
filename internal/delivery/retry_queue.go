@@ -12,16 +12,25 @@ type RetryEntry struct {
 	index   int             // heap index maintained by container/heap
 }
 
+func (e *RetryEntry) id() string {
+	if e.active == nil || e.active.Delivery == nil {
+		return ""
+	}
+	return e.active.Delivery.DeliveryID
+}
+
 // RetryHeap is a min-heap of RetryEntry ordered by retryAt.
 // It provides O(log N) push/pop and O(1) peek for the dispatcher timeout loop.
 type RetryHeap struct {
 	entries []*RetryEntry
+	byID    map[string]*RetryEntry // by delivery ID
 }
 
 // NewRetryHeap creates a new retry heap.
 func NewRetryHeap() *RetryHeap {
 	h := &RetryHeap{
 		entries: make([]*RetryEntry, 0),
+		byID:    make(map[string]*RetryEntry),
 	}
 	heap.Init(h)
 	return h
@@ -61,6 +70,30 @@ func (h *RetryHeap) Due(now int64) []*RetryEntry {
 	return due
 }
 
+// Find returns the delivery with that ID, or nil.
+func (h *RetryHeap) Find(deliveryID string) *ActiveDelivery {
+	if entry := h.byID[deliveryID]; entry != nil {
+		return entry.active
+	}
+	return nil
+}
+
+// Take removes and returns the delivery with that ID, or nil.
+func (h *RetryHeap) Take(deliveryID string) *ActiveDelivery {
+	entry := h.byID[deliveryID]
+	if entry == nil {
+		return nil
+	}
+	heap.Remove(h, entry.index)
+	return entry.active
+}
+
+func (h *RetryHeap) forget(entry *RetryEntry) {
+	if id := entry.id(); h.byID[id] == entry {
+		delete(h.byID, id)
+	}
+}
+
 // Remove takes out the entries whose delivery match selects and returns them.
 func (h *RetryHeap) Remove(match func(*ActiveDelivery) bool) []*RetryEntry {
 	var removed []*RetryEntry
@@ -68,6 +101,7 @@ func (h *RetryHeap) Remove(match func(*ActiveDelivery) bool) []*RetryEntry {
 	for _, entry := range h.entries {
 		if match(entry.active) {
 			entry.index = -1
+			h.forget(entry)
 			removed = append(removed, entry)
 		} else {
 			kept = append(kept, entry)
@@ -108,6 +142,7 @@ func (h *RetryHeap) Push(x interface{}) {
 	entry := x.(*RetryEntry)
 	entry.index = n
 	h.entries = append(h.entries, entry)
+	h.byID[entry.id()] = entry
 }
 
 // Pop implements heap.Interface. Do not call directly; use PopEntry.
@@ -118,6 +153,7 @@ func (h *RetryHeap) Pop() interface{} {
 	old[n-1] = nil // avoid memory leak
 	entry.index = -1
 	h.entries = old[:n-1]
+	h.forget(entry)
 	return entry
 }
 

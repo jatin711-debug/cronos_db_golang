@@ -21,6 +21,10 @@ Read these before upgrading. Everything else needs no action.
 - **A consumer that is connected and does not read loses its subscription** with
   `ResourceExhausted` when it has not taken one message for the ack timeout, and
   10 s at least. It subscribes again to go on; the SDK does so by itself.
+- **The ack timeout no longer runs while a delivery waits for its turn.** It
+  starts with the last acknowledgement of a delivery that was sent before it.
+  Deliveries to a new subscription have 16 events at first, and grow with a
+  consumer that is fast enough for more.
 - **A stored consumer group that cannot be read keeps its partition from
   opening.** It used to be skipped, and retention then removed events the group
   had not read.
@@ -97,6 +101,9 @@ run it again.
   restart, when the group's name begins with `~` or a character outside ASCII.
 - A group with a colon in its name could not acknowledge anything. All it
   consumed was sent again and ended as dead letters.
+- A slow consumer had events delivered twice, and dead-lettered although it had
+  handled them, when it was sent more than it could handle within the ack
+  timeout: with the defaults, below about 34 events a second.
 - One consumer that did not read stopped delivery, timeouts and retries for every
   group of the partition.
 - Removing one dead letter could hide others: of another group whose consumers

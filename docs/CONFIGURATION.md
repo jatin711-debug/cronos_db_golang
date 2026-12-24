@@ -114,7 +114,7 @@ back to dispatcher defaults; they do not disable those mechanisms.
 
 | Flag | Environment variable | Default | What it does and when to change it |
 |---|---|---|---|
-| `--ack-timeout` | `CRONOS_ACK_TIMEOUT` | `30s` | Time a delivery may remain unacknowledged before retry. Allow enough time for normal handler work; longer timeouts delay recovery after a consumer stops. |
+| `--ack-timeout` | `CRONOS_ACK_TIMEOUT` | `30s` | Time a consumer may take for a delivery before it is sent again. It runs from when the delivery was sent, or from the last acknowledgement of one sent before it. Allow more than one event takes; longer timeouts delay recovery after a consumer hangs. |
 | `--max-retries` | `CRONOS_MAX_RETRIES` | `5` | Delivery attempt limit before dead-lettering (the initial attempt counts). Increase only when failures are expected to recover. |
 | `--retry-backoff` | `CRONOS_RETRY_BACKOFF` | `1s` | Base delay before redelivery, multiplied by the attempt number. Increase to avoid repeatedly hitting a failing dependency. |
 | `--max-credits` | `CRONOS_MAX_CREDITS` | `1000` | Maximum unacknowledged deliveries for a subscription that does not request its own limit. A requested buffer size wins, capped at 50000. The Go SDK requests 1024 by default. |

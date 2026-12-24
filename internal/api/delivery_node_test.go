@@ -92,6 +92,12 @@ type testConsumer struct {
 
 func (n *deliveryNode) consume(group, id string) *testConsumer {
 	n.t.Helper()
+	return n.consumeWithin(group, id, 100)
+}
+
+// consumeWithin subscribes with a credit window of that many events.
+func (n *deliveryNode) consumeWithin(group, id string, window int32) *testConsumer {
+	n.t.Helper()
 	client := n.client()
 	ctx, cancel := context.WithCancel(n.ctx)
 	n.t.Cleanup(cancel)
@@ -99,14 +105,14 @@ func (n *deliveryNode) consume(group, id string) *testConsumer {
 	if err != nil {
 		n.t.Fatal(err)
 	}
-	if err := stream.Send(&types.SubscribeRequest{ConsumerGroup: group, Topic: "orders", PartitionId: 0, StartOffset: -1, SubscriptionId: id, MaxBufferSize: 100}); err != nil {
+	if err := stream.Send(&types.SubscribeRequest{ConsumerGroup: group, Topic: "orders", PartitionId: 0, StartOffset: -1, SubscriptionId: id, MaxBufferSize: window}); err != nil {
 		n.t.Fatal(err)
 	}
 	acks, err := client.Ack(ctx)
 	if err != nil {
 		n.t.Fatal(err)
 	}
-	c := &testConsumer{n: n, cancel: cancel, deliveries: make(chan *types.Delivery, 100), acks: acks}
+	c := &testConsumer{n: n, cancel: cancel, deliveries: make(chan *types.Delivery, 10000), acks: acks}
 	go func() {
 		for {
 			d, err := stream.Recv()

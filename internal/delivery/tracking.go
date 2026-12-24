@@ -79,7 +79,8 @@ func (d *Dispatcher) awaitAck(active *ActiveDelivery) {
 	if shard.activeDeliveries[id] != active {
 		return
 	}
-	active.AckDeadline = time.Now().Add(d.config.DefaultAckTimeout)
+	active.sentAt = time.Now()
+	active.AckDeadline = active.Subscription.out.deadline(active, d.config.DefaultAckTimeout)
 	shard.expiry.add(id, active.AckDeadline.UnixNano())
 }
 

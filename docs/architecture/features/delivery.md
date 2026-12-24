@@ -36,6 +36,7 @@ The delivery module moves scheduled events to subscribers with backpressure, ret
   the [contract](../../RETENTION_AND_EVENT_LIFECYCLE.md).
 
 - **A consumer that does not read holds up only itself.** Dispatching queues a delivery and never waits for a stream. One goroutine for each subscription writes its deliveries in the order they were dispatched, repeats included, and ends when none is left. What waits for a stream is bounded at 8 MiB for each subscription, besides its credits. A stream that does not take one message for the ack timeout, and at least 10 s, loses its subscription: the consumer gets `ResourceExhausted` and subscribes again, and its deliveries go back to the group without counting as an attempt. The ack deadline runs from when the stream has taken a delivery.
+- **A slow consumer is not a failing one** ([pace.go](../../../internal/delivery/pace.go)). The ack timeout of a delivery runs from when it was sent, or from the consumer's last answer if that was to a delivery sent before it. A delivery that the consumer passed over, or hangs on, times out as before. A delivery has at most 16 events until the consumer has acknowledged one. After that it has as many as the consumer has shown to get through in a quarter of the timeout, at most twice as many as before and 512 at most, and half as many when one has timed out. An ack that comes while a delivery waits to be sent again is accepted. Up to v1.0.0-rc.1 a consumer with more in hand than it handled within the timeout had events delivered twice, and dead-lettered although it had handled them.
 - The circuit breaker pauses a subscription whose sends fail or whose consumer refuses deliveries (nack). A send that succeeds counts as a success, and so does an ack; a delivery that is not acknowledged in time counts as neither. After the pause every delivery is tried again: the first success closes the breaker and the first failure opens it again.
 - Retry queue is non-blocking and deadline ordered (no inline sleep in timeout loop).
 - Dispatcher sharding reduces lock contention in high concurrency.
@@ -110,11 +111,9 @@ range offered twice is not delivered twice.
    line `has not taken a delivery for ... and is ended` names it.
 2. Ensure consumers ack; acks return credits and resume redrive.
 3. Scale consumer concurrency or credits (`max_buffer_size`) when a backlog builds.
-4. Keep the credits below what a consumer handles within `--ack-timeout`. A
-   consumer that is sent more takes longer than that for the last of them: they
-   are delivered again while it works on them, an ack that arrives between two
-   attempts is refused, and after `--max-retries` events that the consumer did
-   handle are dead-lettered.
+4. Set `--ack-timeout` above the time a consumer needs for one event. Its
+   credits can be more than it handles within the timeout: waiting behind other
+   deliveries does not count.
 
 Canonical cross-link: [ARCHITECTURE.md § Known Limitations](../../../ARCHITECTURE.md#known-limitations).
 
