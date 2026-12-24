@@ -49,6 +49,11 @@ type Router struct {
 	// only decides placement.
 	committed func(partitionID int32) (PartitionInfo, bool)
 
+	// claimCopy, when set, decides whether this node copies the log of a
+	// partition the ring has given it from its leader (Manager.claimCopy). A
+	// copy it allows is under way until release is called.
+	claimCopy func(partitionID int32, leaderID string) (release func(), ok bool)
+
 	stopCh   chan struct{}
 	stopOnce sync.Once
 	wg       sync.WaitGroup
@@ -60,6 +65,14 @@ type Router struct {
 func (r *Router) SetCommittedSource(committed func(partitionID int32) (PartitionInfo, bool)) {
 	r.mu.Lock()
 	r.committed = committed
+	r.mu.Unlock()
+}
+
+// SetCopyClaim makes claim decide which partitions this node copies from their
+// leaders when the ring gives them to it. Without it every one is copied.
+func (r *Router) SetCopyClaim(claim func(partitionID int32, leaderID string) (release func(), ok bool)) {
+	r.mu.Lock()
+	r.claimCopy = claim
 	r.mu.Unlock()
 }
 
@@ -364,60 +377,74 @@ func (r *Router) updateAssignments() {
 	}
 }
 
-// executeRebalance executes partition moves
+// executeRebalance copies the partitions that moved to this node from their
+// leaders, where it is to do so (see SetCopyClaim).
 func (r *Router) executeRebalance(moves []PartitionMove) {
+	r.mu.RLock()
+	claim := r.claimCopy
+	r.mu.RUnlock()
 	for _, move := range moves {
 		log.Printf("[ROUTER] Rebalancing partition %d: %s -> %s (leader=%v)",
 			move.PartitionID, move.FromNode, move.ToNode, move.IsLeader)
-
-		// Check if we are the destination node receiving the partition
+		// Only the node receiving the partition has something to do
 		if move.ToNode == r.localNodeID {
-			// Check if we have a partition accessor
-			if r.partitionAccessor == nil {
-				log.Printf("[ROUTER] No partition accessor available, cannot sync partition %d", move.PartitionID)
-				continue
-			}
-
-			// Find the current leader to sync from. A partition without one
-			// (nothing committed yet) has nothing to copy.
-			leader, err := r.GetPartitionLeader(move.PartitionID)
-			if err != nil {
-				continue
-			}
-
-			if leader == nil || leader.Address == "" {
-				log.Printf("[ROUTER] No leader address for partition %d", move.PartitionID)
-				continue
-			}
-			if leader.ID == r.localNodeID {
-				continue // this node already holds the data it would copy
-			}
-			if leader.State != NodeStateAlive {
-				// It left, which is why the partition moves. Nothing can be
-				// copied from a node this one does not reach, and the attempt
-				// held the partition's log locked until the connection timed
-				// out, with this node about to lead it.
-				continue
-			}
-
-			log.Printf("[ROUTER] Node %s initiating bulk file sync from %s for partition %d", r.localNodeID, leader.Address, move.PartitionID)
-
-			// Get or create the partition first
-			if err := r.partitionAccessor.GetOrCreatePartition(move.PartitionID); err != nil {
-				log.Printf("[ROUTER] Failed to get/create partition %d: %v", move.PartitionID, err)
-				continue
-			}
-
-			// Sync partition data from leader
-			if err := r.partitionAccessor.SyncPartitionFromLeader(move.PartitionID, leader.Address); err != nil {
-				log.Printf("[ROUTER] Sync failed for partition %d: %v", move.PartitionID, err)
-				// Don't fail hard - allow retry
-				continue
-			}
-
-			log.Printf("[ROUTER] Sync complete for partition %d, ready to serve requests", move.PartitionID)
+			r.copyMoved(move.PartitionID, claim)
 		}
 	}
+}
+
+// copyMoved copies a partition the ring has given to this node from its leader.
+func (r *Router) copyMoved(partitionID int32, claim func(int32, string) (func(), bool)) {
+	// Check if we have a partition accessor
+	if r.partitionAccessor == nil {
+		log.Printf("[ROUTER] No partition accessor available, cannot sync partition %d", partitionID)
+		return
+	}
+
+	// Find the current leader to sync from. A partition without one
+	// (nothing committed yet) has nothing to copy.
+	leader, err := r.GetPartitionLeader(partitionID)
+	if err != nil {
+		return
+	}
+	if leader == nil || leader.Address == "" {
+		log.Printf("[ROUTER] No leader address for partition %d", partitionID)
+		return
+	}
+	if leader.ID == r.localNodeID {
+		return // this node already holds the data it would copy
+	}
+	if leader.State != NodeStateAlive {
+		// It left, which is why the partition moves. Nothing can be
+		// copied from a node this one does not reach, and the attempt
+		// held the partition's log locked until the connection timed
+		// out, with this node about to lead it.
+		return
+	}
+	if claim != nil {
+		release, ok := claim(partitionID, leader.ID)
+		if !ok {
+			return
+		}
+		defer release()
+	}
+
+	log.Printf("[ROUTER] Node %s initiating bulk file sync from %s for partition %d", r.localNodeID, leader.Address, partitionID)
+
+	// Get or create the partition first
+	if err := r.partitionAccessor.GetOrCreatePartition(partitionID); err != nil {
+		log.Printf("[ROUTER] Failed to get/create partition %d: %v", partitionID, err)
+		return
+	}
+
+	// Sync partition data from leader
+	if err := r.partitionAccessor.SyncPartitionFromLeader(partitionID, leader.Address); err != nil {
+		log.Printf("[ROUTER] Sync failed for partition %d: %v", partitionID, err)
+		// Don't fail hard - allow retry
+		return
+	}
+
+	log.Printf("[ROUTER] Sync complete for partition %d, ready to serve requests", partitionID)
 }
 
 // GetPartitionLeader returns the leader node for a partition

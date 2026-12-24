@@ -341,6 +341,7 @@ func (m *Manager) Start() error {
 	rt = NewRouter(membership, m.config.NumPartitions, m.config.ReplicationFactor, m.config.VirtualNodes, pa)
 	// Routing and metadata report the committed leader, not the ring's wish.
 	rt.SetCommittedSource(m.committed)
+	rt.SetCopyClaim(m.claimCopy)
 	// Signal background syncCh non-blockingly so watchMembershipEvents never
 	// stalls behind slow Raft/RPC calls.
 	rt.SetOnRebalance(func() {
@@ -706,6 +707,23 @@ func (m *Manager) JoinCluster(leaderAddr string) error {
 	}
 
 	synced := 0
+	copyFrom := func(partitionID int32, leader *Node) bool {
+		release, ok := m.claimCopy(partitionID, leader.ID)
+		if !ok {
+			return false
+		}
+		defer release()
+		log.Printf("[CLUSTER] Syncing partition %d from leader %s", partitionID, leader.Address)
+		if err := partitionAccessor.GetOrCreatePartition(partitionID); err != nil {
+			log.Printf("[CLUSTER] Failed to create partition %d: %v", partitionID, err)
+			return false
+		}
+		if err := partitionAccessor.SyncPartitionFromLeader(partitionID, leader.Address); err != nil {
+			log.Printf("[CLUSTER] Failed to sync partition %d: %v", partitionID, err)
+			return false
+		}
+		return true
+	}
 	for _, partitionID := range localPartitions {
 		leader, err := router.GetPartitionLeader(partitionID)
 		if err != nil {
@@ -719,28 +737,50 @@ func (m *Manager) JoinCluster(leaderAddr string) error {
 		if leader.ID == localNodeID {
 			continue // Nothing to sync from remote
 		}
-		if !m.copiesAtJoin(partitionID, leader.ID) {
-			continue
+		if copyFrom(partitionID, leader) {
+			synced++
 		}
-
-		log.Printf("[CLUSTER] Syncing partition %d from leader %s", partitionID, leader.Address)
-		if err := partitionAccessor.GetOrCreatePartition(partitionID); err != nil {
-			log.Printf("[CLUSTER] Failed to create partition %d: %v", partitionID, err)
-			continue
-		}
-		if err := partitionAccessor.SyncPartitionFromLeader(partitionID, leader.Address); err != nil {
-			log.Printf("[CLUSTER] Failed to sync partition %d: %v", partitionID, err)
-			continue
-		}
-		synced++
 	}
 
 	log.Printf("[CLUSTER] Join cluster complete, synced %d/%d local partitions", synced, len(localPartitions))
 	return nil
 }
 
-// copiesAtJoin reports whether a node that joins copies a partition's whole
-// log from its leader before it serves anything.
+// claimCopy reserves the copy of a partition's whole log from its leader for
+// the caller, a node that joins or that the ring has just given the partition,
+// if there is to be one (see copiesAtJoin) and no other copy of the partition
+// is under way. The copy counts as under way until release is called.
+//
+// A change of the ring used to have the node copy the partition whatever it
+// held. When a node fails, the ring often names one of the partition's other
+// replicas first. That replica holds the log already, and downloaded all of
+// it from the new leader, turning the leader's appends away meanwhile: of the
+// two replicas left, one, so that no publish was acknowledged until it had
+// finished.
+func (m *Manager) claimCopy(partitionID int32, leaderID string) (release func(), ok bool) {
+	if !m.copiesAtJoin(partitionID, leaderID) {
+		return nil, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped || m.pulling[partitionID] {
+		return nil, false
+	}
+	if m.pulling == nil {
+		m.pulling = make(map[int32]bool)
+	}
+	m.pulling[partitionID] = true
+	m.bgWG.Add(1)
+	return func() {
+		m.mu.Lock()
+		delete(m.pulling, partitionID)
+		m.mu.Unlock()
+		m.bgWG.Done()
+	}, true
+}
+
+// copiesAtJoin reports whether a node that joins, or that the ring gives a
+// partition, copies the partition's whole log from its leader.
 //
 // That is for a node that holds nothing of the partition. One that holds a
 // log is caught up as a follower, by replay or by a copy as its distance from
