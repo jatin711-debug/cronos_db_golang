@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 	"time"
 )
 
@@ -247,61 +248,70 @@ func (w *WAL) TruncateToOffset(offset int64) (int, error) {
 	removed := int(oldNext - offset)
 	// Entries appended at these offsets from now on may be of other terms.
 	w.dropTermsFromLocked(offset)
-	// A successor's old boundary remains in place until that successor is
-	// deleted. A crash while truncating its predecessor can therefore require
-	// replica repair on restart, but cannot silently accept a shortened prefix.
 
-	// Reconcile segments. Segments entirely at/after `offset` are deleted (including
-	// the current active segment). The segment straddling `offset` is truncated to
-	// keep [.., offset-1] and stays as a read-only (rotated) segment. A brand-new
+	// Segments entirely at/after `offset` are deleted (including the current
+	// active segment). The segment straddling `offset` is truncated to keep
+	// [.., offset-1] and stays as a read-only (rotated) segment. A brand-new
 	// active segment starting at `offset` is then created so subsequent appends
 	// land contiguously — this avoids the complexity of re-activating a rotated
 	// segment's torn-down write path.
-	kept := make([]*Segment, 0, len(w.segments))
-	for _, segment := range w.segments {
-		first := segment.GetFirstOffset()
-		last := segment.GetLastOffset()
-
-		switch {
-		case first >= offset:
-			// Entire segment is at/after offset — delete it (even if it is active).
-			if err := segment.Delete(); err != nil {
-				return removed, w.fail(fmt.Errorf("delete segment %s during truncate: %w", segment.GetFilename(), err))
-			}
-		case last >= offset:
-			// Straddles offset — truncate to keep through offset-1, keep read-only.
+	//
+	// The newest goes first, and the straddling one is cut last, once the
+	// others are durably gone. Interrupted anywhere, the log is then a shorter
+	// one without holes, which the leader makes this replica cut again. In the
+	// other order it lost entries from its middle: the segments that were left
+	// opened as a log that ends where it used to, with a gap no one looked for,
+	// or the one that was cut no longer matched what its successor recorded of
+	// it, and the replica had to be rebuilt.
+	deleted := false
+	for len(w.segments) > 0 {
+		segment := w.segments[len(w.segments)-1]
+		if segment.GetFirstOffset() < offset {
+			break
+		}
+		w.segments = w.segments[:len(w.segments)-1]
+		if segment == w.activeSegment {
+			w.activeSegment = nil
+		}
+		if err := segment.Delete(); err != nil {
+			return removed, w.fail(fmt.Errorf("delete segment %s during truncate: %w", segment.GetFilename(), err))
+		}
+		deleted = true
+	}
+	if deleted {
+		if err := SyncDirectory(filepath.Join(w.dataDir, "segments")); err != nil {
+			return removed, w.fail(fmt.Errorf("sync segments directory during truncate: %w", err))
+		}
+	}
+	if len(w.segments) > 0 {
+		segment := w.segments[len(w.segments)-1]
+		if segment.GetLastOffset() >= offset {
 			if _, err := segment.TruncateAfterOffset(offset - 1); err != nil {
 				return removed, w.fail(fmt.Errorf("truncate segment %s to offset %d: %w", segment.GetFilename(), offset, err))
 			}
-			// Ensure it is not treated as active (its write path may still be live if
-			// it was the active segment before truncation).
-			if segment == w.activeSegment {
-				if err := segment.Deactivate(); err != nil {
-					// Deactivating writes out and syncs what the segment keeps.
-					_ = w.fail(fmt.Errorf("deactivate segment %s cut at offset %d: %w", segment.GetFilename(), offset, err))
-				}
+		}
+		// Ensure it is not treated as active (its write path is still live if
+		// it was the active segment before truncation).
+		if segment == w.activeSegment {
+			if err := segment.Deactivate(); err != nil {
+				// Deactivating writes out and syncs what the segment keeps.
+				_ = w.fail(fmt.Errorf("deactivate segment %s cut at offset %d: %w", segment.GetFilename(), offset, err))
 			}
-			kept = append(kept, segment)
-		default:
-			// Entirely before offset — keep as-is.
-			kept = append(kept, segment)
 		}
 	}
 
 	// Create a fresh active segment beginning at `offset`.
 	var boundary *segmentBoundary
-	if len(kept) > 0 {
-		previous := kept[len(kept)-1]
+	if len(w.segments) > 0 {
+		previous := w.segments[len(w.segments)-1]
 		boundary = &segmentBoundary{first: previous.GetFirstOffset(), last: previous.GetLastOffset(), size: previous.GetSize()}
 	}
 	newActive, err := newSegmentWithBoundary(w.dataDir, offset, true, w.cipher, w.config.SegmentSizeBytes, boundary)
 	if err != nil {
-		w.segments = kept
 		w.activeSegment = nil
 		return removed, w.fail(fmt.Errorf("create new active segment at offset %d: %w", offset, err))
 	}
-	kept = append(kept, newActive)
-	w.segments = kept
+	w.segments = append(w.segments, newActive)
 	w.activeSegment = newActive
 
 	// Rewind offset counters so the next append lands exactly at `offset`.

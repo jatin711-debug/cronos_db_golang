@@ -2,6 +2,7 @@ package partition
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/jatin711-debug/cronos_db_golang/internal/config"
 	"github.com/jatin711-debug/cronos_db_golang/internal/consumer"
@@ -300,7 +301,9 @@ func (pm *PartitionManager) createPartitionLocked(partitionID int32, topic strin
 		generation := partition.Epoch()
 		if last := wal.GetLastOffset(); last >= wal.GetFirstOffset() {
 			term, termErr := wal.GetTermForOffset(last)
-			if termErr != nil {
+			// The last entry can have been pruned before lifecycle records were
+			// switched on, while one before it was kept.
+			if termErr != nil && !errors.Is(termErr, storage.ErrEventNotInLog) {
 				return termErr
 			}
 			generation = max(generation, term)

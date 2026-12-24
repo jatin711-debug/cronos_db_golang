@@ -81,7 +81,7 @@ func TestHealthyFilterIsNotJudgedFull(t *testing.T) {
 // accepted ID as new.
 func TestClaimsDuringFilterRebuildKeepDuplicates(t *testing.T) {
 	store, m := newRefreshTestStore(t, 100_000)
-	const accepted = 2000
+	const accepted = 20_000 // several of the batches a rebuild adds
 	for i := 0; i < accepted; i++ {
 		accept(t, m, fmt.Sprintf("acc-%d", i), int64(i))
 	}
@@ -113,11 +113,104 @@ func TestClaimsDuringFilterRebuildKeepDuplicates(t *testing.T) {
 		}(w)
 	}
 	for r := 0; r < 20; r++ {
-		store.ResetBloom()
+		// Two rebuilds at once, as maintenance during the one at the start.
+		var resets sync.WaitGroup
+		for range 2 {
+			resets.Add(1)
+			go func() {
+				defer resets.Done()
+				store.ResetBloom()
+			}()
+		}
+		resets.Wait()
 	}
 	close(stop)
 	wg.Wait()
 	if n := wrong.Load(); n > 0 {
 		t.Fatalf("%d claims were answered wrongly while the filter was rebuilt", n)
+	}
+}
+
+// lockProbe is a filter that notes, whenever an ID is added to it, whether a
+// claim could be made at that moment.
+type lockProbe struct {
+	BloomFilter
+	store     *BloomPebbleStore
+	added     int
+	claimable int
+}
+
+func (f *lockProbe) Add(key string) {
+	f.BloomFilter.Add(key)
+	f.added++
+	if f.store.claimLocks[0].TryLock() {
+		if f.store.pebble.claimMu.TryLock() {
+			f.claimable++
+			f.store.pebble.claimMu.Unlock()
+		}
+		f.store.claimLocks[0].Unlock()
+	}
+}
+
+// Filling the filter of a store that was just opened reads every ID in it.
+// Claims, and the recovery that a partition's start waits for, used to wait
+// for all of it.
+func TestStartupFilterRebuildDoesNotHoldUpClaims(t *testing.T) {
+	const stored = 10_000
+	pebble, err := NewPebbleStore(t.TempDir(), 0, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < stored; i++ {
+		if err := pebble.Put(fmt.Sprintf("id-%05d", i), int64(i), time.Now().UnixNano()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := &BloomPebbleStore{pebble: pebble}
+	probe := &lockProbe{BloomFilter: NewGoBloomFilter(stored, 0.01), store: store}
+	store.bloom = probe
+	defer store.Close()
+
+	store.rebuildWG.Add(1)
+	store.rebuildBloom()
+	if !store.bloomReady.Load() || probe.added != stored {
+		t.Fatalf("filter ready=%v with %d IDs, want %d", store.bloomReady.Load(), probe.added, stored)
+	}
+	if probe.claimable == 0 {
+		t.Fatal("no claim could be made while the filter was filled")
+	}
+}
+
+// What was counted before the filter of a store that was just opened is filled
+// stays counted. A rebuild of a filter in use starts the counts anew: they say
+// how well that filter does.
+func TestStartupFilterRebuildKeepsCounts(t *testing.T) {
+	pebble, err := NewPebbleStore(t.TempDir(), 0, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &BloomPebbleStore{pebble: pebble, bloom: NewGoBloomFilter(1000, 0.01)}
+	defer store.Close()
+	hits := func() uint64 {
+		t.Helper()
+		stats, err := store.GetStats()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stats.PebbleHits
+	}
+	for i := range 2 {
+		if duplicate, err := store.CheckAndStore("id", 1); err != nil || duplicate != (i == 1) {
+			t.Fatalf("claim %d: duplicate=%v, %v", i, duplicate, err)
+		}
+	}
+	store.rebuildWG.Add(1)
+	store.rebuildBloom()
+	if n := hits(); n != 1 {
+		t.Fatalf("%d hits after the filter was filled at the start, want 1", n)
+	}
+	store.ResetBloom()
+	if n := hits(); n != 0 {
+		t.Fatalf("%d hits after the filter was replaced, want 0", n)
 	}
 }

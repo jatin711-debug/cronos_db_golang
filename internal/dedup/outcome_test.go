@@ -110,3 +110,56 @@ func TestBloomPebbleStore_AbandonedClaimsAreDroppedOnReopen(t *testing.T) {
 		t.Fatalf("live claim not honoured: dup=%v err=%v", dup, err)
 	}
 }
+
+// Dropping the claims an earlier run left behind takes a while on a large
+// store, and publishes do not wait for it: an ID is free as soon as the store
+// is open, and the claim made for it then is not dropped with the old one.
+func TestAbandonedClaimIsReplacedBeforeItIsDropped(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *PebbleStore {
+		t.Helper()
+		store, err := NewPebbleStore(dir, 0, 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	store := open()
+	ids := []string{"retried", "finished", "given-up"}
+	for _, id := range ids {
+		if dup, err := store.CheckAndStore(id, ClaimedOffset); err != nil || dup {
+			t.Fatalf("claim %s: dup=%v err=%v", id, dup, err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store = open()
+	defer store.Close()
+	if dup, err := store.CheckAndStore("retried", ClaimedOffset); err != nil || dup {
+		t.Fatalf("an abandoned claim refused a retry: dup=%v err=%v", dup, err)
+	}
+	if err := store.flushPending(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put("finished", 9, 1); err != nil {
+		t.Fatal(err)
+	}
+	keys := make([][]byte, len(ids))
+	for i, id := range ids {
+		keys[i] = []byte(id)
+	}
+	if dropped, err := store.dropAbandoned(keys); err != nil || dropped != 1 {
+		t.Fatalf("dropped %d claims, want 1: %v", dropped, err)
+	}
+	if dup, err := store.CheckAndStore("retried", ClaimedOffset); err != nil || !dup {
+		t.Fatalf("the claim of this run was dropped: dup=%v err=%v", dup, err)
+	}
+	if stored, found, err := store.GetOffset("finished"); err != nil || !found || stored != 9 {
+		t.Fatalf("the accepted record was dropped: %d %v %v", stored, found, err)
+	}
+	if found, err := store.Exists("given-up"); err != nil || found {
+		t.Fatalf("the abandoned claim is still there: %v %v", found, err)
+	}
+}
