@@ -393,6 +393,9 @@ func debugCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if !resp.GetSuccess() {
+				return fmt.Errorf("the event was not published: %s", resp.GetError())
+			}
 			fmt.Printf("Published: success=%v offset=%d partition=%d\n", resp.Success, resp.Offset, resp.PartitionId)
 			return nil
 		},
@@ -870,8 +873,8 @@ func adminRetentionRunCmd() *cobra.Command {
 				return err
 			}
 			if !resp.GetSuccess() {
-				fmt.Printf("retention: success=false error=%s\n", resp.GetError())
-				return nil
+				return fmt.Errorf("retention failed: %s (segments_deleted=%d bytes_freed=%d)",
+					resp.GetError(), resp.GetSegmentsDeleted(), resp.GetBytesFreed())
 			}
 			fmt.Printf("retention: success=true segments_deleted=%d bytes_freed=%d\n",
 				resp.GetSegmentsDeleted(), resp.GetBytesFreed())
@@ -901,8 +904,7 @@ func adminCompactionRunCmd() *cobra.Command {
 				return err
 			}
 			if !resp.GetSuccess() {
-				fmt.Printf("compaction: success=false error=%s\n", resp.GetError())
-				return nil
+				return fmt.Errorf("compaction failed: %s (segments_removed=%d)", resp.GetError(), resp.GetSegmentsCompacted())
 			}
 			fmt.Printf("compaction: success=true segments_removed=%d\n", resp.GetSegmentsCompacted())
 			return nil
