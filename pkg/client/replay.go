@@ -205,6 +205,9 @@ func (c *Client) SeekEarliest(ctx context.Context, partitionID int32) (int64, er
 }
 
 // SeekLatest returns the offset that points to new events after current tail.
+// It asks the partition's leader first, and then any other node that holds the
+// partition; a follower's log can end a little earlier. It returns an error
+// when none of the nodes it can reach holds it.
 func (c *Client) SeekLatest(ctx context.Context, partitionID int32) (int64, error) {
 	info, err := c.getPartitionInfo(ctx, partitionID)
 	if err != nil {
@@ -286,6 +289,8 @@ func (c *Client) ReplayToLive(ctx context.Context, replayReq ReplayRequest, live
 	return c.Subscribe(ctx, nextCfg, handler)
 }
 
+// getPartitionInfo returns the partition as one of the nodes that hold it sees
+// it, the leader if it answers.
 func (c *Client) getPartitionInfo(ctx context.Context, partitionID int32) (*types.PartitionInfo, error) {
 	route, err := c.RouteForPartitionContext(ctx, partitionID)
 	if err != nil {
@@ -310,14 +315,24 @@ func (c *Client) getPartitionInfo(ctx context.Context, partitionID int32) (*type
 			lastErr = reqErr
 			continue
 		}
-		if info != nil {
-			return info, nil
+		if !holdsPartition(info) {
+			lastErr = fmt.Errorf("%s does not hold partition %d", addr, partitionID)
+			continue
 		}
+		return info, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("partition %d not found", partitionID)
 	}
 	return nil, lastErr
+}
+
+// holdsPartition reports whether info comes from a node that holds the
+// partition. One that does not knows who leads it and leaves the state of the
+// log empty, which reads like a log whose last offset is 0. A log has at least
+// one segment.
+func holdsPartition(info *types.PartitionInfo) bool {
+	return info.GetSegmentCount() > 0 || info.GetLastOffset() != 0 || info.GetHighWatermark() != 0
 }
 
 // getWALStatus fetches WAL status for a partition from one of the candidate nodes.
