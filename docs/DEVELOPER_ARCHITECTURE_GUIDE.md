@@ -383,6 +383,7 @@ This section is organized by feature area and tells you where to read first, wha
   - `internal/delivery/circuit_breaker.go`
   - `internal/delivery/dlq.go`
   - `internal/delivery/dlq_segment.go`
+  - `internal/delivery/dlq_operator.go`, `internal/delivery/redeliver.go`
 - Main flow:
   - Worker drains ready events and submits to dispatcher.
   - Dispatcher tracks credits, in-flight deliveries, and timeout/retry progression.
@@ -390,7 +391,7 @@ This section is organized by feature area and tells you where to read first, wha
 - Reliability decisions:
   - Circuit breaker isolates bad subscribers.
   - Non-blocking retry heap avoids hot-loop blocking.
-  - DLQ segments preserve failure evidence for replay and forensics.
+  - DLQ segments keep failed deliveries until an operator retries or deletes them.
 
 ### 6.8 Consumer Groups and Offset Store
 

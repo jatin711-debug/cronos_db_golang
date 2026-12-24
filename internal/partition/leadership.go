@@ -456,6 +456,11 @@ func (pm *PartitionManager) demoteLocked(partition *Partition) {
 	partition.replQuorum.Store(nil)
 	// The new leader decides what becomes of this node's unreplicated tail.
 	partition.dropHeld()
+	if partition.Dispatcher != nil {
+		// The new leader has the dead letters that were asked for, but not that
+		// they were.
+		partition.Dispatcher.StopRedeliveries()
+	}
 	// Nothing is delivered from here until this node leads again, and then
 	// the log is scheduled anew: it may not be the same log by then.
 	if err := partition.resetSchedule(); err != nil {

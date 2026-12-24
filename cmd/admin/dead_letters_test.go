@@ -16,6 +16,7 @@ type queueNode struct {
 	leadingNode
 	n       int
 	deleted *types.SelectDeadLetters
+	retried *types.SelectDeadLetters
 }
 
 func (q *queueNode) ListDeadLetters(_ context.Context, req *types.ListDeadLettersRequest, _ ...grpc.CallOption) (*types.ListDeadLettersResponse, error) {
@@ -41,6 +42,11 @@ func (q *queueNode) GetDeadLetter(_ context.Context, req *types.GetDeadLetterReq
 func (q *queueNode) DeleteDeadLetters(_ context.Context, req *types.DeleteDeadLettersRequest, _ ...grpc.CallOption) (*types.DeleteDeadLettersResponse, error) {
 	q.deleted = req.GetSelect()
 	return &types.DeleteDeadLettersResponse{Deleted: 1}, nil
+}
+
+func (q *queueNode) RetryDeadLetters(_ context.Context, req *types.RetryDeadLettersRequest, _ ...grpc.CallOption) (*types.RetryDeadLettersResponse, error) {
+	q.retried = req.GetSelect()
+	return &types.RetryDeadLettersResponse{Retrying: 1, GroupsWithoutConsumers: []string{"billing"}, More: req.GetSelect().GetAll()}, nil
 }
 
 func TestDeadLetterCommands(t *testing.T) {
@@ -78,21 +84,31 @@ func TestDeadLetterCommands(t *testing.T) {
 	if _, err := run("delete -p 4 --all --group g"); err != nil || !leader.deleted.GetAll() || leader.deleted.GetConsumerGroup() != "g" {
 		t.Errorf("delete --all: %v, asked for %v", err, leader.deleted)
 	}
-	leader.deleted = nil
+	if out, err := run("retry -p 4 x"); err != nil || out != "retrying: 1\n" || leader.retried.GetPartitionId() != 4 || leader.retried.GetIds()[0] != "x" {
+		t.Errorf("retry: %q, %v, asked for %v", out, err, leader.retried)
+	}
+	if _, err := run("retry -p 4 x y"); err == nil || !strings.Contains(err.Error(), "1 of the IDs") {
+		t.Errorf("retry of two, one of which is not there: %v", err)
+	}
+	if out, err := run("retry -p 4 --all --group g"); err == nil || !strings.Contains(err.Error(), "more than can be retried") || out != "retrying: 1\n" || leader.retried.GetConsumerGroup() != "g" {
+		t.Errorf("retry of more than there may be: %q, %v, asked for %v", out, err, leader.retried)
+	}
+	leader.deleted, leader.retried = nil, nil
 	for args, reason := range map[string]string{
 		"list":                    "partition-id",
 		"list -p 5":               "no leader at the moment",
 		"list -p 6":               "no partition 6",
 		"delete -p 4":             "or --all",
 		"delete -p 4 --all x":     "either IDs or --all",
+		"retry -p 4":              "or --all",
 		"delete -p 4 x --group g": "--group goes with --all",
 	} {
 		if _, err := run(args); err == nil || !strings.Contains(err.Error(), reason) {
 			t.Errorf("%s: error %v, want one that says %q", args, err, reason)
 		}
 	}
-	if leader.deleted != nil {
-		t.Errorf("a refused command deleted %v", leader.deleted)
+	if leader.deleted != nil || leader.retried != nil {
+		t.Errorf("a refused command deleted %v, or retried %v", leader.deleted, leader.retried)
 	}
 	if _, err := run("delete -p 4 x y"); err == nil || !strings.Contains(err.Error(), "1 of the IDs") {
 		t.Errorf("one of two IDs is not there: %v", err)

@@ -222,7 +222,7 @@ func (d *Dispatcher) send(s *sender, active *ActiveDelivery) {
 	if sub.circuitBreaker != nil {
 		sub.circuitBreaker.RecordSuccess()
 	}
-	countDelivered(message, active.Attempt > 1)
+	countDelivered(message, active.Attempt > 1 || message.redelivered())
 }
 
 // startSend decides whether a delivery that has reached the head of its queue
@@ -248,7 +248,9 @@ func (d *Dispatcher) startSend(active *ActiveDelivery) (mayStart, eligible bool)
 		unlock := d.LockEvents()
 		defer unlock()
 	}
-	if d.EventEligible != nil {
+	// A dead letter is delivered because it was asked for, not because the log
+	// says that it is due.
+	if d.EventEligible != nil && !active.Delivery.redelivered() {
 		for _, event := range deliveryEvents(active.Delivery) {
 			if !d.EventEligible(event) {
 				return true, false

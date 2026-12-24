@@ -1156,20 +1156,19 @@ func (x *DeletedGroupPartition) GetUnconfirmedReplicas() []string {
 // A delivery that a consumer group failed as often as it may. It is kept until
 // an operator deletes it, or retries it and a consumer acknowledges it.
 type DeadLetter struct {
-	state       protoimpl.MessageState `protogen:"open.v1"`
-	Id          string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"` // names it in the requests below; the same on every replica
-	PartitionId int32                  `protobuf:"varint,2,opt,name=partition_id,json=partitionId,proto3" json:"partition_id,omitempty"`
-	Offset      int64                  `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
-	MessageId   string                 `protobuf:"bytes,4,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
-	Topic       string                 `protobuf:"bytes,5,opt,name=topic,proto3" json:"topic,omitempty"`
-	// Empty for one that a build up to v1.0.0-rc.1 recorded.
-	ConsumerGroup  string `protobuf:"bytes,6,opt,name=consumer_group,json=consumerGroup,proto3" json:"consumer_group,omitempty"`
-	Subscriber     string `protobuf:"bytes,7,opt,name=subscriber,proto3" json:"subscriber,omitempty"`
-	Attempts       int32  `protobuf:"varint,8,opt,name=attempts,proto3" json:"attempts,omitempty"`
-	LastError      string `protobuf:"bytes,9,opt,name=last_error,json=lastError,proto3" json:"last_error,omitempty"`
-	FailedAtUnixMs int64  `protobuf:"varint,10,opt,name=failed_at_unix_ms,json=failedAtUnixMs,proto3" json:"failed_at_unix_ms,omitempty"`
-	ScheduleTs     int64  `protobuf:"varint,11,opt,name=schedule_ts,json=scheduleTs,proto3" json:"schedule_ts,omitempty"`
-	PayloadBytes   int64  `protobuf:"varint,12,opt,name=payload_bytes,json=payloadBytes,proto3" json:"payload_bytes,omitempty"`
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Id             string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"` // names it in the requests below; the same on every replica
+	PartitionId    int32                  `protobuf:"varint,2,opt,name=partition_id,json=partitionId,proto3" json:"partition_id,omitempty"`
+	Offset         int64                  `protobuf:"varint,3,opt,name=offset,proto3" json:"offset,omitempty"`
+	MessageId      string                 `protobuf:"bytes,4,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"`
+	Topic          string                 `protobuf:"bytes,5,opt,name=topic,proto3" json:"topic,omitempty"`
+	ConsumerGroup  string                 `protobuf:"bytes,6,opt,name=consumer_group,json=consumerGroup,proto3" json:"consumer_group,omitempty"`
+	Subscriber     string                 `protobuf:"bytes,7,opt,name=subscriber,proto3" json:"subscriber,omitempty"`
+	Attempts       int32                  `protobuf:"varint,8,opt,name=attempts,proto3" json:"attempts,omitempty"`
+	LastError      string                 `protobuf:"bytes,9,opt,name=last_error,json=lastError,proto3" json:"last_error,omitempty"`
+	FailedAtUnixMs int64                  `protobuf:"varint,10,opt,name=failed_at_unix_ms,json=failedAtUnixMs,proto3" json:"failed_at_unix_ms,omitempty"`
+	ScheduleTs     int64                  `protobuf:"varint,11,opt,name=schedule_ts,json=scheduleTs,proto3" json:"schedule_ts,omitempty"`
+	PayloadBytes   int64                  `protobuf:"varint,12,opt,name=payload_bytes,json=payloadBytes,proto3" json:"payload_bytes,omitempty"`
 	// It was retried and is waiting for a consumer, or for its acknowledgement.
 	Retrying      bool `protobuf:"varint,13,opt,name=retrying,proto3" json:"retrying,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -1601,13 +1600,10 @@ func (x *SelectDeadLetters) GetConsumerGroup() string {
 }
 
 type RetryDeadLettersRequest struct {
-	state  protoimpl.MessageState `protogen:"open.v1"`
-	Select *SelectDeadLetters     `protobuf:"bytes,1,opt,name=select,proto3" json:"select,omitempty"`
-	// The group to deliver to. Needed only for dead letters that do not name
-	// theirs.
-	DeliverToGroup string `protobuf:"bytes,2,opt,name=deliver_to_group,json=deliverToGroup,proto3" json:"deliver_to_group,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Select        *SelectDeadLetters     `protobuf:"bytes,1,opt,name=select,proto3" json:"select,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RetryDeadLettersRequest) Reset() {
@@ -1647,18 +1643,18 @@ func (x *RetryDeadLettersRequest) GetSelect() *SelectDeadLetters {
 	return nil
 }
 
-func (x *RetryDeadLettersRequest) GetDeliverToGroup() string {
-	if x != nil {
-		return x.DeliverToGroup
-	}
-	return ""
-}
-
 type RetryDeadLettersResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Handed to the group's consumers as they have room. Each stays in the queue
-	// until it is acknowledged.
-	Retrying      int32 `protobuf:"varint,1,opt,name=retrying,proto3" json:"retrying,omitempty"`
+	// How many of those selected are being retried now. They are handed to their
+	// groups' consumers as those have room. Each stays in the queue until it is
+	// acknowledged, and if it fails again.
+	Retrying int32 `protobuf:"varint,1,opt,name=retrying,proto3" json:"retrying,omitempty"`
+	// The groups among theirs that have no consumer connected to the partition.
+	// Their dead letters wait for one, for as long as this node leads it.
+	GroupsWithoutConsumers []string `protobuf:"bytes,2,rep,name=groups_without_consumers,json=groupsWithoutConsumers,proto3" json:"groups_without_consumers,omitempty"`
+	// There are more than can be retried at a time. Ask again once these are
+	// through.
+	More          bool `protobuf:"varint,3,opt,name=more,proto3" json:"more,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1698,6 +1694,20 @@ func (x *RetryDeadLettersResponse) GetRetrying() int32 {
 		return x.Retrying
 	}
 	return 0
+}
+
+func (x *RetryDeadLettersResponse) GetGroupsWithoutConsumers() []string {
+	if x != nil {
+		return x.GroupsWithoutConsumers
+	}
+	return nil
+}
+
+func (x *RetryDeadLettersResponse) GetMore() bool {
+	if x != nil {
+		return x.More
+	}
+	return false
 }
 
 type DeleteDeadLettersRequest struct {
@@ -2670,12 +2680,13 @@ const file_proto_admin_proto_rawDesc = "" +
 	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x12\x10\n" +
 	"\x03ids\x18\x02 \x03(\tR\x03ids\x12\x10\n" +
 	"\x03all\x18\x03 \x01(\bR\x03all\x12%\n" +
-	"\x0econsumer_group\x18\x04 \x01(\tR\rconsumerGroup\"\x7f\n" +
+	"\x0econsumer_group\x18\x04 \x01(\tR\rconsumerGroup\"U\n" +
 	"\x17RetryDeadLettersRequest\x12:\n" +
-	"\x06select\x18\x01 \x01(\v2\".cronos_db_admin.SelectDeadLettersR\x06select\x12(\n" +
-	"\x10deliver_to_group\x18\x02 \x01(\tR\x0edeliverToGroup\"6\n" +
+	"\x06select\x18\x01 \x01(\v2\".cronos_db_admin.SelectDeadLettersR\x06select\"\x84\x01\n" +
 	"\x18RetryDeadLettersResponse\x12\x1a\n" +
-	"\bretrying\x18\x01 \x01(\x05R\bretrying\"V\n" +
+	"\bretrying\x18\x01 \x01(\x05R\bretrying\x128\n" +
+	"\x18groups_without_consumers\x18\x02 \x03(\tR\x16groupsWithoutConsumers\x12\x12\n" +
+	"\x04more\x18\x03 \x01(\bR\x04more\"V\n" +
 	"\x18DeleteDeadLettersRequest\x12:\n" +
 	"\x06select\x18\x01 \x01(\v2\".cronos_db_admin.SelectDeadLettersR\x06select\"5\n" +
 	"\x19DeleteDeadLettersResponse\x12\x18\n" +

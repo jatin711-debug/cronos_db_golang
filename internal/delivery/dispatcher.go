@@ -140,6 +140,8 @@ type Dispatcher struct {
 	pendingMu sync.Mutex
 	pending   map[string]map[int64]struct{}
 
+	redeliver redeliveries
+
 	redriveMu      sync.RWMutex
 	redriveCursors map[*RedriveCursor]struct{}
 
@@ -213,6 +215,9 @@ type DeliveryMessage struct {
 	AckTimeout int32
 	// Batch holds multiple events for batched delivery; nil for single-event sends.
 	Batch []*types.Event
+	// deadLetter is set if the message carries a dead letter that is delivered
+	// again.
+	deadLetter *redelivery
 }
 
 // Control is a control-plane message from a subscriber (ack and/or credit).

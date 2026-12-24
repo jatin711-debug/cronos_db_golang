@@ -64,8 +64,8 @@ type AdminServiceClient interface {
 	// on the dead letters of one partition, on the node that leads it.
 	ListDeadLetters(ctx context.Context, in *ListDeadLettersRequest, opts ...grpc.CallOption) (*ListDeadLettersResponse, error)
 	GetDeadLetter(ctx context.Context, in *GetDeadLetterRequest, opts ...grpc.CallOption) (*GetDeadLetterResponse, error)
-	// RetryDeadLetters delivers dead letters to their consumer group again. It
-	// needs a consumer of the group to be connected.
+	// RetryDeadLetters has dead letters delivered to their consumer groups again,
+	// and returns when they are queued for that.
 	RetryDeadLetters(ctx context.Context, in *RetryDeadLettersRequest, opts ...grpc.CallOption) (*RetryDeadLettersResponse, error)
 	DeleteDeadLetters(ctx context.Context, in *DeleteDeadLettersRequest, opts ...grpc.CallOption) (*DeleteDeadLettersResponse, error)
 	// RunRetention runs age/size-based retention once. partition_id 0 means all
@@ -280,8 +280,8 @@ type AdminServiceServer interface {
 	// on the dead letters of one partition, on the node that leads it.
 	ListDeadLetters(context.Context, *ListDeadLettersRequest) (*ListDeadLettersResponse, error)
 	GetDeadLetter(context.Context, *GetDeadLetterRequest) (*GetDeadLetterResponse, error)
-	// RetryDeadLetters delivers dead letters to their consumer group again. It
-	// needs a consumer of the group to be connected.
+	// RetryDeadLetters has dead letters delivered to their consumer groups again,
+	// and returns when they are queued for that.
 	RetryDeadLetters(context.Context, *RetryDeadLettersRequest) (*RetryDeadLettersResponse, error)
 	DeleteDeadLetters(context.Context, *DeleteDeadLettersRequest) (*DeleteDeadLettersResponse, error)
 	// RunRetention runs age/size-based retention once. partition_id 0 means all

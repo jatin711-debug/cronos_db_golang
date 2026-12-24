@@ -49,8 +49,8 @@ flag.
 ### Connecting to a node
 
 `--server` (default `localhost:9000`) names the node and port. The `admin`,
-`partition`, `consumer` and `debug` commands use the public client port
-(`--grpc-addr`, default `:9000`). `cluster voters` and `cluster remove-node`
+`partition`, `consumer`, `dead-letters` and `debug` commands use the public
+client port (`--grpc-addr`, default `:9000`). `cluster voters` and `cluster remove-node`
 use the internal cluster port (`--cluster-grpc-addr`, default `:7947`).
 Match the connection flags to how the server was started:
 
@@ -86,9 +86,10 @@ claim) may do. The file is a JSON object keyed by subject:
 ```
 
 - `"admin": true` allows every `admin` command, `cluster status`, the
-  dashboard, all consumer-group RPCs, and the compact, retention and split
-  RPCs of the partition service. It does not
-  allow publishing to or subscribing from any topic.
+  dashboard, all consumer-group RPCs, the `dead-letters` commands, and the
+  compact, retention and split RPCs of the partition service. It does not
+  allow publishing to or subscribing from any topic, but `dead-letters show`
+  gives the payloads of failed events of every topic.
 - `topics` allows `publish` and `subscribe` on each named topic; names must
   match exactly. A per-topic `"admin"` key is accepted, but no RPC checks it.
 - The read-only `partition list`, `partition info` and `partition wal`
@@ -237,6 +238,10 @@ certificate signed by the cluster's CA when the server runs with
 | `consumer list` | Consumer groups with their topic and partitions | public | `admin` |
 | `consumer lag <group>` | A group's topic, partitions and committed offset per partition | public | `admin` |
 | `consumer delete <group>` | Deletes a group and its progress on every partition of the cluster. Do this for a group that is not used any more: retention keeps the events it has not finished with | public | `admin` |
+| `dead-letters list -p <id>` | A partition's dead letters, oldest first: the deliveries that a group failed `--max-retries` times. Look here when a consumer reported events it could not process, or `cronos_dead_letters` rises | public | `admin` |
+| `dead-letters show -p <id> <dead-letter>` | One dead letter with its payload and metadata, as JSON; `--payload-only` writes just the payload | public | `admin` |
+| `dead-letters retry -p <id> [<dead-letter>...]` | Delivers dead letters to their groups again, once the consumer is fixed | public | `admin` |
+| `dead-letters delete -p <id> [<dead-letter>...]` | Deletes dead letters for good, on every replica | public | `admin` |
 | `debug publish <topic> <payload>` | Publishes one test event, due 5 seconds later, and prints its partition and offset. Check that a node accepts writes | public | `publish` on the topic |
 | `cluster voters` | Whether the node asked coordinates the cluster, its Raft term, and the Raft addresses of the voters | cluster | cluster certificate |
 | `cluster remove-node <node-id>` | Removes a stopped node that is gone for good from Raft and from every node's member list | cluster | cluster certificate |
@@ -247,8 +252,9 @@ certificate signed by the cluster's CA when the server runs with
 | `completion <shell>` | Prints a completion script for `bash`, `zsh`, `fish` or `powershell` | none | none |
 
 A command waits 5 seconds for an answer; `admin retention-run` and
-`admin compaction-run` wait 60, `cluster voters` 10, `cluster remove-node` and
-`consumer delete` 30.
+`admin compaction-run` wait 60, `cluster voters` 10, `cluster remove-node`,
+`consumer delete` and `dead-letters show` 30, `dead-letters list` 60, and
+`dead-letters retry` and `dead-letters delete` 300.
 
 A command that fails prints the reason to stderr and exits with status 1. That
 includes a request the node answers but does not carry out: retention or
@@ -270,6 +276,10 @@ could not publish.
 | `partition wal <id>` | Only partitions on this node |
 | `consumer list`, `consumer lag` | Read the groups of partition 0 only; see [limitations](#limitations). `consumer lag` prints committed offsets, not lag; `-1` means nothing committed |
 | `consumer delete <group>` | Stop the group's consumers first; it is refused while one is connected. The node given with `--server` says which nodes lead the partitions, and the command asks each of them at its `--advertise-grpc-addr`. It prints the partitions, and fails if a node could not be reached or a replica has not confirmed within 5 seconds; repeat it then. A replica that has not heard of the deletion brings the group back if it is elected. A group created later under the same name starts afresh. Dead letters of the group are kept |
+| `dead-letters ...` | `-p`, `--partition-id` is required. The command asks the node that leads the partition, which the node given with `--server` names, at its `--advertise-grpc-addr`. A dead letter's ID is the same on every replica |
+| `dead-letters list` | `--group <group>` lists only that group's; `--limit` (100) is how many at most. `(retrying)` marks one that is being retried |
+| `dead-letters retry` | Give IDs, or `--all` with or without `--group <group>`. The command returns when they are queued. Connected consumers of the group get them one to a delivery as they have credits, each up to `--max-retries` times. A dead letter leaves the queue when it is acknowledged, and stays if it fails again. Without a consumer they wait for one; the command names such groups. What waits is forgotten, not lost, when the node stops or another one leads: retry it again then. A consumer that has just failed most of its deliveries gets nothing for 30 seconds, unless it subscribes again. At most 100,000 of a partition are retried at a time |
+| `dead-letters delete` | Give IDs, or `--all` with or without `--group <group>`. Those added while it runs are kept |
 | `debug publish <topic> <payload>` | Sends the payload as bytes with message ID `admin-<nanoseconds>`; the server picks the partition. `"admin": true` alone does not allow it |
 
 `admin retention-run` flags:

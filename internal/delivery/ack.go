@@ -80,6 +80,10 @@ func (d *Dispatcher) HandleAck(deliveryID string, success bool, nextOffset int64
 		if active.Subscription.circuitBreaker != nil {
 			active.Subscription.circuitBreaker.RecordSuccess()
 		}
+		if active.Delivery.redelivered() {
+			d.redelivered(active)
+			return nil
+		}
 		d.notifyDeliveryComplete(active)
 		return nil
 	}
@@ -147,6 +151,12 @@ func (d *Dispatcher) sendToDLQ(active *ActiveDelivery, reason string) {
 		} else {
 			d.wakeRedrive(group) // the caller returned this delivery's credits
 		}
+	}
+	if active.Delivery.redelivered() {
+		d.redeliver.forget(active.Delivery.deadLetter)
+		log.Printf("[DISPATCHER] A dead letter of group %s failed again and stays (offset %d): %s", group, events[0].GetOffset(), reason)
+		release(false)
+		return
 	}
 	dlq := d.dlq.Load()
 	if dlq == nil {

@@ -124,6 +124,10 @@ func (d *Dispatcher) giveBack(active *ActiveDelivery) {
 	group := active.Subscription.ConsumerGroup
 	d.releaseCredits(active.Subscription, active.CreditsConsumed)
 	d.releasePending(group, events)
+	if active.Delivery.redelivered() {
+		d.redeliver.putBack(active.Delivery.deadLetter)
+		return
+	}
 	d.requestRedriveOf(group, events)
 }
 

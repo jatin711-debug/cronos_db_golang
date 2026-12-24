@@ -103,14 +103,21 @@ func (d *DeadLetterQueue) Get() []*DLQEntry {
 
 // Find returns an entry by its ID.
 func (d *DeadLetterQueue) Find(id string) (*DLQEntry, error) {
+	parsed, ok := parseDeadLetterID(id)
+	if !ok {
+		return nil, ErrDeadLetterNotFound
+	}
+	return d.find(parsed)
+}
+
+func (d *DeadLetterQueue) find(id deadLetterID) (*DLQEntry, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.findLocked(id)
 }
 
-func (d *DeadLetterQueue) findLocked(id string) (*DLQEntry, error) {
-	parsed, _ := parseDeadLetterID(id)
-	at, live := d.live[parsed]
+func (d *DeadLetterQueue) findLocked(id deadLetterID) (*DLQEntry, error) {
+	at, live := d.live[id]
 	if !live {
 		return nil, ErrDeadLetterNotFound
 	}
@@ -119,7 +126,7 @@ func (d *DeadLetterQueue) findLocked(id string) (*DLQEntry, error) {
 		found = e
 		return true, nil
 	})
-	if err == nil && (found == nil || found.id() != parsed) {
+	if err == nil && (found == nil || found.id() != id) {
 		err = errMalformedEntry // it could be read when the queue was opened
 	}
 	return found, err
@@ -144,7 +151,11 @@ func (d *DeadLetterQueue) deleteBatch(ids []string) (int, error) {
 	defer d.mu.Unlock()
 	var tombstones []*DLQEntry
 	for _, id := range ids {
-		e, err := d.findLocked(id)
+		parsed, ok := parseDeadLetterID(id)
+		if !ok {
+			continue
+		}
+		e, err := d.findLocked(parsed)
 		if errors.Is(err, ErrDeadLetterNotFound) {
 			continue
 		}
@@ -168,7 +179,7 @@ func (d *DeadLetterQueue) DeleteAll(group string) (int, error) {
 		var ids []string
 		var err error
 		cursor, done, err = d.List(cursor, dlqRemoveBatch, func(e *DLQEntry) bool {
-			matches := e.FailedAt <= started && (group == "" || e.ConsumerGroup == group)
+			matches := e.FailedAt <= started && (group == "" || e.Group() == group)
 			if matches {
 				ids = append(ids, e.ID())
 			}

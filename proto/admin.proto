@@ -178,7 +178,6 @@ message DeadLetter {
   int64 offset = 3;
   string message_id = 4;
   string topic = 5;
-  // Empty for one that a build up to v1.0.0-rc.1 recorded.
   string consumer_group = 6;
   string subscriber = 7;
   int32 attempts = 8;
@@ -225,15 +224,19 @@ message SelectDeadLetters {
 
 message RetryDeadLettersRequest {
   SelectDeadLetters select = 1;
-  // The group to deliver to. Needed only for dead letters that do not name
-  // theirs.
-  string deliver_to_group = 2;
 }
 
 message RetryDeadLettersResponse {
-  // Handed to the group's consumers as they have room. Each stays in the queue
-  // until it is acknowledged.
+  // How many of those selected are being retried now. They are handed to their
+  // groups' consumers as those have room. Each stays in the queue until it is
+  // acknowledged, and if it fails again.
   int32 retrying = 1;
+  // The groups among theirs that have no consumer connected to the partition.
+  // Their dead letters wait for one, for as long as this node leads it.
+  repeated string groups_without_consumers = 2;
+  // There are more than can be retried at a time. Ask again once these are
+  // through.
+  bool more = 3;
 }
 
 message DeleteDeadLettersRequest {
@@ -369,8 +372,8 @@ service AdminService {
   // on the dead letters of one partition, on the node that leads it.
   rpc ListDeadLetters(ListDeadLettersRequest) returns (ListDeadLettersResponse);
   rpc GetDeadLetter(GetDeadLetterRequest) returns (GetDeadLetterResponse);
-  // RetryDeadLetters delivers dead letters to their consumer group again. It
-  // needs a consumer of the group to be connected.
+  // RetryDeadLetters has dead letters delivered to their consumer groups again,
+  // and returns when they are queued for that.
   rpc RetryDeadLetters(RetryDeadLettersRequest) returns (RetryDeadLettersResponse);
   rpc DeleteDeadLetters(DeleteDeadLettersRequest) returns (DeleteDeadLettersResponse);
 

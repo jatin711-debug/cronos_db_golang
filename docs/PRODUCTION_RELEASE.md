@@ -910,7 +910,8 @@ The runtime fixes do not close every product or validation gap:
   format activation have the limits above.
 - Relocation is opt-in and bounded. Unfinished due work, unresolved mutations,
   lagging dead-letter replication and other retention gates can still pin a
-  log. Dead-letter journal/tombstone history is not compacted.
+  log. Dead letters stay until an operator retries or deletes them
+  (`cronos-admin dead-letters`).
 - Up to v0.13.1, distribution has one Linux amd64 image and five non-cgo
   binary targets, and the image has no signed workflow provenance. The release
   workflow now publishes each release to `ghcr.io/jatin711-debug/cronos-db` for

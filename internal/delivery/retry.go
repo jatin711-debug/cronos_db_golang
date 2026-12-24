@@ -20,6 +20,7 @@ func (d *Dispatcher) timeoutLoop() {
 			now := time.Now()
 			d.scanExpiredDeliveries(now)
 			d.processRetries(now)
+			d.redeliverDeadLetters()
 			if !now.Before(nextStallCheck) {
 				d.endStalled()
 				nextStallCheck = now.Add(stallCheck)
@@ -154,6 +155,7 @@ func (d *Dispatcher) processRetries(now time.Time) {
 			Attempt:    active.Attempt + 1,
 			AckTimeout: active.Delivery.AckTimeout,
 			Batch:      active.Delivery.Batch,
+			deadLetter: active.Delivery.deadLetter,
 		}, active.Subscription, active.CreditsConsumed, active.size)
 		if retried == nil {
 			if err := d.decInFlight(1); err != nil {

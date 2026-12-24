@@ -24,7 +24,9 @@ type deliveryNode struct {
 
 func newDeliveryNode(t *testing.T, change func(*types.Config)) *deliveryNode {
 	t.Helper()
-	cfg := &types.Config{DataDir: t.TempDir(), PartitionCount: 1, FsyncMode: "periodic", FlushIntervalMS: 10, TickMS: 10, WheelSize: 64, DedupTTLHours: 1, BloomCapacity: 10000, DefaultAckTimeout: 10 * time.Second, MaxRetries: 2, RetryBackoff: 10 * time.Millisecond}
+	cfg := &types.Config{DataDir: t.TempDir(), PartitionCount: 1, FsyncMode: "periodic", FlushIntervalMS: 10, TickMS: 10, WheelSize: 64, DedupTTLHours: 1, BloomCapacity: 10000, DefaultAckTimeout: 10 * time.Second, MaxRetries: 2, RetryBackoff: 10 * time.Millisecond,
+		// Tests refuse many deliveries in a row, and go on with the same consumer.
+		CircuitBreakerFailureThreshold: 0.5, CircuitBreakerMinAttempts: 1000}
 	if change != nil {
 		change(cfg)
 	}

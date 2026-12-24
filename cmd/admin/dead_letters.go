@@ -27,7 +27,7 @@ of its partition. It stays until it is deleted, or retried and acknowledged.
 The commands work on one partition at a time. They ask the node that leads it,
 which the node given with --server names.`,
 	}
-	cmd.AddCommand(deadLettersListCmd(), deadLettersShowCmd(), deadLettersDeleteCmd())
+	cmd.AddCommand(deadLettersListCmd(), deadLettersShowCmd(), deadLettersRetryCmd(), deadLettersDeleteCmd())
 	for _, c := range cmd.Commands() {
 		c.SilenceUsage = true
 		c.Flags().Int32P("partition-id", "p", 0, "Partition")
@@ -183,6 +183,50 @@ func selection(cmd *cobra.Command) func(partition int32, ids []string) (*types.S
 		}
 		return &types.SelectDeadLetters{PartitionId: partition, Ids: ids, All: all, ConsumerGroup: group}, nil
 	}
+}
+
+func deadLettersRetryCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "retry [id...]",
+		Short: "Deliver dead letters to their consumer groups again",
+		Long: `Deliver dead letters to their consumer groups again: those with the given IDs, or
+with --all those of the partition or of one consumer group.
+
+The command returns when they are queued. The groups' connected consumers get
+them as they have credits, each up to --max-retries times. A dead letter leaves
+the queue once it is acknowledged. One that fails again stays, and so do all that
+wait when another node becomes the partition's leader: retry them again then.
+"dead-letters list" marks those that are being retried.`,
+	}
+	selected := selection(cmd)
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		partition, admin, err := deadLetterLeader(ctx, cmd)
+		if err != nil {
+			return err
+		}
+		what, err := selected(partition, args)
+		if err != nil {
+			return err
+		}
+		resp, err := admin.RetryDeadLetters(ctx, &types.RetryDeadLettersRequest{Select: what})
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "retrying: %d\n", resp.GetRetrying())
+		for _, group := range resp.GetGroupsWithoutConsumers() {
+			fmt.Fprintf(cmd.ErrOrStderr(), "group %s has no consumer connected to partition %d; its dead letters wait for one\n", group, partition)
+		}
+		if resp.GetMore() {
+			return errors.New("there are more than can be retried at a time; run the command again once these are through")
+		}
+		if missing := len(args) - int(resp.GetRetrying()); missing > 0 {
+			return fmt.Errorf("%d of the IDs are not there (any more), or were given twice", missing)
+		}
+		return nil
+	}
+	return cmd
 }
 
 func deadLettersDeleteCmd() *cobra.Command {

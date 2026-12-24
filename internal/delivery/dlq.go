@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -68,6 +69,17 @@ func (e *DLQEntry) id() deadLetterID {
 func (e *DLQEntry) ID() string {
 	id := e.id()
 	return hex.EncodeToString(id[:])
+}
+
+// Group returns the consumer group that failed to process the event. Entries of
+// builds up to v1.0.0-rc.1 have it only in the subscription's ID, which is
+// <group>:<partition>:<name>.
+func (e *DLQEntry) Group() string {
+	if e.ConsumerGroup != "" {
+		return e.ConsumerGroup
+	}
+	group, _, _ := strings.Cut(e.Subscriber, fmt.Sprintf(":%d:", e.PartitionID))
+	return group
 }
 
 // legacyKeys are the names under which an old tombstone removes the entry: that

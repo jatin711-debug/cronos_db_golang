@@ -82,14 +82,21 @@ func (d *Dispatcher) Unsubscribe(subscriptionID string) error {
 	sub.out.close(nil)
 
 	var abandoned OffsetRanges
+	abandon := func(message *DeliveryMessage) {
+		events := deliveryEvents(message)
+		d.releasePending(sub.ConsumerGroup, events)
+		if message.redelivered() {
+			d.redeliver.putBack(message.deadLetter)
+			return
+		}
+		abandoned.AddEvents(events...)
+	}
 	for deliveryID, active := range shard.activeDeliveries {
 		if active.Subscription != nil && active.Subscription.ID == subscriptionID {
 			if err := d.decInFlight(1); err != nil {
 				log.Printf("[DISPATCHER] in-flight underflow: %v", err)
 			}
-			events := deliveryEvents(active.Delivery)
-			d.releasePending(sub.ConsumerGroup, events)
-			abandoned.AddEvents(events...)
+			abandon(active.Delivery)
 			delete(shard.activeDeliveries, deliveryID)
 			shard.expiry.remove(deliveryID)
 		}
@@ -101,9 +108,7 @@ func (d *Dispatcher) Unsubscribe(subscriptionID string) error {
 	waiting := d.retryHeap.Remove(func(active *ActiveDelivery) bool { return active.Subscription == sub })
 	d.retryMu.Unlock()
 	for _, entry := range waiting {
-		events := deliveryEvents(entry.active.Delivery)
-		d.releasePending(sub.ConsumerGroup, events)
-		abandoned.AddEvents(events...)
+		abandon(entry.active.Delivery)
 	}
 	// Unacked work goes back to the group's remaining subscribers.
 	d.RequestRedriveRanges(sub.ConsumerGroup, abandoned.Take())
