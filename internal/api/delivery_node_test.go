@@ -193,3 +193,23 @@ func TestNamesWithColonsCanBeAcknowledged(t *testing.T) {
 		t.Error("events were dead-lettered")
 	}
 }
+
+// A subscription that is accepted says so at once, whether there is something
+// to deliver or not, and one that is refused does not.
+func TestAcceptedSubscriptionSaysSo(t *testing.T) {
+	n := newDeliveryNode(t, nil)
+	for topic, accepted := range map[string]bool{"orders": true, "": false} {
+		ctx, cancel := context.WithTimeout(n.ctx, 5*time.Second)
+		stream, err := n.client().Subscribe(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Send(&types.SubscribeRequest{ConsumerGroup: "g", Topic: topic, SubscriptionId: "s", StartOffset: -1}); err != nil {
+			t.Fatal(err)
+		}
+		if header, err := stream.Header(); ctx.Err() != nil || (err == nil && header != nil) != accepted {
+			t.Errorf("topic %q: header %v, %v; the context: %v", topic, header, err, ctx.Err())
+		}
+		cancel()
+	}
+}

@@ -18,7 +18,7 @@ spec:
             summary: "CronosDB node {{`{{ $labels.instance }}`}} is down"
 
         - alert: CronosDBReplicationLagHigh
-          expr: cronos_replication_lag{job=~".*cronos-db.*"} > {{ int64 .Values.alerts.replicationLagEvents }}
+          expr: cronos_replication_lag{job=~"{{ include "cronos-db.jobRegex" . }}"} > {{ int64 .Values.alerts.replicationLagEvents }}
           for: 5m
           labels:
             severity: warning

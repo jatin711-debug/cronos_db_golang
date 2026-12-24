@@ -114,6 +114,10 @@ func (h *EventServiceHandler) Subscribe(stream grpc.BidiStreamingServer[types.Su
 		if err := cm.JoinGroup(req.GetConsumerGroup(), req.GetSubscriptionId(), "", req.GetTopic(), partitionID); err != nil {
 			return fmt.Errorf("create consumer group: %w", err)
 		}
+		// Tell the consumer that it is subscribed. Without this it hears
+		// nothing until there is something to deliver. An error means that it
+		// has gone, which the stream's context says as well.
+		_ = stream.SendHeader(nil)
 		return nil
 	}
 	if partitionInternal.Dispatcher != nil {

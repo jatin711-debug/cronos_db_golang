@@ -63,10 +63,11 @@ func managerOf(t *testing.T, nodes ...*metadataNode) *Manager {
 	for i, node := range nodes {
 		addr := string(rune('a'+i)) + ":1"
 		addresses = append(addresses, addr)
-		listeners[addr] = bufconn.Listen(1 << 16)
+		lis := bufconn.Listen(1 << 16)
+		listeners[addr] = lis
 		srv := grpc.NewServer()
 		types.RegisterPartitionServiceServer(srv, node)
-		go func() { _ = srv.Serve(listeners[addr]) }()
+		go func() { _ = srv.Serve(lis) }()
 		t.Cleanup(srv.Stop)
 	}
 	pool, err := connpool.New(t.Context(), addresses, connpool.Config{

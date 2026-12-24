@@ -101,12 +101,12 @@ func (c *Client) NewProducer(cfg ProducerConfig) (*Producer, error) {
 // Send publishes one message synchronously. It retries leader changes and
 // unreachable nodes per RetryPolicy and then returns ErrorKindLeaderChange,
 // ErrorKindUnavailable, or ErrorKindTimeout when the node did not answer within
-// RequestTimeout, according to the last failure. It
-// returns at once, without retrying, ErrorKindOverloaded when the node is at
-// capacity or a quota or publish-rate limit is used up (the event was not
-// stored), and ErrorKindValidation when the server refuses the event in its
-// answer: a schema validation failure, a duplicate message ID, an oversized
-// payload. Classified server write/replication failures return ErrorKindInternal.
+// RequestTimeout, according to the last failure. It returns at once, without
+// retrying, ErrorKindOverloaded when the node is at capacity or a quota or
+// publish-rate limit is used up (the event was not stored), and
+// ErrorKindValidation when the server refuses the event in its answer: a schema
+// validation failure, a duplicate message ID, an oversized payload. Classified
+// server write/replication failures return ErrorKindInternal.
 // Older servers without error_code retain the legacy ErrorKindValidation fallback.
 // After a failed write the server may hold the event; a retry with the
 // same MessageID finishes it rather than publishing it twice.

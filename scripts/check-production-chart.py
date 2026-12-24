@@ -158,8 +158,6 @@ def check_alert_jobs():
                        any(p["name"] == "http" for p in d["spec"]["ports"]))
         rules = next(d for d in docs if d["kind"] == "PrometheusRule")["spec"]["groups"][0]["rules"]
         for rule in rules:
-            if rule["alert"] == "CronosDBReplicationLagHigh":
-                continue
             jobs = re.findall(r'job=~"([^"]*)"', rule["expr"])
             assert jobs, f"{rule['alert']} selects no job"
             for job in jobs:
