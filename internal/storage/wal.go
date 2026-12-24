@@ -84,7 +84,7 @@ type WAL struct {
 	segments       []*Segment
 	activeSegment  *Segment
 	nextOffset     atomic.Int64 // next offset to assign; reserved outside w.mu
-	highWatermark  int64        // highest durable offset written (inclusive)
+	highWatermark  int64        // highest offset appended (inclusive), synced or not
 	appendSeq      atomic.Int64 // next offset that must be appended (in-order writes)
 	appendSeqMu    sync.Mutex
 	appendSeqCond  *sync.Cond
@@ -624,9 +624,13 @@ func (w *WAL) GetTermForOffset(offset int64) (int64, error) {
 	return event.GetTerm(), nil
 }
 
-// GetHighWatermark returns the highest durable offset written to the WAL
-// (inclusive). Zero-value before any writes is 0; an empty WAL may report
-// lastOffset-based values via GetLastOffset instead.
+// GetHighWatermark returns the highest offset appended to the WAL (inclusive).
+//
+// It moves with the append, before the append is synced, and says nothing about
+// what other replicas hold: DurableThrough is how far this log's entries are as
+// durable as its fsync mode makes them, and Partition.AcceptedThrough how far
+// they were accepted. The event at that offset may have been pruned. A log nothing was ever written to reports
+// 0, as one with a single event does; GetLastOffset tells them apart.
 func (w *WAL) GetHighWatermark() int64 {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
