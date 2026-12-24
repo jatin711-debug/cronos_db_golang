@@ -128,6 +128,7 @@ func (s *Segment) scan() error {
 	}
 
 	s.lastOffset.Store(-1)
+	s.firstTS.Store(0)
 	s.lastTS.Store(0)
 	s.times = timeRange{}
 
@@ -241,6 +242,9 @@ func (s *Segment) scan() error {
 		}
 
 		// Valid record - update last good position
+		if lastGoodPos == 64 {
+			s.firstTS.Store(event.GetScheduleTs())
+		}
 		s.lastOffset.Store(event.Offset)
 		s.lastTS.Store(event.GetScheduleTs())
 		s.times.note(event.GetScheduleTs())
