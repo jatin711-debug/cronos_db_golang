@@ -2,9 +2,11 @@ package partition
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/jatin711-debug/cronos_db_golang/internal/dedup"
@@ -13,15 +15,20 @@ import (
 	"github.com/jatin711-debug/cronos_db_golang/internal/storage"
 )
 
-// GetReplayError returns the last WAL replay error for this partition, if any.
+// GetReplayError says what this partition could not recover from its log, if
+// anything. It then takes no publish, follows no leader and does not lead
+// until a later attempt succeeds (see recoverAgain).
 func (p *Partition) GetReplayError() error {
-	if err := p.replayErr.Load(); err != nil {
-		return *err
+	for _, held := range [...]*atomic.Pointer[error]{&p.replayErr, &p.timersErr, &p.dedupErr} {
+		if err := held.Load(); err != nil {
+			return *err
+		}
 	}
 	return nil
 }
 
-// setReplayError stores the last WAL replay error.
+// setReplayError stores an error that has failed the log as well. It stays
+// until the node is restarted.
 func (p *Partition) setReplayError(err error) {
 	p.replayErr.Store(&err)
 }
@@ -29,12 +36,12 @@ func (p *Partition) setReplayError(err error) {
 // recoverDedupFromWAL replays a byte-bounded suffix after a durable checkpoint.
 // Without a matching checkpoint it scans the entire retained log. No event
 // count is evidence of durability, especially on a newly promoted follower.
+//
+// A scan of more than was needed is safe: it takes no claim away, leaves the
+// ones whose publish was accepted as they are, and skips events whose claim
+// has expired.
 func (pm *PartitionManager) recoverDedupFromWAL(partition *Partition) (retErr error) {
-	defer func() {
-		if retErr != nil {
-			partition.setReplayError(retErr)
-		}
-	}()
+	defer func() { pm.noteRecovery(partition, &partition.dedupErr, retErr) }()
 	if partition.DedupStore == nil || partition.Wal == nil {
 		return nil
 	}
@@ -50,10 +57,15 @@ func (pm *PartitionManager) recoverDedupFromWAL(partition *Partition) (retErr er
 	}
 	if point != nil && point.Offset >= startOffset && point.Offset <= lastOffset {
 		event, err := partition.Wal.ReadEvent(point.Offset)
-		if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrEventNotInLog):
+			// Retention removed the segment that held it. A standalone log
+			// without lifecycle records is not only pruned from its start, so
+			// this offset can be gone while older ones remain. The checkpoint
+			// cannot be checked against the log, and does not count.
+		case err != nil:
 			return fmt.Errorf("validate dedup recovery point: %w", err)
-		}
-		if event.Term == point.Term && event.MessageId == point.MessageID {
+		case event.Term == point.Term && event.MessageId == point.MessageID:
 			startOffset = point.Offset + 1
 		}
 	}
@@ -65,6 +77,9 @@ func (pm *PartitionManager) recoverDedupFromWAL(partition *Partition) (retErr er
 	}
 
 	recovered := 0
+	// The next checkpoint is the last event the walk came by. The one at
+	// lastOffset may have been pruned.
+	var reached *dedup.RecoveryPoint
 	for from := startOffset; from <= lastOffset; {
 		to := min(from+logWalkEvents-1, lastOffset)
 		events, err := partition.Wal.ReadEventsWithin(from, to, logWalkBytes)
@@ -75,7 +90,9 @@ func (pm *PartitionManager) recoverDedupFromWAL(partition *Partition) (retErr er
 			from = to + 1 // removed from the log meanwhile
 			continue
 		}
-		from = events[len(events)-1].Offset + 1
+		last := events[len(events)-1]
+		from = last.Offset + 1
+		reached = &dedup.RecoveryPoint{Offset: last.Offset, Term: last.Term, MessageID: last.MessageId}
 		for _, ev := range events {
 			if logcontrol.IsTermStart(ev) {
 				if err := logcontrol.ValidateTermStart(ev); err != nil {
@@ -128,12 +145,8 @@ func (pm *PartitionManager) recoverDedupFromWAL(partition *Partition) (retErr er
 		log.Printf("[Partition %d] Dedup recovery: re-seeded %d message IDs from WAL tail (offsets %d-%d)",
 			partition.ID, recovered, startOffset, lastOffset)
 	}
-	if startOffset <= lastOffset {
-		event, err := partition.Wal.ReadEvent(lastOffset)
-		if err != nil {
-			return fmt.Errorf("read dedup recovery end: %w", err)
-		}
-		if err := partition.DedupStore.SaveRecoveryPoint(dedup.RecoveryPoint{Offset: event.Offset, Term: event.Term, MessageID: event.MessageId}); err != nil {
+	if reached != nil {
+		if err := partition.DedupStore.SaveRecoveryPoint(*reached); err != nil {
 			return fmt.Errorf("save dedup recovery point: %w", err)
 		}
 	}
@@ -158,18 +171,18 @@ const (
 // one. Queuing them here as well put the whole undelivered backlog in memory
 // at every start, where nothing bounded it: a node with more waiting on disk
 // than it has memory did not come back.
-func (pm *PartitionManager) replayWALTimers(partition *Partition) {
+func (pm *PartitionManager) replayWALTimers(partition *Partition) (retErr error) {
+	defer func() { pm.noteRecovery(partition, &partition.timersErr, retErr) }()
 	// Every event in the log is scheduled below, held or not.
 	partition.dropHeld()
 	// What was scheduled before goes first. It was read from the log as it
 	// was then, and the log may have been cut and written again since.
 	if err := partition.resetSchedule(); err != nil {
-		partition.setReplayError(err)
-		return
+		return err
 	}
 	lastOffset := partition.Wal.GetLastOffset()
 	if lastOffset < 0 {
-		return // Empty WAL, nothing to replay
+		return nil // Empty WAL, nothing to replay
 	}
 
 	startOffset := partition.Wal.GetFirstOffset()
@@ -185,9 +198,8 @@ func (pm *PartitionManager) replayWALTimers(partition *Partition) {
 		events, err := partition.Wal.ReadEventsWithin(batchStart, batchEnd, logWalkBytes)
 		if err != nil {
 			err = fmt.Errorf("WAL replay failed at offsets %d-%d: %w", batchStart, batchEnd, err)
-			partition.setReplayError(err)
 			slog.Warn("WAL replay failed", "partition", partition.ID, "start_offset", batchStart, "end_offset", batchEnd, "error", err)
-			return
+			return err
 		}
 		if len(events) == 0 {
 			batchStart = batchEnd + 1 // removed from the log meanwhile
@@ -214,6 +226,7 @@ func (pm *PartitionManager) replayWALTimers(partition *Partition) {
 
 	log.Printf("[Partition %d] WAL replay complete: %d future events re-scheduled, %d already due left in the log for subscriptions (offsets %d-%d)",
 		partition.ID, scheduledCount, maturedCount, startOffset, lastScheduled)
+	return nil
 }
 
 // RunCompaction prunes segments whose events have durable completion records

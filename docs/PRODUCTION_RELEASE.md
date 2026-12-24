@@ -592,6 +592,21 @@ two that are left. Production mode refuses to start a node without
 `--cluster-seeds`, because such a node creates a cluster whenever it has no
 state.
 
+Take the node out of the cluster before you give it an empty disk: stop it,
+run `cronos-admin cluster remove-node <node-id>` as below, and start it with
+the new disk. It joins like a new node. A node that comes back empty without
+this still counts towards a Raft majority, but no longer knows what it agreed
+to. If the node that leads the Raft group fails before the empty one has
+received the cluster's metadata, which takes moments while the cluster has a
+leader, the empty one can help elect a node that lacks the last changes: who
+leads which partition, and schemas. Where the node cannot be held back
+between the two steps, as with a StatefulSet that starts the pod again at
+once, replace the disk only while every other node is running and ready, and
+do not restart any of them until the new one is ready. Never start a node with
+an empty disk under its old name while another node is down. Removing one
+partition's directory of a stopped node is not affected; leave `raft/` in
+place.
+
 A node that is lost for good is removed from the cluster by hand
 (since `v0.6.0-rc.4`). Until then it stays a member,
 which is what lets a node come back, and it keeps counting towards what a
@@ -606,7 +621,10 @@ cronos-admin cluster remove-node <node-id> --server <any-node>:<cluster-grpc-por
 
 Any node can be asked; one that does not coordinate the cluster passes the
 request on. A node that is running is refused: it would join again at once.
-`cronos-admin cluster voters` lists the nodes that count. A removed node that
+`cronos-admin cluster voters` lists the nodes that count. Every node that runs
+and is a member should be among them: the node that leads the Raft group adds
+those that are not every two seconds, once it reaches their Raft port, and
+otherwise logs why it cannot. A removed node that
 is started again with its data joins as a member again. In
 `TestLostNodeIsRemoved` one of four nodes is lost and removed, and the
 cluster then loses a second node and carries on with two of three.
@@ -839,6 +857,7 @@ second; the last column says what they do not show.
 | A partition takes publishes again within 90 seconds of its leader's death | The bound the campaign enforces | Typical times; behavior under load |
 | Any node, the first included, can be replaced with an empty one | `TestFaultCampaign`, `TestFirstNodeReplaced`, the kind job on the chart | Two at once |
 | A node that is lost for good is removed, and no longer counts towards a majority (since `v0.6.0-rc.4`) | `TestLostNodeIsRemoved`: one of four nodes lost and removed through `cronos-admin`, then a second node killed | Growing the cluster with connected clients is not covered by this test; `TestClientsFindTheOtherNodesThroughPartitionMetadata` shows a client given one node publishing to the leaders of every partition through the addresses metadata gives it |
+| Dead letters survive the loss of the partition's leader, can be delivered again by the next one, and do not come back; nor does a consumer group that was deleted | `TestDeadLettersAreRetriedAfterAFailover`: a consumer fails its events, the leader is killed, `cronos-admin` retries them and deletes the group, and leadership moves once more | |
 | A cluster that is lost entirely comes back from its nodes' backups with everything acknowledged before the earliest of them | `TestClusterRestoredFromBackups` | Restore to a point between backups; getting backups off the node, which is the operator's to arrange |
 | Producers that outrun the cluster are refused, and no node dies of it | `TestOverloadIsRefusedAndSurvived` | Load at production sizes |
 | A node comes back with more waiting for consumers than it has memory, and delivers it (since `v0.6.0-rc.4`) | `TestRestartWithABacklogLargerThanMemory`; `TestRestartInContainersWithABacklogLargerThanTheirMemory`, with a limit of 384 MiB that the kernel enforces and a backlog of 1 GiB | Backlogs beyond a gigabyte; future events under production load. `v0.7.0` adds a separate scheduler payload budget for future events |
@@ -892,7 +911,8 @@ The runtime fixes do not close every product or validation gap:
   format activation have the limits above.
 - Relocation is opt-in and bounded. Unfinished due work, unresolved mutations,
   lagging dead-letter replication and other retention gates can still pin a
-  log. Dead-letter journal/tombstone history is not compacted.
+  log. Dead letters stay until an operator retries or deletes them
+  (`cronos-admin dead-letters`).
 - Up to v0.13.1, distribution has one Linux amd64 image and five non-cgo
   binary targets, and the image has no signed workflow provenance. The release
   workflow now publishes each release to `ghcr.io/jatin711-debug/cronos-db` for

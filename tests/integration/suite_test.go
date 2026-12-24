@@ -54,6 +54,14 @@ func topicName(t *testing.T) string {
 	return fmt.Sprintf("test-%s-%d", t.Name(), time.Now().UnixNano())
 }
 
+// eventsIn returns how many events a delivery carries: one, or a batch.
+func eventsIn(d client.Delivery) int {
+	if d.Event != nil {
+		return 1
+	}
+	return len(d.Batch)
+}
+
 func publishEvent(ctx context.Context, topic string, payload []byte, scheduleDelay time.Duration) (*client.SendResult, error) {
 	producer, err := client.NewProducer(testClient, client.DefaultProducerConfig())
 	if err != nil {

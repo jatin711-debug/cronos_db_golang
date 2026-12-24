@@ -129,6 +129,23 @@ func (mm *MemberlistMembership) Stop() {
 	mm.wg.Wait()
 }
 
+// AnnounceLeaving tells the other nodes that this one is about to stop.
+func (mm *MemberlistMembership) AnnounceLeaving(ctx context.Context) {
+	mm.nodesMu.RLock()
+	list := mm.list
+	mm.nodesMu.RUnlock()
+	if list == nil {
+		return
+	}
+	timeout := leavingSendTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, max(time.Until(deadline), time.Millisecond))
+	}
+	if err := list.Leave(timeout); err != nil {
+		log.Printf("[MEMBERSHIP] Leave error: %v", err)
+	}
+}
+
 // Join is a no-op for memberlist (discovery is automatic via gossip).
 func (mm *MemberlistMembership) Join(node *Node) error {
 	// Memberlist auto-discovers via gossip; manual join not needed.

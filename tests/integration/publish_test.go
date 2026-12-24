@@ -103,8 +103,8 @@ func TestBatchPublish(t *testing.T) {
 loop:
 	for {
 		select {
-		case <-deliveries:
-			received++
+		case d := <-deliveries:
+			received += eventsIn(d)
 			if received >= count {
 				break loop
 			}
@@ -114,7 +114,7 @@ loop:
 	}
 
 	if received != count {
-		t.Fatalf("expected %d deliveries, got %d", count, received)
+		t.Fatalf("expected %d events, got %d", count, received)
 	}
 	t.Logf("Received all %d batch events", received)
 }
@@ -163,16 +163,18 @@ func TestDeduplication(t *testing.T) {
 		})
 	}()
 
+	// The duplicate, had it been stored, would be due when the event is.
 	received := 0
 	timeout := time.After(15 * time.Second)
 loop:
 	for {
 		select {
-		case <-deliveries:
-			received++
+		case d := <-deliveries:
+			received += eventsIn(d)
 			if received > 1 {
 				t.Fatal("received duplicate delivery — dedup failed")
 			}
+			timeout = time.After(3 * time.Second)
 		case <-timeout:
 			break loop
 		}

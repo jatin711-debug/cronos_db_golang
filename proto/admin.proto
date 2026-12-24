@@ -147,6 +147,106 @@ message AdminConsumerGroupLagResponse {
   int64 lag = 5;
 }
 
+message DeleteConsumerGroupRequest {
+  string group_id = 1;
+  // Unset means every partition this node leads; 0 is partition 0.
+  optional int32 partition_id = 2;
+}
+
+message DeleteConsumerGroupResponse {
+  // The partitions the group was deleted on, or had been deleted on before.
+  repeated DeletedGroupPartition partitions = 1;
+}
+
+message DeletedGroupPartition {
+  int32 partition_id = 1;
+  // Replicas that did not confirm the deletion in time. One of them brings the
+  // group back if it is elected before it has heard of it: repeat the request
+  // until this is empty.
+  repeated string unconfirmed_replicas = 2;
+}
+
+// -----------------------------------------------------------------------------
+// Dead letters
+// -----------------------------------------------------------------------------
+
+// A delivery that a consumer group failed as often as it may. It is kept until
+// an operator deletes it, or retries it and a consumer acknowledges it.
+message DeadLetter {
+  string id = 1; // names it in the requests below; the same on every replica
+  int32 partition_id = 2;
+  int64 offset = 3;
+  string message_id = 4;
+  string topic = 5;
+  string consumer_group = 6;
+  string subscriber = 7;
+  int32 attempts = 8;
+  string last_error = 9;
+  int64 failed_at_unix_ms = 10;
+  int64 schedule_ts = 11;
+  int64 payload_bytes = 12;
+  // It was retried and is waiting for a consumer, or for its acknowledgement.
+  bool retrying = 13;
+}
+
+message ListDeadLettersRequest {
+  int32 partition_id = 1;
+  string consumer_group = 2; // empty means every group
+  int32 page_size = 3;       // 0 means 100, and at most 1000
+  string page_token = 4;     // next_page_token of the page before
+}
+
+message ListDeadLettersResponse {
+  repeated DeadLetter dead_letters = 1; // oldest first, without payloads
+  // Empty on the last page. A page can be empty and not the last.
+  string next_page_token = 2;
+}
+
+message GetDeadLetterRequest {
+  int32 partition_id = 1;
+  string id = 2;
+}
+
+message GetDeadLetterResponse {
+  DeadLetter dead_letter = 1;
+  bytes payload = 2;
+  map<string, string> meta = 3;
+}
+
+// SelectDeadLetters names the dead letters of a partition that a request is
+// about: those listed, or all of them, or all of one consumer group.
+message SelectDeadLetters {
+  int32 partition_id = 1;
+  repeated string ids = 2; // at most 1000
+  bool all = 3;            // instead of ids
+  string consumer_group = 4; // with all: only this group's
+}
+
+message RetryDeadLettersRequest {
+  SelectDeadLetters select = 1;
+}
+
+message RetryDeadLettersResponse {
+  // How many of those selected are being retried now. They are handed to their
+  // groups' consumers as those have room. Each stays in the queue until it is
+  // acknowledged, and if it fails again.
+  int32 retrying = 1;
+  // The groups among theirs that have no consumer connected to the partition.
+  // Their dead letters wait for one, for as long as this node leads it.
+  repeated string groups_without_consumers = 2;
+  // There are more than can be retried at a time. Ask again once these are
+  // through.
+  bool more = 3;
+}
+
+message DeleteDeadLettersRequest {
+  SelectDeadLetters select = 1;
+}
+
+message DeleteDeadLettersResponse {
+  int32 deleted = 1;
+}
+
 // -----------------------------------------------------------------------------
 // Retention & compaction
 // -----------------------------------------------------------------------------
@@ -261,6 +361,21 @@ service AdminService {
   // GetConsumerGroupLag returns the committed-vs-high-watermark lag for a
   // single (group, partition).
   rpc GetConsumerGroupLag(AdminConsumerGroupLag) returns (AdminConsumerGroupLagResponse);
+
+  // DeleteConsumerGroup deletes a consumer group and its progress, on the
+  // partitions this node leads and on their replicas. It is refused while the
+  // group has consumers connected. A group of the same name that is created
+  // later starts afresh.
+  rpc DeleteConsumerGroup(DeleteConsumerGroupRequest) returns (DeleteConsumerGroupResponse);
+
+  // ListDeadLetters, GetDeadLetter, RetryDeadLetters and DeleteDeadLetters work
+  // on the dead letters of one partition, on the node that leads it.
+  rpc ListDeadLetters(ListDeadLettersRequest) returns (ListDeadLettersResponse);
+  rpc GetDeadLetter(GetDeadLetterRequest) returns (GetDeadLetterResponse);
+  // RetryDeadLetters has dead letters delivered to their consumer groups again,
+  // and returns when they are queued for that.
+  rpc RetryDeadLetters(RetryDeadLettersRequest) returns (RetryDeadLettersResponse);
+  rpc DeleteDeadLetters(DeleteDeadLettersRequest) returns (DeleteDeadLettersResponse);
 
   // RunRetention runs age/size-based retention once. partition_id 0 means all
   // local partitions.

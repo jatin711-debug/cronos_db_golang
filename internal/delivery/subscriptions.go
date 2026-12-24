@@ -40,6 +40,8 @@ func (d *Dispatcher) SubscribeWithInit(sub *Subscription, initialize func() erro
 		sub.circuitBreaker = NewCircuitBreaker()
 	}
 
+	sub.out = newSender()
+
 	shard.subscriptions[sub.ID] = sub
 
 	d.partitionsMu.Lock()
@@ -49,7 +51,23 @@ func (d *Dispatcher) SubscribeWithInit(sub *Subscription, initialize func() erro
 	return nil
 }
 
-// Unsubscribe removes a subscription and abandons its in-flight deliveries.
+// WithoutConsumers calls fn unless a consumer of group is connected, which it
+// reports instead. None can subscribe until fn returns.
+func (d *Dispatcher) WithoutConsumers(group string, fn func() error) (connected bool, err error) {
+	for _, shard := range d.shards {
+		shard.mu.Lock()
+		defer shard.mu.Unlock()
+		for _, sub := range shard.subscriptions {
+			if sub.ConsumerGroup == group {
+				return true, nil
+			}
+		}
+	}
+	return false, fn()
+}
+
+// Unsubscribe removes a subscription and abandons its in-flight deliveries,
+// those that wait for its stream included.
 func (d *Dispatcher) Unsubscribe(subscriptionID string) error {
 	shard := d.getShard(subscriptionID)
 	shard.mu.Lock()
@@ -61,16 +79,24 @@ func (d *Dispatcher) Unsubscribe(subscriptionID string) error {
 	}
 
 	partitionID := sub.Partition.ID
+	sub.out.close(nil)
 
 	var abandoned OffsetRanges
+	abandon := func(message *DeliveryMessage) {
+		events := deliveryEvents(message)
+		d.releasePending(sub.ConsumerGroup, events)
+		if message.redelivered() {
+			d.redeliver.putBack(message.deadLetter)
+			return
+		}
+		abandoned.AddEvents(events...)
+	}
 	for deliveryID, active := range shard.activeDeliveries {
 		if active.Subscription != nil && active.Subscription.ID == subscriptionID {
 			if err := d.decInFlight(1); err != nil {
 				log.Printf("[DISPATCHER] in-flight underflow: %v", err)
 			}
-			events := deliveryEvents(active.Delivery)
-			d.releasePending(sub.ConsumerGroup, events)
-			abandoned.AddEvents(events...)
+			abandon(active.Delivery)
 			delete(shard.activeDeliveries, deliveryID)
 			shard.expiry.remove(deliveryID)
 		}
@@ -82,9 +108,7 @@ func (d *Dispatcher) Unsubscribe(subscriptionID string) error {
 	waiting := d.retryHeap.Remove(func(active *ActiveDelivery) bool { return active.Subscription == sub })
 	d.retryMu.Unlock()
 	for _, entry := range waiting {
-		events := deliveryEvents(entry.active.Delivery)
-		d.releasePending(sub.ConsumerGroup, events)
-		abandoned.AddEvents(events...)
+		abandon(entry.active.Delivery)
 	}
 	// Unacked work goes back to the group's remaining subscribers.
 	d.RequestRedriveRanges(sub.ConsumerGroup, abandoned.Take())
@@ -184,7 +208,10 @@ func groupSubscriptionsByConsumer(allSubs []*Subscription) map[string][]*Subscri
 	return consumerGroupSubs
 }
 
-func (d *Dispatcher) pickSubscriber(groupSubs []*Subscription, startIdx int) *Subscription {
+// pickSubscriber returns the next subscriber that can take an event of the
+// given size, with a credit and the room for it taken. Without one it returns
+// nil, and whether room was all that was missing.
+func (d *Dispatcher) pickSubscriber(groupSubs []*Subscription, startIdx int, size int64) (picked *Subscription, full bool) {
 	for i := 0; i < len(groupSubs); i++ {
 		idx := (startIdx + i) % len(groupSubs)
 		candidate := groupSubs[idx]
@@ -192,11 +219,16 @@ func (d *Dispatcher) pickSubscriber(groupSubs []*Subscription, startIdx int) *Su
 		if candidate.circuitBreaker != nil && !candidate.circuitBreaker.CanTry() {
 			continue
 		}
-		if d.tryConsumeCredit(candidate) {
-			return candidate
+		if !d.tryConsumeCredit(candidate) {
+			continue
 		}
+		if candidate.out.reserve(size) {
+			return candidate, false
+		}
+		d.releaseCredits(candidate, 1)
+		full = true
 	}
-	return nil
+	return nil, full
 }
 
 // subscribed reports whether sub is still registered.

@@ -72,6 +72,11 @@ func (m *Membership) sendHeartbeat(node *Node, heard bool) {
 		Region:       m.localNode.Region,
 		Timestamp:    time.Now().UnixMilli(),
 	}
+	if m.leaving.Load() {
+		// Checked after the time was taken: AnnounceLeaving takes its own once
+		// this is set, so a heartbeat that is still sent carries an older one.
+		return
+	}
 
 	// Use gossip address if available, otherwise fall back to gRPC address
 	targetAddr := node.GossipAddr
@@ -221,7 +226,7 @@ func (m *Membership) detectFailures() {
 			m.nodes[id] = updated
 			m.state.Nodes[id] = updated
 			m.emitEvent(EventTypeFailed, updated)
-		} else if node.State == NodeStateSuspect && now.Sub(node.UpdatedAt) > deadAfter {
+		} else if (node.State == NodeStateSuspect || node.State == NodeStateLeft) && now.Sub(node.UpdatedAt) > deadAfter {
 			log.Printf("[MEMBERSHIP] Node %s marked dead", id)
 			updated := node.clone()
 			updated.State = NodeStateDead

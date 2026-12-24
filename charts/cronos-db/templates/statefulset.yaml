@@ -13,10 +13,11 @@ spec:
       {{- include "cronos-db.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
       annotations:
+        checksum/config: {{ include "cronos-db.configChecksum" . }}
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
       labels:
         {{- include "cronos-db.selectorLabels" . | nindent 8 }}
     spec:

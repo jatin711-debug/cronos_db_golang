@@ -2,6 +2,7 @@ package partition
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/jatin711-debug/cronos_db_golang/internal/config"
 	"github.com/jatin711-debug/cronos_db_golang/internal/consumer"
@@ -19,8 +20,10 @@ import (
 	"time"
 )
 
-// createPartitionLocked creates a new partition (assumes lock is held)
-func (pm *PartitionManager) createPartitionLocked(partitionID int32, topic string) (createErr error) {
+// createPartition opens a partition that this node does not have open, and
+// leaves it in work.partition. The caller has marked it (see settling) and does
+// not hold pm.mu.
+func (pm *PartitionManager) createPartition(work *settling, partitionID int32, topic string) (createErr error) {
 	termMarker := filepath.Join(pm.config.DataDir, "partitions", fmt.Sprint(partitionID), logcontrol.TermStartMarker)
 	termMode := false
 	if data, err := os.ReadFile(termMarker); err == nil {
@@ -52,17 +55,15 @@ func (pm *PartitionManager) createPartitionLocked(partitionID int32, topic strin
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	// Its previous instance still holds the files until it has finished closing.
-	if pm.releasing[partitionID] {
-		return fmt.Errorf("partition %d is being released; retry", partitionID)
-	}
-	// Check if partition already exists
-	if _, exists := pm.partitions[partitionID]; exists {
-		return fmt.Errorf("partition %d already exists", partitionID)
-	}
-
 	// Create data directory
 	dataDir := fmt.Sprintf("%s/partitions/%d", pm.config.DataDir, partitionID)
+
+	// A crash while a snapshot was sent to another node leaves what was sent.
+	// None is being sent now: that holds the partition's stores open, and the
+	// partition is not opened again before they are closed.
+	if err := os.RemoveAll(filepath.Join(dataDir, storage.ServedSnapshotDir)); err != nil {
+		log.Printf("[PARTITION] Partition %d: could not remove what an earlier snapshot transfer left: %v", partitionID, err)
+	}
 
 	// Create WAL
 	segmentSize := pm.config.SegmentSizeBytes
@@ -176,7 +177,7 @@ func (pm *PartitionManager) createPartitionLocked(partitionID int32, topic strin
 	if cipher != nil {
 		dlqCipher = cipher
 	}
-	dlq, err := delivery.NewEncryptedDeadLetterQueue(dataDir, 0, dlqCipher) // 0 → default max entries
+	dlq, err := delivery.NewEncryptedDeadLetterQueue(dataDir, dlqCipher)
 	if err != nil {
 		return fmt.Errorf("create dead-letter queue: %w", err)
 	}
@@ -300,7 +301,9 @@ func (pm *PartitionManager) createPartitionLocked(partitionID int32, topic strin
 		generation := partition.Epoch()
 		if last := wal.GetLastOffset(); last >= wal.GetFirstOffset() {
 			term, termErr := wal.GetTermForOffset(last)
-			if termErr != nil {
+			// The last entry can have been pruned before lifecycle records were
+			// switched on, while one before it was kept.
+			if termErr != nil && !errors.Is(termErr, storage.ErrEventNotInLog) {
 				return termErr
 			}
 			generation = max(generation, term)
@@ -318,7 +321,7 @@ func (pm *PartitionManager) createPartitionLocked(partitionID int32, topic strin
 			return err
 		}
 	}
-	pm.partitions[partitionID] = partition
+	work.partition = partition
 
 	// Set up rate limiter for this partition if configured
 	if pm.backpressureMgr != nil && pm.config.MaxIngestRatePerPartition > 0 && pm.config.IngestRateBurstSize > 0 {
@@ -331,10 +334,11 @@ func (pm *PartitionManager) createPartitionLocked(partitionID int32, topic strin
 // CreatePartition creates a new local partition with WAL, scheduler, and
 // delivery components. The partition is not started until StartPartition.
 func (pm *PartitionManager) CreatePartition(partitionID int32, topic string) error {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-
-	return pm.createPartitionLocked(partitionID, topic)
+	_, opened, err := pm.openPartition(partitionID, topic, false)
+	if err == nil && !opened {
+		return fmt.Errorf("partition %d already exists", partitionID)
+	}
+	return err
 }
 
 // GetOrCreateInternalPartition gets or auto-creates and starts an internal partition by ID.
@@ -342,47 +346,17 @@ func (pm *PartitionManager) CreatePartition(partitionID int32, topic string) err
 // background workers (scheduler, delivery, compaction, dedup pruning) are started.
 // This method is safe for concurrent use.
 func (pm *PartitionManager) GetOrCreateInternalPartition(partitionID int32, topic string) (*Partition, error) {
-	// Fast path: read lock for existing partition lookups.
-	pm.mu.RLock()
-	if partition, exists := pm.partitions[partitionID]; exists {
-		pm.mu.RUnlock()
-		return partition, partition.GetReplayError()
+	partition, _, err := pm.openPartition(partitionID, topic, true)
+	if err != nil {
+		return nil, err
 	}
-	pm.mu.RUnlock()
-
-	// Slow path: partition missing, escalate to write lock.
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-
-	// Double-checked locking
-	if partition, exists := pm.partitions[partitionID]; exists {
-		return partition, partition.GetReplayError()
-	}
-
-	// Auto-create
-	if err := pm.createPartitionLocked(partitionID, topic); err != nil {
-		return nil, fmt.Errorf("auto-create partition: %w", err)
-	}
-
-	// Start the newly created partition synchronously
-	partition := pm.partitions[partitionID]
-	if err := pm.startPartitionInternal(partition); err != nil {
-		return nil, fmt.Errorf("start partition %d: %w", partitionID, err)
-	}
-
-	return partition, nil
+	return partition, partition.GetReplayError()
 }
 
 // GetOrCreatePartition ensures a local partition exists (creating it if needed)
 // for replication sync. The partition is not automatically started.
 func (pm *PartitionManager) GetOrCreatePartition(partitionID int32) error {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-
-	if _, exists := pm.partitions[partitionID]; exists {
-		return nil
-	}
-
 	// Auto-create partition for sync (topic will be set later)
-	return pm.createPartitionLocked(partitionID, fmt.Sprintf("partition-%d", partitionID))
+	_, _, err := pm.openPartition(partitionID, fmt.Sprintf("partition-%d", partitionID), false)
+	return err
 }

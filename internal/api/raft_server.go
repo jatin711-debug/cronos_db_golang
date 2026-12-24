@@ -51,10 +51,10 @@ func NewRaftServiceHandler(clusterManager *cluster.Manager, localNodeID string) 
 	return &RaftServiceHandler{clusterManager: clusterManager, localNodeID: localNodeID}
 }
 
-// Join adds a node to the Raft cluster. Only leader can process this request.
+// Join makes a node a Raft voter. Only the Raft leader does, and only a node
+// it would make one on its own: a member that is alive and advertises what the
+// cluster requires of its voters (see cluster.Manager.AdmitVoter).
 func (h *RaftServiceHandler) Join(ctx context.Context, req *types.RaftJoinRequest) (*types.RaftJoinResponse, error) {
-	_ = ctx
-
 	if req == nil || req.GetNodeId() == "" || req.GetAddress() == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_id and address are required")
 	}
@@ -72,7 +72,7 @@ func (h *RaftServiceHandler) Join(ctx context.Context, req *types.RaftJoinReques
 		}, nil
 	}
 
-	if err := raftNode.Join(req.GetNodeId(), req.GetAddress()); err != nil {
+	if err := h.clusterManager.AdmitVoter(ctx, req.GetNodeId(), req.GetAddress()); err != nil {
 		return &types.RaftJoinResponse{
 			Success: false,
 			Error:   err.Error(),

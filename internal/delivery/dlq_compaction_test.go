@@ -11,9 +11,9 @@ import (
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 )
 
-func openCompactionQueue(t *testing.T, dir string, capacity int) *DeadLetterQueue {
+func openCompactionQueue(t *testing.T, dir string) *DeadLetterQueue {
 	t.Helper()
-	q, err := NewDeadLetterQueue(dir, capacity)
+	q, err := NewDeadLetterQueue(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,14 +29,14 @@ func addCompactionEntry(t *testing.T, q *DeadLetterQueue, id string) {
 }
 
 func TestDLQCompactionWaitsForNewRemoval(t *testing.T) {
-	q := openCompactionQueue(t, t.TempDir(), 2)
+	q := openCompactionQueue(t, t.TempDir())
 	addCompactionEntry(t, q, "a")
 	addCompactionEntry(t, q, "b")
 	if err := q.Remove("a"); err != nil {
 		t.Fatal(err)
 	}
 	acknowledged := q.Version()
-	if _, err := q.Retry("b"); err != nil {
+	if err := q.Remove("b"); err != nil {
 		t.Fatal(err)
 	}
 	if err := q.CompactIfCurrent(acknowledged); err != nil {
@@ -57,7 +57,7 @@ func TestDLQCompactionWaitsForNewRemoval(t *testing.T) {
 
 func TestDLQCompactionFailureKeepsCurrentWriter(t *testing.T) {
 	dir := t.TempDir()
-	q := openCompactionQueue(t, dir, 5)
+	q := openCompactionQueue(t, dir)
 	addCompactionEntry(t, q, "removed")
 	if err := q.Remove("removed"); err != nil {
 		t.Fatal(err)
@@ -82,7 +82,7 @@ func TestDLQCompactionFailureKeepsCurrentWriter(t *testing.T) {
 	if err := q.Close(); err != nil {
 		t.Fatal(err)
 	}
-	q = openCompactionQueue(t, dir, 5)
+	q = openCompactionQueue(t, dir)
 	if got := q.Get(); len(got) != 1 || got[0].DeliveryID != "later" {
 		t.Fatalf("wrong entries after retry and restart: %v", got)
 	}
@@ -92,7 +92,7 @@ func TestDLQCompactionRejectsBrokenSnapshotBoundary(t *testing.T) {
 	for _, change := range []string{"version", "checksum", "size", "sequence"} {
 		t.Run(change, func(t *testing.T) {
 			dir := t.TempDir()
-			q := openCompactionQueue(t, dir, 5)
+			q := openCompactionQueue(t, dir)
 			addCompactionEntry(t, q, "old")
 			if err := q.Close(); err != nil {
 				t.Fatal(err)
@@ -112,7 +112,7 @@ func TestDLQCompactionRejectsBrokenSnapshotBoundary(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "dlq", "00000000000000000001.dlq"), header, 0600); err != nil {
 				t.Fatal(err)
 			}
-			if reopened, err := NewDeadLetterQueue(dir, 5); err == nil {
+			if reopened, err := NewDeadLetterQueue(dir); err == nil {
 				_ = reopened.Close()
 				t.Fatal("opened superseded records behind an invalid snapshot marker")
 			}
@@ -120,14 +120,14 @@ func TestDLQCompactionRejectsBrokenSnapshotBoundary(t *testing.T) {
 	}
 }
 
-func TestDLQCompactionIgnoresCacheEvictionAndRotation(t *testing.T) {
+func TestDLQCompactionIgnoresRotation(t *testing.T) {
 	dir := t.TempDir()
-	q := openCompactionQueue(t, dir, 2)
+	q := openCompactionQueue(t, dir)
 	for _, id := range []string{"a", "b", "c"} {
 		addCompactionEntry(t, q, id)
 	}
 	if q.NeedsCompaction() {
-		t.Error("evicting a live record from memory shouldn't cause a rewrite")
+		t.Error("entries that were not removed shouldn't cause a rewrite")
 	}
 	if err := q.Remove("b"); err != nil {
 		t.Fatal(err)
@@ -147,7 +147,7 @@ func TestDLQCompactionIgnoresCacheEvictionAndRotation(t *testing.T) {
 	if err := q.Close(); err != nil {
 		t.Fatal(err)
 	}
-	q = openCompactionQueue(t, dir, 2)
+	q = openCompactionQueue(t, dir)
 	if q.NeedsCompaction() {
 		t.Error("reopening a clean journal shouldn't cause a rewrite")
 	}
@@ -161,7 +161,7 @@ func TestDLQCompactionIgnoresCacheEvictionAndRotation(t *testing.T) {
 // delivery survived, while the segment containing its tombstone did not.
 func TestDLQCompactionSupersedesOldSegmentsEverywhere(t *testing.T) {
 	dir := t.TempDir()
-	q := openCompactionQueue(t, dir, 20)
+	q := openCompactionQueue(t, dir)
 	addCompactionEntry(t, q, "removed")
 	old := q.writer.activeFile.Name()
 	if err := q.writer.rotate(); err != nil {
@@ -203,7 +203,7 @@ func TestDLQCompactionSupersedesOldSegmentsEverywhere(t *testing.T) {
 			t.Errorf("export included obsolete records: %v err=%v", page, err)
 		}
 	}
-	q = openCompactionQueue(t, dir, 20)
+	q = openCompactionQueue(t, dir)
 	check(q)
 	backup := t.TempDir()
 	if err := q.Checkpoint(filepath.Join(backup, "dlq")); err != nil {
@@ -212,7 +212,7 @@ func TestDLQCompactionSupersedesOldSegmentsEverywhere(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(backup, "dlq", filepath.Base(old))); !os.IsNotExist(err) {
 		t.Errorf("checkpoint copied an obsolete segment: %v", err)
 	}
-	check(openCompactionQueue(t, backup, 20))
+	check(openCompactionQueue(t, backup))
 	if err := q.Remove("later"); err != nil {
 		t.Fatal(err)
 	}
@@ -222,14 +222,14 @@ func TestDLQCompactionSupersedesOldSegmentsEverywhere(t *testing.T) {
 	if err := q.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got := openCompactionQueue(t, dir, 20).Get(); len(got) != 1 || got[0].DeliveryID != "kept" {
+	if got := openCompactionQueue(t, dir).Get(); len(got) != 1 || got[0].DeliveryID != "kept" {
 		t.Fatalf("subsequent compaction resurrected obsolete records: %+v", got)
 	}
 }
 
 func TestDLQCompactionPreservesDamagedJournal(t *testing.T) {
 	dir := t.TempDir()
-	q := openCompactionQueue(t, dir, 20)
+	q := openCompactionQueue(t, dir)
 	addCompactionEntry(t, q, "damaged")
 	addCompactionEntry(t, q, "removed")
 	if err := q.Remove("removed"); err != nil {
@@ -247,7 +247,7 @@ func TestDLQCompactionPreservesDamagedJournal(t *testing.T) {
 	if err := os.WriteFile(name, original, 0600); err != nil {
 		t.Fatal(err)
 	}
-	q = openCompactionQueue(t, dir, 20)
+	q = openCompactionQueue(t, dir)
 	if q.NeedsCompaction() {
 		t.Error("damaged journal should not schedule automatic compaction")
 	}
@@ -268,7 +268,7 @@ func TestDeadLetterQueue_CompactReclaimsTombstonesAndBoundsTrackingMaps(t *testi
 		t.Fatalf("NewSegmentCipher: %v", err)
 	}
 
-	dlq, err := NewEncryptedDeadLetterQueue(dir, 100, cipher)
+	dlq, err := NewEncryptedDeadLetterQueue(dir, cipher)
 	if err != nil {
 		t.Fatalf("NewEncryptedDeadLetterQueue: %v", err)
 	}
@@ -302,13 +302,12 @@ func TestDeadLetterQueue_CompactReclaimsTombstonesAndBoundsTrackingMaps(t *testi
 	}
 
 	dlq.mu.RLock()
-	seenCount := len(dlq.seen)
 	removedCount := len(dlq.removed)
-	liveCount := len(dlq.entries)
+	liveCount := len(dlq.live)
 	dlq.mu.RUnlock()
 
-	if liveCount != 3 || seenCount != 3 || removedCount != 0 {
-		t.Fatalf("after Compact: live=%d seen=%d removed=%d, want 3, 3, 0", liveCount, seenCount, removedCount)
+	if liveCount != 3 || removedCount != 0 {
+		t.Fatalf("after Compact: live=%d removed=%d, want 3, 0", liveCount, removedCount)
 	}
 	if dlq.NeedsCompaction() {
 		t.Fatal("expected NeedsCompaction=false right after Compact")
@@ -319,7 +318,7 @@ func TestDeadLetterQueue_CompactReclaimsTombstonesAndBoundsTrackingMaps(t *testi
 	}
 
 	// Reopen and verify only the 3 surviving entries remain on disk.
-	reopened, err := NewEncryptedDeadLetterQueue(dir, 100, cipher)
+	reopened, err := NewEncryptedDeadLetterQueue(dir, cipher)
 	if err != nil {
 		t.Fatalf("reopen NewEncryptedDeadLetterQueue: %v", err)
 	}

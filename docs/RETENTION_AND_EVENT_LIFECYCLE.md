@@ -50,7 +50,21 @@ terminal. An unresolved mutation cannot release a prefix, report success,
 reach public replay, or cause repeated evacuation of a pinned segment.
 
 The delivery gate excludes a mutation through durable local append and index
-update. In a cluster, the append lock preserves WAL order while replication
+update. It is held while an event is looked at, not while it is written to its
+consumer, which takes as long as the consumer does. No delivery starts after a
+cancellation was acknowledged all the same:
+
+- Only an event that is not due can be changed, and only a due one is
+  dispatched. An event that waits for its consumer is looked at once more under
+  the gate when its turn comes.
+- An event on its way to a consumer is refused with `FailedPrecondition`, also
+  when the clock has been set back to before it was due.
+- Replay sends events that are not due. A mutation waits for a replay that is
+  sending that very event, for 5 s at most and with no lock held, and then
+  answers `Unavailable` with nothing changed.
+
+A consumer or replay reader that stops reading therefore holds up mutations of
+the one event it is being sent, and no publish, delivery or compaction. In a cluster, the append lock preserves WAL order while replication
 runs. Success requires durable acknowledgement by the configured replicas.
 Timeout after append has an unknown outcome: the record is held until catch-up
 proves its acceptance or another leader's suffix replaces it. A later retry
@@ -115,8 +129,14 @@ budget. It does not bypass disk admission, unresolved mutations, unfinished due
 work, change-feed progress or durable dead-letter replication. The active
 segment is not evacuated.
 
-A replicated evacuation uses the append lock and replicates its durable
-replacement in WAL order. It cannot prune the predecessor until quorum
+A pass reads whole segments, and publishes, mutations and deliveries go on
+meanwhile. They wait only while a segment is removed or an event is moved. The
+leadership, the accepted boundary and dead-letter replication are checked again
+then; a pass ends, with an error, when the leadership of the partition has
+changed since it began.
+
+A replicated evacuation takes the append lock for each event it moves, as a
+mutation does, and replicates its durable replacement in WAL order. It cannot prune the predecessor until quorum
 acceptance. An interrupted pass stages at most the budget it was given;
 catch-up resolves that state, and a later pass does not duplicate the copy.
 The leader advertises the new log start only after proving retention safe.

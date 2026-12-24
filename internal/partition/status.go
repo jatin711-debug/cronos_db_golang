@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"sort"
-
-	"github.com/jatin711-debug/cronos_db_golang/internal/replication"
 )
 
 // GetStats returns aggregate partition manager statistics.
@@ -133,7 +131,7 @@ func (pm *PartitionManager) LeaderReports() []LeaderReport {
 // RemoteLeaderReports asks the node at addr for the LeaderReport of every
 // partition it leads. It returns the node ID the reports came with.
 func (pm *PartitionManager) RemoteLeaderReports(ctx context.Context, addr string) (string, []LeaderReport, error) {
-	resp, err := replication.QueryLeaderReport(ctx, addr, pm.replicationTLSConfig())
+	resp, err := pm.peers.LeaderReport(ctx, addr, pm.replicationTLSConfig())
 	if err != nil {
 		return "", nil, err
 	}

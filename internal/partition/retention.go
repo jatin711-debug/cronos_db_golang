@@ -106,18 +106,27 @@ func (p *Partition) retryFollowerDLQCleanup() {
 	}
 }
 
+// pruneLog removes the segments nothing needs any more.
+//
+// It reads the segments that may go from beginning to end, which takes long,
+// and holds none of the partition's locks but pruneMu for it. It used to hold
+// ReplicateMu, which every publish to a replicated partition takes, and
+// lifecycleMu, which every delivery in lifecycle mode takes.
+//
+// What it has seen of an event stays true while it reads on. An event that was
+// finished, due, or replaced stays that, and what was accepted stays in the
+// log, as long as this node leads without a break: another leader can cut the
+// log and write other events at the same offsets. (For a group created during
+// a pass, see GroupManager.WithRetentionCheck.) So before a segment goes, the
+// locks are taken, and the leadership is checked again together with what is
+// not a matter of single events.
+//
+// pruneMu comes before the partition's other locks.
 func (p *Partition) pruneLog(ctx context.Context, opts storage.PruneOptions) (int, error) {
-	// A replicated evacuation appends in the same order as publishes and
-	// mutations. Take the append lock before the retention and delivery gates.
-	if p.Replicated() {
-		p.ReplicateMu.Lock()
-		defer p.ReplicateMu.Unlock()
-	}
 	p.pruneMu.Lock()
 	defer p.pruneMu.Unlock()
+	epoch := p.Epoch()
 	if p.eventIndex() != nil {
-		p.lifecycleMu.Lock()
-		defer p.lifecycleMu.Unlock()
 		if err := p.Wal.Failure(); err != nil {
 			return 0, err
 		}
@@ -136,13 +145,21 @@ func (p *Partition) pruneLog(ctx context.Context, opts storage.PruneOptions) (in
 	exported, feeding := p.ChangeFeedPosition()
 	// Nothing above the accepted watermark goes: a replicated entry is only
 	// known to be the partition's once it is on enough replicas.
-	accepted := p.AcceptedThrough()
-	terminal := func(event *types.Event) bool { return p.terminalEvent(event, accepted) }
+	accepted := p.acceptedAndIndexed()
+	terminal := func(event *types.Event) bool {
+		if p.eventIndex() == nil {
+			return p.terminalEvent(event, accepted)
+		}
+		p.lifecycleMu.RLock()
+		defer p.lifecycleMu.RUnlock()
+		return p.mayPrune(epoch) == nil && p.terminalEvent(event, accepted)
+	}
 	if p.eventIndex() != nil || p.TermStartEnabled() {
 		opts.Terminal = terminal
 	}
 	var blocker *types.Event
 	var blockerReason string
+	var ended error // set once this node may not judge the log any more
 	now := time.Now().UnixMilli()
 	defer func() {
 		if blocker == nil {
@@ -157,22 +174,24 @@ func (p *Partition) pruneLog(ctx context.Context, opts storage.PruneOptions) (in
 	}()
 
 	deleted, err := p.ConsumerGroup.WithRetentionCheck(func(eligible func(*types.Event) bool) (int, error) {
-		if err := p.evacuateFuture(ctx, opts, eligible); err != nil {
+		if err := p.evacuateFuture(ctx, opts, epoch, eligible); err != nil {
 			return 0, err
 		}
 		// A successful standalone evacuation fsynced its new copies. Capture
 		// their acceptance before proving that the original segment may go.
 		if p.eventIndex() != nil {
-			accepted = p.AcceptedThrough()
+			accepted = p.acceptedAndIndexed()
 		}
 		check := func(event *types.Event) bool {
 			// Index lookup can fail the WAL. Observe that failure in this
 			// very predicate, before an otherwise-completed segment is removed.
 			isTerminal := terminal(event)
 			reason := ""
-			switch {
+			switch ended = p.mayPrune(epoch); {
 			case p.Wal.Failure() != nil:
 				reason = "log_failure"
+			case ended != nil:
+				return false
 			case p.expectedFollowers > 0 && !p.deadLettersSafeToPrune():
 				reason = "dead_letter_replication"
 			case (p.replicated || p.eventIndex() != nil) && event.Offset > accepted:
@@ -196,10 +215,27 @@ func (p *Partition) pruneLog(ctx context.Context, opts storage.PruneOptions) (in
 			// this, a log that cannot be pruned yet is read up to that entry
 			// again on every attempt.
 			if waiting, err := p.Wal.ReadEvent(p.pruneWaitsAt); err == nil && !check(waiting) {
-				return 0, nil
+				return 0, ended
 			}
 		}
 		p.pruneWaitsAt = -1
+		opts.Commit = func(last int64, remove func() (bool, error)) (bool, error) {
+			defer p.lockForPruning()()
+			if err := p.mayPrune(epoch); err != nil {
+				return false, err
+			}
+			if (p.replicated || p.eventIndex() != nil) && last > p.AcceptedThrough() {
+				return false, nil
+			}
+			if p.expectedFollowers > 0 && !p.deadLettersSafeToPrune() {
+				return false, nil
+			}
+			removed, err := remove()
+			if removed && err == nil {
+				err = p.noteLogStart()
+			}
+			return removed, err
+		}
 		return p.Wal.Prune(ctx, opts, func(event *types.Event) bool {
 			if check(event) {
 				return true
@@ -208,24 +244,74 @@ func (p *Partition) pruneLog(ctx context.Context, opts storage.PruneOptions) (in
 			return false
 		})
 	})
+	if err == nil {
+		err = ended
+	}
 	if deleted > 0 {
-		if p.eventIndex() != nil {
-			if cleanupErr := p.eventIndex().DropBefore(p.Wal.GetFirstOffset()); cleanupErr != nil {
-				p.Wal.Fail(cleanupErr)
-				if err == nil {
-					err = cleanupErr
-				}
-			}
-		}
 		metrics.AddSegmentsRemoved(p.ID, deleted)
-		if startErr := p.ConsumerGroup.SetLogStart(p.ID, p.Wal.GetFirstOffset()); startErr != nil && err == nil {
-			err = startErr
-		}
 	}
 	if err == nil {
 		err = p.Wal.Failure()
 	}
 	return deleted, err
+}
+
+// lockForPruning keeps publishes, mutations, deliveries and requests of another
+// leader out while a segment is removed. The caller calls the function it
+// returns when it is done.
+func (p *Partition) lockForPruning() (unlock func()) {
+	replicated := p.Replicated()
+	if replicated {
+		p.ReplicateMu.Lock()
+	}
+	gated := p.eventIndex() != nil
+	if gated {
+		p.lifecycleMu.Lock()
+	}
+	return func() {
+		if gated {
+			p.lifecycleMu.Unlock()
+		}
+		if replicated {
+			p.ReplicateMu.Unlock()
+		}
+	}
+}
+
+// mayPrune returns why a pass that began at epoch has to end, or nil. Holding
+// ReplicateMu, or lifecycleMu at least for reading in lifecycle mode, the
+// answer nil means that no other leader has touched the log or its index since
+// the pass began: a node stops leading before it takes what another one sends.
+func (p *Partition) mayPrune(epoch int64) error {
+	if err := p.Wal.Failure(); err != nil {
+		return err
+	}
+	if p.replicated && (!p.IsLeader() || p.Epoch() != epoch) {
+		return fmt.Errorf("the leadership of partition %d changed while its log was being pruned", p.ID)
+	}
+	return nil
+}
+
+// acceptedAndIndexed is AcceptedThrough at a moment when no mutation is between
+// its append and its entry in the lifecycle index.
+func (p *Partition) acceptedAndIndexed() int64 {
+	if p.eventIndex() != nil {
+		p.lifecycleMu.RLock()
+		defer p.lifecycleMu.RUnlock()
+	}
+	return p.AcceptedThrough()
+}
+
+// noteLogStart makes the lifecycle index and the consumer groups forget what
+// was before the start of the log. The caller holds what lockForPruning takes.
+func (p *Partition) noteLogStart() error {
+	start := p.Wal.GetFirstOffset()
+	if index := p.eventIndex(); index != nil {
+		if err := index.DropBefore(start); err != nil {
+			return p.Wal.Fail(err)
+		}
+	}
+	return p.ConsumerGroup.SetLogStart(p.ID, start)
 }
 
 // closedBytesFrom returns the size of the closed log segments from the one

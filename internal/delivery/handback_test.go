@@ -37,7 +37,7 @@ func quickRetryConfig(retryAfter time.Duration) *Config {
 // returns what it would have recorded as finished.
 func deadLetters(t *testing.T, d *Dispatcher) *atomic.Int32 {
 	t.Helper()
-	dlq, err := NewDeadLetterQueue(t.TempDir(), 0)
+	dlq, err := NewDeadLetterQueue(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,6 +81,7 @@ func TestDispatcher_UnacknowledgedDeliveryOfAConsumerThatLeftGoesBackToTheGroup(
 	if err := d.DispatchBatch(events); err != nil {
 		t.Fatal(err)
 	}
+	settle(t, d)
 	if gone.SendCount() != 1 {
 		t.Fatalf("the event was sent %d times, want 1", gone.SendCount())
 	}
@@ -139,6 +140,7 @@ func TestDispatcher_DeliveryThatCannotBeSentAgainGoesBackToTheGroup(t *testing.T
 	if err := d.DispatchBatch(testEvents(7, 7)); err != nil {
 		t.Fatal(err)
 	}
+	settle(t, d)
 	cursor.Take()
 	stream.broken.Store(true)
 

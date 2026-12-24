@@ -105,10 +105,13 @@ func (m *Manager) committed(partitionID int32) (PartitionInfo, bool) {
 }
 
 // IsPartitionWritable reports whether this node may accept publishes for a
-// partition right now: it is the committed leader, no handoff is under way,
-// and it counts enough of the partition's replicas as alive for a publish to
-// be acknowledged.
+// partition right now: it is the committed leader, no handoff is under way, it
+// is not being stopped, and it counts enough of the partition's replicas as
+// alive for a publish to be acknowledged.
 func (m *Manager) IsPartitionWritable(partitionID int32) bool {
+	if m.steppingDown.Load() {
+		return false
+	}
 	if info, ok := m.committed(partitionID); ok {
 		if !m.metadataCurrent() {
 			return false
@@ -216,6 +219,9 @@ func (m *Manager) LeadershipReady() (bool, string) {
 	m.mu.RUnlock()
 	if rt == nil || !m.leadershipIsCommitted() {
 		return true, "leadership follows the hash ring"
+	}
+	if m.steppingDown.Load() {
+		return false, "this node is being stopped"
 	}
 	if !m.metadataCurrent() {
 		return false, "this node's copy of the cluster metadata is still catching up"

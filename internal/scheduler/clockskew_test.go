@@ -72,3 +72,57 @@ func TestScheduler_RecoverNoClockSkew(t *testing.T) {
 		t.Fatalf("future timer fired immediately after recovery (clock skew): %d ready", len(ready))
 	}
 }
+
+// A node that started with its clock ahead checkpoints an origin that has not
+// come yet once the clock is right again. The wheel stood still until then,
+// across restarts too: events came due and were not delivered.
+func TestScheduler_RecoverFromACheckpointOfAClockThatWasAhead(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "timer_state.json")
+	data, err := json.Marshal(SchedulerCheckpoint{CurrentTick: 40, NextTickMs: 10, WheelSize: 60, StartTimeMs: time.Now().Add(time.Hour).UnixMilli()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	sched, err := NewScheduler(dir, 0, 10, 60, 0, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sched.Start()
+	stopped := false
+	defer func() {
+		if !stopped {
+			sched.Stop()
+		}
+	}()
+	due := time.Now().Add(200 * time.Millisecond).UnixMilli()
+	if err := sched.Schedule(&types.Event{MessageId: "soon", Topic: "t", ScheduleTs: due}); err != nil {
+		t.Fatal(err)
+	}
+	var ready []*types.Event
+	for deadline := time.Now().Add(3 * time.Second); len(ready) == 0 && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		ready = sched.GetReadyEvents()
+	}
+	if len(ready) != 1 {
+		t.Fatal("an event due in 200 ms had not come due after 3 s")
+	}
+	if now := time.Now().UnixMilli(); now < due {
+		t.Fatalf("the event came due %d ms early", due-now)
+	}
+
+	// The next start does not find the bad origin again.
+	stopped = true
+	sched.Stop()
+	if data, err = os.ReadFile(path); err != nil {
+		t.Fatal(err)
+	}
+	var written SchedulerCheckpoint
+	if err := json.Unmarshal(data, &written); err != nil {
+		t.Fatal(err)
+	}
+	if written.StartTimeMs > time.Now().UnixMilli() {
+		t.Fatal("the origin in the future was written back")
+	}
+}

@@ -21,8 +21,10 @@ Import `github.com/jatin711-debug/cronos_db_golang/pkg/client`. The
 [README publisher example](../README.md#go-client) is a complete program that
 dials a local node and schedules a JSON event ten seconds in the future.
 
-`client.DefaultConfig` accepts one or more bootstrap addresses. The client
-uses partition metadata to find leaders. Updated servers advertise client
+`client.DefaultConfig` accepts one or more bootstrap addresses. `Dial` connects
+to all of them at once and succeeds as soon as one node has answered, so list
+several: any of them may be down. The client keeps trying to reach the others
+until it is closed. It uses partition metadata to find leaders. Updated servers advertise client
 addresses through `--advertise-grpc-addr`; explicit `NodeIDToAddress` mappings
 take precedence. Advertised addresses must be reachable from the client.
 
@@ -92,7 +94,7 @@ an acknowledgement; a handler error marks processing as failed. Acknowledgements
 are batched asynchronously by default. Delivery is at least once, so handlers
 should tolerate duplicates and partial processing of a batch.
 
-For manual control, use `AckModeManual` and `Delivery.AckSuccess` or
+For manual control, set `AckMode` to `AckModeManual` and use `Delivery.AckSuccess` or
 `Delivery.AckFailure` to queue acknowledgements explicitly. With
 `CommitStrategySync` these calls return the server's answer: `nil` once it has
 recorded the acknowledgement, an error when it refused it, the stream ended
@@ -114,6 +116,14 @@ A subscription the server refuses, such as a consumer group name or
 already holds `--max-consumer-groups` groups, is retried like a lost connection:
 the refusal reaches `OnReconnect`, and `Subscribe` does not return unless
 `MaxReconnectAttempts` is set.
+
+`OnJoin` and `OnAssigned` are called when the server has accepted the
+subscription, before the handler gets its first delivery, and `OnLeave` and
+`OnRevoked` when such a subscription ends. A subscription that is refused, as by
+a node that no longer leads the partition, reaches only `OnReconnect`. A server
+up to v1.0.0-rc.1 says nothing when it accepts a subscription and has nothing to
+deliver. The consumer then takes it as accepted when it is still open after
+250 ms and the node answers another request.
 
 See the SDK reference for checkpoint stores, retries, and flow-control options.
 
@@ -158,13 +168,15 @@ refuses publishes that retrying at once does not cure:
 
 | What happens | `Send` returns | What to do |
 |--------------|----------------|------------|
-| The topic has a JSON schema and the payload does not match it: a missing property the schema lists as `required`, or a wrong type (the message starts with `schema validation failed`). Only `type`, `properties`, `required` and `items` are enforced; since v0.11.0 `required` is | `ErrorKindValidation`, not retried | Fix the payload. Producers that relied on missing required properties being accepted now see this |
+| The topic has a JSON schema and the payload does not match it: a missing property the schema lists as `required`, a wrong type or a value outside an `enum`, for example (the message starts with `schema validation failed`). The server enforces the [core keywords](ADMINISTRATION.md#arguments-and-results) of Draft-07 and Draft 2020-12; up to v0.14 it enforced only `type`, `properties`, `required` and `items` | `ErrorKindValidation`, not retried | Fix the payload. `cronos-admin schema validate` checks one without a server |
 | The message ID was already accepted on this topic within `--dedup-ttl` (`duplicate message_id`) | `ErrorKindValidation`, not retried | The event is already stored; do not publish it again. If the message says an earlier publish with this ID is still in progress, retry later |
+| The answer to a request is lost, `Send` tries again by itself and hears that the message ID is a duplicate | Success, with `SendResult.Offset` `-1` | Nothing: the event is stored. The server does not say where, so `Reference()` is incomplete and the event cannot be canceled or rescheduled with it |
 | The payload is over 4 MiB, the message ID over 128 bytes, or the topic name over 255 bytes | `ErrorKindValidation`, not retried | Shrink it. `MaxPayloadBytes` and `MaxSendMsgSize` default to 16 MiB, but the server's limit is lower |
 | The node is at capacity (`partition N is at capacity`: its memory, ingest-rate or queue limits; or its disk limit), or the caller's publish rate or quota is used up (`tenant quota exceeded`: the `--tenant-limits-file` limit of `max_events_per_second` per JWT subject, enforced per node) | `ErrorKindOverloaded`, at once and not retried | The event was not stored. Send less, or retry later with backoff; a retry with the same message ID is safe |
 | The write or replication failed after the event reached the log | `ErrorKindInternal` with the server's reason | Retry with the same message ID and payload: the server finishes the earlier publish instead of appending the event again |
 | Retries ran out on a leadership/routing refusal | `ErrorKindLeaderChange` | Refresh routing and retry with the same message ID |
-| No node answered and retries ran out | `ErrorKindUnavailable` | Retry with the same message ID |
+| No node could be reached and retries ran out, or the server is still storing the event for an earlier request of the same `Send` | `ErrorKindUnavailable` | Retry with the same message ID |
+| The deadline of the context passed, or a node did not answer within `RequestTimeout` and retries ran out | `ErrorKindTimeout` | The event may be stored. Retry with the same message ID |
 | Authentication or permission failure | `ErrorKindAuth`; the gRPC status is in the wrapped error | Fix the credentials or the authorization policy |
 
 These classifications require the updated SDK. Server response failures now carry
@@ -175,11 +187,14 @@ An internal failure does not prove that an event was never stored.
 `SendBatch` does not return these refusals as errors. It returns a
 `BatchSendResult`: `PublishedCount`, `DuplicateCount` and `ErrorCount`, with the
 first reason for a failed event in `Error`. Duplicates are an answer, not a
-failure, so the SDK does not retry a batch that a node answered. `Results` has an
+failure, so the SDK does not retry a batch that a node answered. An event that is
+a duplicate only because an earlier request of the same `SendBatch` stored it,
+and its answer was lost, counts in `PublishedCount`. `Results` has an
 entry for each message of a group that a node answered, accepted or not, and an
 entry's `Offset` is set only when the whole group was accepted (or, with
 `ReturnReferences`, from the event's reference), so count with the totals.
-`SendAsync` reports the same errors through its future and callback.
+`SendAsync` reports the same errors through its future and callback. Do not call
+`Producer.Close` from a callback: it waits for the callback to return.
 
 A message without an ID gets one derived from its topic, partition key, schedule
 time and payload, so publishing the same message twice gives it the same ID and
@@ -274,8 +289,8 @@ documents every field.
 | `NodeIDToAddress` | empty | Maps node IDs to addresses when nodes do not advertise one (`--advertise-grpc-addr`) |
 | `PartitionCount` | `0` | Partition count to hash keys with while metadata is not yet loaded. `0` waits for the server's count |
 | `ConnectionsPerNode` | `2` | gRPC connections kept per node. Raise it for very high request rates |
-| `DialTimeout` | `5s` | How long connecting to a node may take |
-| `RequestTimeout` | `10s` | Deadline of a call whose context has none |
+| `DialTimeout` | `5s` | How long connecting to a node may take. `Dial` waits this long only when no bootstrap node answers |
+| `RequestTimeout` | `10s` | Deadline of a request to a node when the context has none. With a context that has a deadline, one request may take all the time that is left |
 | `ResolveDNS` | `true` (`DefaultConfig`) | Resolve bootstrap host names |
 | `KeepaliveTime`, `KeepaliveTimeout` | `10s`, `5s` | How fast a node that stops answering is noticed: after about the sum. The server refuses pings more often than every 5 seconds |
 | `MaxRecvMsgSize`, `MaxSendMsgSize` | 16 MiB | Largest message the client receives or sends. Must cover your largest event |
@@ -283,7 +298,7 @@ documents every field.
 | `Metadata.TTL`, `Metadata.RefreshInterval` | `15s`, `5s` | How long partition and leader information is trusted, and how often it is refreshed. The interval must not exceed the TTL |
 | `Security` | plaintext | `Insecure: false` plus `CACertFile`/`ServerName` for TLS; `ClientCertFile` and `ClientKeyFile` for mutual TLS; `BearerToken` or `PerRPCCredentials` when the server runs with `--auth-enabled`. `InsecureSkipVerify` is for development only |
 | `Hooks` | none | Callbacks for metrics: metadata refreshes (`OnMetadataRefresh`) and every request (`OnRequest`). A value that also implements `ErrorHook` receives errors with their `ErrorKind`, including acknowledgements the server refused |
-| `CircuitBreaker` | 5 failures, 10s, 2 recovery successes | Shared by producers of this client, per node. Pauses publishes after consecutive failures; probes after the timeout and closes after `SuccessThreshold` successes. `FailureThreshold: 0` disables it. It does not gate lifecycle or consumer calls |
+| `CircuitBreaker` | 5 failures, 10s, 2 recovery successes | Shared by producers of this client, per node. Pauses publishes after consecutive failures, a node that does not answer within `RequestTimeout` included; probes after the timeout and closes after `SuccessThreshold` successes. `FailureThreshold: 0` disables it. It does not gate lifecycle or consumer calls |
 
 ### Publishing (`client.ProducerConfig`)
 
@@ -293,13 +308,13 @@ documents every field.
 | `DefaultAllowDuplicate` | `false` | Publish even if the message ID was already stored. For tests |
 | `Codec` | JSON | Encodes `Message.Value` when `Payload` is empty |
 | `MaxPayloadBytes` | `MaxSendMsgSize` | Refuse larger payloads before sending them. The server refuses payloads over 4 MiB whatever this is |
-| `RetryPolicy` | 4 attempts, 50ms to 2s backoff | Retries after unreachable nodes and leader changes. A refusal by the server (see [Publish and handle refusals](#publish-and-handle-refusals)) is not retried |
+| `RetryPolicy` | 4 attempts, 50ms to 2s backoff | Retries after unreachable nodes, unanswered requests and leader changes. A refusal by the server (see [Publish and handle refusals](#publish-and-handle-refusals)) is not retried |
 | `MaxInFlight` | `1024` | Concurrent publishes; further calls wait |
 | `AsyncQueueSize`, `AsyncWorkers` | `4096`, `2` | Queue and workers behind `SendAsync` |
 | `BlockOnQueueFull` | `true` | `SendAsync` waits when the queue is full; `false` returns an error instead |
 | `MaxQueuedBytes` | 256 MiB | Payload bytes the async queue may hold |
-| `CircuitBreaker` | reserved | Currently unused; configure `client.Config.CircuitBreaker` instead |
-| `Hedging` | disabled | Also send a slow publish to the next node after `Delay`, to cut tail latency at the cost of extra requests |
+| `CircuitBreaker` | none | Deprecated, without effect; configure `client.Config.CircuitBreaker` instead |
+| `Hedging` | disabled | Also send a publish that is not answered after `Delay` to other nodes. Only a partition's leader takes publishes, so this does not speed up a slow leader. It is for a leader that is frozen or cut off: the publish reaches the node that takes over at once, and not after `RequestTimeout` |
 | `ReturnReferences` | `false` | Make `SendBatch` results carry complete event references, for cancel and reschedule |
 | `Partitioner` | server hash | How a partition key picks a partition. Keep the default unless you also route by partition ID |
 
@@ -312,16 +327,16 @@ documents every field.
 | `StartOffset` | `-1` | Where redelivery of retained, unacknowledged events starts. `-1` continues from the group's progress; a higher offset skips events before it |
 | `MaxBufferSize` | `1024` | How many deliveries may be unacknowledged at once (at most 50000). Higher means more throughput and more events redelivered after a crash |
 | `WorkerConcurrency` | `1` | Handler goroutines per partition stream |
-| `AckMode`, `AutoAck` | auto, `true` | `AckModeAuto` acknowledges when the handler returns; `AckModeManual` needs `Delivery.AckSuccess` or `AckFailure`. `AutoAck` is the older compatibility field; prefer an explicit `AckMode` |
+| `AckMode`, `AutoAck` | auto, `true` | `AckModeAuto` acknowledges when the handler returns; `AckModeManual` needs `Delivery.AckSuccess` or `AckFailure`. `AutoAck` is the older field and counts only while `AckMode` is empty, as in `DefaultConsumerConfig`: `false` means manual. Prefer an explicit `AckMode` |
 | `CommitStrategy` | async | Async batches acknowledgements (`AckBatchSize` 64, every `AckFlushInterval` 50ms); sync sends each one at once and returns the server's answer from `Ack` |
 | `AckQueueSize` | `4096` | Acknowledgements waiting to be sent |
-| `CheckpointStore`, `ResumeCheckpoint` | none, `true` | Optional local store of progress, used as `StartOffset` for a single pinned partition. It holds the group's completion floor as the server reports it: every offset below it is complete. Events are delivered in schedule order, not offset order, so the offset of the last acknowledged delivery is not saved |
+| `CheckpointStore`, `ResumeCheckpoint` | none, `true` | Optional local store of progress, used as `StartOffset` of each partition. It holds the group's completion floor as the server reports it: every offset below it is complete. Events are delivered in schedule order, not offset order, so the offset of the last acknowledged delivery is not saved |
 | `MaxPayloadBytes` | `MaxRecvMsgSize` | Larger deliveries skip the handler and, in auto mode, count as failed |
-| `PreferredCodec` | JSON | Codec for `Delivery.Decode` |
+| `PreferredCodec` | none | Deprecated, without effect; pass the codec to `Delivery.Decode` |
 | `NodeAddress` | empty | Try this node first |
 | `ReconnectBackoff`, `MaxReconnectBackoff`, `ReconnectJitter` | `1s`, `15s`, `0.2` | Delay between reconnect attempts |
 | `MaxReconnectAttempts` | `0` | Give up after this many failed reconnects in a row (`Subscribe` then returns `ErrorKindUnavailable`); `0` never gives up, and a subscription the server refuses is retried the same way |
-| `HeartbeatInterval` and `On*` callbacks | `3s` | Notifications on connect, assignment, reconnect and disconnect |
+| `HeartbeatInterval` and `On*` callbacks | `3s` | Notifications of an accepted subscription, its assignment and its end, of every reconnect, and every `HeartbeatInterval` in between |
 
 ## Replay and routing
 
@@ -329,7 +344,10 @@ documents every field.
   events. `ReplayToLive` combines historical replay with live consumption; its
   handler receives replayed events as deliveries that cannot be acknowledged.
 - `Client.DetectCapabilities` and `RequireCapabilities` check server support.
-- `Client.RouteForPartition` exposes routing for diagnostics.
+  They return an error when no node answers.
+- `Client.RouteForPartitionContext` and `RouteForKeyContext` expose routing for
+  diagnostics. They may have to load the partition metadata first; the variants
+  without a context wait for that for `RequestTimeout` at most.
 
 A replay reads one partition: `PartitionID` is required, and `0` is partition 0.
 It returns only events of the requested topic, and needs subscribe permission on

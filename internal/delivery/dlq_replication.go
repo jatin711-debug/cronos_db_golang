@@ -1,7 +1,6 @@
 package delivery
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 
@@ -12,32 +11,30 @@ import (
 // queue instance; leaders reset follower cursors when they start or reconnect.
 func (d *DeadLetterQueue) Version() uint64 { return d.version.Load() }
 
-// ExportPage walks the durable journal, including live entries evicted from
-// the cache and all tombstones. A page may be empty before done is true.
+// ExportPage walks the durable journal: the entries that were not removed, and
+// all tombstones. A page may be empty before done is true.
 func (d *DeadLetterQueue) ExportPage(cursor types.DeadLetterCursor) ([]*types.DeadLetterRecord, types.DeadLetterCursor, bool, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	records, next, done, err := d.writer.readPage(cursor)
-	if err != nil {
-		return nil, cursor, false, err
-	}
-	out := make([]*types.DeadLetterRecord, 0, len(records))
-	for _, raw := range records {
-		data, err := d.unseal(raw)
+	var out []*types.DeadLetterRecord
+	records, size := 0, 0
+	next, done, err := d.writer.walkFrom(cursor, nil, func(at types.DeadLetterCursor, raw []byte) (bool, error) {
+		records++
+		size += len(raw)
+		e, err := d.decode(raw)
 		if err != nil {
-			return nil, cursor, false, err
-		}
-		var e DLQEntry
-		if err := json.Unmarshal(data, &e); err != nil {
-			return nil, cursor, false, err
+			return false, err
 		}
 		// A replica may already have compacted both records. Replaying the
 		// original payload before a later page with its tombstone would
 		// resurrect it if the transfer stopped between the two pages.
-		if !e.Tombstone && d.isRemoved(&e) {
-			continue
+		if e.Tombstone || d.isLive(e, at) {
+			out = append(out, &types.DeadLetterRecord{Event: e.Event, DeliveryId: e.DeliveryID, Attempts: e.Attempts, LastError: e.LastError, FailedAt: e.FailedAt, Subscriber: e.Subscriber, ConsumerGroup: e.ConsumerGroup, PartitionId: e.PartitionID, Tombstone: e.Tombstone, Removes: e.Removes})
 		}
-		out = append(out, &types.DeadLetterRecord{Event: e.Event, DeliveryId: e.DeliveryID, Attempts: e.Attempts, LastError: e.LastError, FailedAt: e.FailedAt, Subscriber: e.Subscriber, PartitionId: e.PartitionID, Tombstone: e.Tombstone})
+		return size >= 512<<10 || records >= 256, nil
+	})
+	if err != nil {
+		return nil, cursor, false, err
 	}
 	return out, next, done, nil
 }
@@ -47,97 +44,142 @@ func (d *DeadLetterQueue) ExportPage(cursor types.DeadLetterCursor) ([]*types.De
 func (d *DeadLetterQueue) ApplyReplica(partition int32, records []*types.DeadLetterRecord) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	entries := make([]*DLQEntry, 0, len(records))
+	old := false
 	for _, r := range records {
 		if r == nil || r.DeliveryId == "" || (!r.Tombstone && (r.Event == nil || r.PartitionId != partition || r.Event.PartitionId != partition)) {
 			return fmt.Errorf("invalid dead-letter record")
 		}
-		e := &DLQEntry{Event: r.Event, DeliveryID: r.DeliveryId, Attempts: r.Attempts, LastError: r.LastError, FailedAt: r.FailedAt, Subscriber: r.Subscriber, PartitionID: r.PartitionId, Tombstone: r.Tombstone}
-		if err := d.appendEntry(e); err != nil {
+		entries = append(entries, &DLQEntry{Event: r.Event, DeliveryID: r.DeliveryId, Attempts: r.Attempts, LastError: r.LastError, FailedAt: r.FailedAt, Subscriber: r.Subscriber, ConsumerGroup: r.ConsumerGroup, PartitionID: r.PartitionId, Tombstone: r.Tombstone, Removes: r.Removes})
+		old = old || r.Tombstone && r.Removes == 0
+	}
+	if err := d.write(entries); err != nil {
+		return err
+	}
+	if old {
+		return d.applyOldTombstones()
+	}
+	return nil
+}
+
+// write appends records to the journal, in one synced write, except those it
+// holds already. It is called with mu held. Visibility always follows the
+// durable write.
+func (d *DeadLetterQueue) write(entries []*DLQEntry) error {
+	news := make([]*DLQEntry, 0, len(entries))
+	sealed := make([][]byte, 0, len(entries))
+	for _, e := range entries {
+		if d.known(e) {
+			continue
+		}
+		data, err := json.Marshal(e)
+		if err != nil {
 			return err
 		}
+		record, err := d.seal(data)
+		if err != nil {
+			return err
+		}
+		news, sealed = append(news, e), append(sealed, record)
 	}
-	return nil
-}
-
-// appendEntry is called with mu held. Visibility always follows durable write.
-func (d *DeadLetterQueue) appendEntry(e *DLQEntry) error {
-	data, err := json.Marshal(e)
-	if err != nil {
-		return err
-	}
-	key := sha256.Sum256(data)
-	if _, ok := d.seen[key]; ok {
+	if len(news) == 0 {
 		return nil
 	}
-	sealed, err := d.seal(data)
+	positions, err := d.writer.WriteEntries(sealed)
 	if err != nil {
 		return err
 	}
-	if err := d.writer.WriteEntry(sealed); err != nil {
-		return err
+	for i, e := range news {
+		d.remember(e, positions[i])
 	}
-	d.remember(e, key)
 	return nil
 }
 
-func (d *DeadLetterQueue) remember(e *DLQEntry, key [32]byte) {
-	if d.seen == nil {
-		d.seen = make(map[[32]byte]struct{})
-		d.removed = make(map[string]bool)
-	}
-	if _, ok := d.seen[key]; ok {
-		// Only replay can encounter two copies on disk. A retried append
-		// is filtered before the write and needs no cleanup.
-		d.duplicates = true
-		return
-	}
-	d.seen[key] = struct{}{}
-	d.version.Add(1)
-	if e.Tombstone {
-		key := e.DeliveryID
-		if e.Event != nil {
-			key = deadLetterIdentity(e)
-		}
-		d.removed[key] = true
-		kept := d.entries[:0]
-		for _, old := range d.entries {
-			if old.DeliveryID != e.DeliveryID || (e.Event != nil && deadLetterIdentity(old) != deadLetterIdentity(e)) {
-				kept = append(kept, old)
-			}
-		}
-		clear(d.entries[len(kept):])
-		d.entries = kept
-	} else if !d.isRemoved(e) {
-		if len(d.entries) >= d.maxSize {
-			d.entries[0] = nil
-			d.entries = d.entries[1:]
-		}
-		d.entries = append(d.entries, e)
+// known reports whether the journal has the record, or had it and dropped it
+// with its tombstone.
+func (d *DeadLetterQueue) known(e *DLQEntry) bool {
+	switch {
+	case !e.Tombstone:
+		_, live := d.live[e.id()]
+		return live || d.isRemoved(e)
+	case e.Removes != 0:
+		_, removed := d.removed[e.id()]
+		return removed
+	default:
+		before, removed := d.removedBefore[e.oldTombstoneKey()]
+		return removed && before >= e.FailedAt
 	}
 }
 
-func (sw *DLQSegmentWriter) readPage(cursor types.DeadLetterCursor) ([][]byte, types.DeadLetterCursor, bool, error) {
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-	var records [][]byte
-	size := 0
-	next, done, err := sw.walk(cursor, nil, func(data []byte) (bool, error) {
-		records = append(records, data)
-		size += len(data)
-		return size >= 512<<10 || len(records) >= 256, nil
-	})
-	if err != nil {
-		return nil, cursor, false, err
+// remember notes a record that is in the journal.
+func (d *DeadLetterQueue) remember(e *DLQEntry, at types.DeadLetterCursor) {
+	id := e.id()
+	switch {
+	case !e.Tombstone:
+		if _, live := d.live[id]; live {
+			d.duplicates = true // to be dropped by a compaction
+			return
+		}
+		if !d.isRemoved(e) {
+			d.live[id] = at
+		}
+	case e.Removes != 0:
+		delete(d.live, id)
+		d.removed[id] = struct{}{}
+	default:
+		key := e.oldTombstoneKey()
+		d.removedBefore[key] = max(d.removedBefore[key], e.FailedAt)
 	}
-	return records, next, done, nil
+	d.version.Add(1)
+}
+
+// isLive reports whether e, read at a position, is an entry that was neither
+// removed nor is a second copy.
+func (d *DeadLetterQueue) isLive(e *DLQEntry, at types.DeadLetterCursor) bool {
+	if e.Tombstone {
+		return false
+	}
+	position, live := d.live[e.id()]
+	return live && position == at
 }
 
 func (d *DeadLetterQueue) isRemoved(e *DLQEntry) bool {
-	return len(d.removed) != 0 && (d.removed[e.DeliveryID] || d.removed[deadLetterIdentity(e)])
+	if _, removed := d.removed[e.id()]; removed {
+		return true
+	}
+	if len(d.removedBefore) == 0 {
+		return false
+	}
+	event, delivery := e.legacyKeys()
+	for _, key := range []string{event, delivery} {
+		if before, removed := d.removedBefore[key]; removed && before >= e.FailedAt {
+			return true
+		}
+	}
+	return false
 }
 
-// A batched delivery has several events sharing one delivery ID. New tombstones
-// remove one event; legacy tombstones without an event retain their old scope.
-func deadLetterIdentity(e *DLQEntry) string {
-	return fmt.Sprintf("%s\x00%d\x00%s", e.DeliveryID, e.Event.GetOffset(), e.Event.GetMessageId())
+// oldTombstoneKey is the one of legacyKeys that a tombstone without Removes is
+// about.
+func (e *DLQEntry) oldTombstoneKey() string {
+	event, delivery := e.legacyKeys()
+	if e.Event == nil {
+		return delivery
+	}
+	return event
+}
+
+// applyOldTombstones removes the entries that tombstones without Removes are
+// about. Those do not name them, so the journal is read.
+func (d *DeadLetterQueue) applyOldTombstones() error {
+	if len(d.removedBefore) == 0 {
+		return nil
+	}
+	_, _, err := d.walkLive(types.DeadLetterCursor{}, func(e *DLQEntry) (bool, error) {
+		if d.isRemoved(e) {
+			delete(d.live, e.id())
+		}
+		return false, nil
+	})
+	return err
 }

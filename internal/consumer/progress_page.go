@@ -41,7 +41,7 @@ func (g *GroupManager) ExportProgressPage(partitionID int32, cursor types.Progre
 	if len(offsets) == progressPageSize {
 		next.NextOffset = offsets[len(offsets)-1] + 1
 	}
-	return []*types.ConsumerGroupProgress{{GroupId: id, Topic: g.groups[id].Topic, CommittedOffset: floor, CompletedOffsets: offsets}}, next, done, nil
+	return []*types.ConsumerGroupProgress{{GroupId: id, Topic: g.groups[id].Topic, CommittedOffset: floor, CompletedOffsets: offsets, CreatedTs: g.groups[id].CreatedTS}}, next, done, nil
 }
 
 func (g *GroupManager) completionPageLocked(group string, partition int32, from int64, limit int) ([]int64, error) {

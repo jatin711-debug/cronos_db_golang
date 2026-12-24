@@ -265,6 +265,8 @@ func grpcCodeToHTTP(c codes.Code) int {
 		return http.StatusNotImplemented
 	case codes.Unauthenticated:
 		return http.StatusUnauthorized
+	case codes.Unavailable:
+		return http.StatusServiceUnavailable // the caller may try again
 	default:
 		return http.StatusInternalServerError
 	}

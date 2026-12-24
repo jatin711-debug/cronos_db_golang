@@ -101,6 +101,7 @@ func TestSendWhileLeadershipSettles(t *testing.T) {
 	}{
 		{client.ErrorKindUnavailable, "unreachable", true},
 		{client.ErrorKindLeaderChange, "not leader", true},
+		{client.ErrorKindTimeout, "the leader does not answer", true},
 		{client.ErrorKindInternal, "replication: not enough replicas: min-insync-replicas=2", true},
 		{client.ErrorKindInternal, "replication: replication quorum not met: 1 of 2 required in-sync replicas acked", true},
 		{client.ErrorKindAuth, "denied", false},
@@ -153,7 +154,8 @@ func sendWhileLeadershipSettles(ctx context.Context, t *testing.T, send func(con
 		quorumRefused := refused.Kind == client.ErrorKindInternal && refused.Err != nil &&
 			(strings.HasPrefix(refused.Err.Error(), "replication: not enough replicas:") ||
 				strings.HasPrefix(refused.Err.Error(), "replication: replication quorum not met:"))
-		if refused.Kind != client.ErrorKindUnavailable && refused.Kind != client.ErrorKindLeaderChange && !quorumRefused {
+		settling := refused.Kind == client.ErrorKindUnavailable || refused.Kind == client.ErrorKindLeaderChange || refused.Kind == client.ErrorKindTimeout
+		if !settling && !quorumRefused {
 			return res, err
 		}
 		t.Logf("publish of %s refused while leadership settles; trying again: %v", msg.MessageID, err)

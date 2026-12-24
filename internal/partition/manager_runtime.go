@@ -9,17 +9,8 @@ import (
 	"time"
 )
 
-// startPartitionLocked starts a partition (assumes lock is held)
-func (pm *PartitionManager) startPartitionLocked(partitionID int32) error {
-	partition, exists := pm.partitions[partitionID]
-	if !exists {
-		return fmt.Errorf("partition %d not found", partitionID)
-	}
-
-	return pm.startPartitionInternal(partition)
-}
-
-// startPartitionInternal starts a partition's background workers
+// startPartitionInternal starts a partition's background workers. The caller
+// has marked the partition (see settling) and does not hold pm.mu.
 func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 	if partition.stopping {
 		return fmt.Errorf("partition %d is stopping", partition.ID)
@@ -34,10 +25,8 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 	// not before. Until then it delivers nothing, the log may still change,
 	// and a timer holds its event: scheduled on every replica, the events that
 	// wait to come due were held in memory once for each of them.
-	snapshotMgr := NewSnapshotManager(partition.DataDir, partition.ID)
 	if !partition.replicated {
-		pm.replayWALTimers(partition)
-		if err := partition.GetReplayError(); err != nil {
+		if err := pm.replayWALTimers(partition); err != nil {
 			return err
 		}
 	} else {
@@ -45,7 +34,7 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 		// (which runs replayWALTimers). Clear any pre-crash cold-store entries
 		// left on disk so a follower's hydrator never loops over stale or
 		// compacted offsets.
-		if err := partition.resetSchedule(); err != nil {
+		if err := pm.clearSchedule(partition); err != nil {
 			return fmt.Errorf("clear stale schedule on replicated start: %w", err)
 		}
 	}
@@ -54,6 +43,9 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 	// missing; the WAL is the durable record of what was actually accepted.
 	if err := pm.recoverDedupFromWAL(partition); err != nil {
 		return err
+	}
+	if err := partition.GetReplayError(); err != nil {
+		return err // what was read has failed the log
 	}
 	partition.started = true
 
@@ -140,23 +132,28 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 		}
 	})
 
-	// Start periodic snapshot creation (every 5 minutes)
-	partition.background.Add(1)
-	utils.GoSafe("partition-snapshot-loop", func() {
-		defer partition.background.Done()
-		snapshotMgr.StartPeriodicSnapshots(partition, 5*time.Minute)
-	})
-
 	return nil
 }
 
-// StartPartition starts background workers (scheduler, delivery, compaction,
-// snapshot) for an existing partition, replaying WAL timers as needed.
+// StartPartition starts background workers (scheduler, delivery, compaction)
+// for an existing partition, replaying WAL timers as needed.
 func (pm *PartitionManager) StartPartition(partitionID int32) error {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
+	pm.lockSettled(partitionID)
+	partition, exists := pm.partitions[partitionID]
+	if !exists {
+		pm.mu.Unlock()
+		return fmt.Errorf("partition %d not found", partitionID)
+	}
+	if partition.started && !partition.stopping {
+		pm.mu.Unlock()
+		return nil
+	}
+	work := pm.settleLocked(partitionID)
+	pm.mu.Unlock()
+	defer pm.settled(partitionID, work)
 
-	return pm.startPartitionLocked(partitionID)
+	defer pm.walkLog()()
+	return pm.startPartitionInternal(partition)
 }
 
 // StopPartition gracefully stops delivery, drains in-flight work, and closes
@@ -175,8 +172,14 @@ func (pm *PartitionManager) StopPartition(partitionID int32) error {
 // second caller waits for the first and gets its result.
 func (pm *PartitionManager) stopPartition(partition *Partition) error {
 	partition.stopOnce.Do(func() {
-		pm.mu.Lock()
+		pm.lockSettled(partition.ID)
 		partition.stopping = true
+		if partition.stopCopies != nil {
+			// A copy keeps the stores open and the replication lock taken,
+			// for as long as ten minutes, and everything below waits for it.
+			// What it has received is kept for the next one.
+			partition.stopCopies()
+		}
 		pm.mu.Unlock()
 		// Wait without the manager lock. An admitted publisher may still
 		// need it to check ownership or to finish another partition.
@@ -310,7 +313,7 @@ func (pm *PartitionManager) PinPartition(partitionID int32) {
 // It is a no-op for a partition that is not loaded or is pinned, and an error
 // for one that is still leading or has a publish in flight.
 func (pm *PartitionManager) ReleasePartition(partitionID int32) error {
-	pm.mu.Lock()
+	pm.lockSettled(partitionID)
 	partition, exists := pm.partitions[partitionID]
 	if !exists || pm.pinned[partitionID] {
 		pm.mu.Unlock()
@@ -345,7 +348,7 @@ func (pm *PartitionManager) ReleasePartition(partitionID int32) error {
 
 // StopAllPartitions stops all active partitions concurrently and gracefully.
 func (pm *PartitionManager) StopAllPartitions() error {
-	partitions := pm.ListPartitions()
+	partitions := pm.settledPartitions()
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, len(partitions))
@@ -378,10 +381,14 @@ func (pm *PartitionManager) StopAllPartitions() error {
 // It should be called once during application shutdown after all partitions
 // have been drained.
 func (pm *PartitionManager) Close() error {
+	pm.mu.Lock()
+	pm.closing = true // no partition is copied from its leader any more
+	pm.mu.Unlock()
 	var errs []error
 	if err := pm.StopAllPartitions(); err != nil {
 		errs = append(errs, err)
 	}
+	pm.peers.Close()
 	if pm.fsyncCoalescer != nil {
 		pm.fsyncCoalescer.Close()
 		pm.fsyncCoalescer = nil

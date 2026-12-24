@@ -93,7 +93,7 @@ The runtime is composed in `cmd/api/main.go` in this order:
 8. Build **internal** gRPC (`:7947`): Replication, Raft (cluster mode); CrossRegion only with `--experimental-features` (replication mTLS in production).
 9. Start HTTP (`:8080`): health, metrics, embedded dashboard `/ui/`, `/api/admin/*`; over TLS with `--http-tls-enabled`.
 10. Start serve monitors, the autoscaler (always started; it only logs CPU, memory, disk and lag threshold warnings), and the stats loop.
-11. On signal, or when a partition's log fails after a failed disk write (`storage.LogFailed()`; the node then exits with status 1 so that it restarts and recovers from disk): graceful stop public/internal gRPC and HTTP, stop retention and backups, stop partitions, stop the cluster manager, then a final WAL flush.
+11. On signal, or when a partition's log fails after a failed disk write (`storage.LogFailed()`; the node then exits with status 1 so that it restarts and recovers from disk): hand the partitions this node leads to other nodes (`Manager.StepDown`, cluster mode), end the open streams and gracefully stop public/internal gRPC and HTTP, stop retention and backups, stop partitions, stop the cluster manager, then a final WAL flush.
 
 ### 4.2 Startup and Shutdown Sequence
 
@@ -140,7 +140,8 @@ sequenceDiagram
     Main->>HTTP: ListenAndServe with timeouts
     Main->>BG: Autoscaler (logs only) + stats loop
     Note over Main,BG: SIGINT / SIGTERM, or a failed partition log
-    Main->>Pub: GracefulStopWithTimeout 25s then Stop
+    Main->>Cluster: StepDown up to 12s: Raft leadership, then the partitions
+    Main->>Pub: End open streams, GracefulStopWithTimeout 10s then Stop
     Main->>Int: GracefulStopWithTimeout then Stop
     Main->>HTTP: Shutdown
     Main->>BG: Stop retention enforcer and backup scheduler
@@ -241,7 +242,7 @@ This section is organized by feature area and tells you where to read first, wha
 - Reliability decisions:
   - Explicit gRPC message size limits and keepalive policy.
   - `Start()` returns listen errors; asynchronous serve errors are surfaced via `ServeError()`.
-  - `GracefulStopWithTimeout(ctx)` drains in-flight RPCs and falls back to forced `Stop` if the context expires.
+  - `GracefulStopWithTimeout(ctx)` ends the open streams with `Unavailable` (`DrainStreamInterceptor`), drains in-flight RPCs and falls back to forced `Stop` if the context expires.
   - Health/metrics server startup errors are propagated so the node fails fast on bind or serving failures.
   - Unavailable vs failed precondition semantics for cluster ownership and follower-read gating.
   - Acks on a stream are read ahead and recorded in batches (up to 256), one durable write per partition (`processAcks`).
@@ -382,6 +383,7 @@ This section is organized by feature area and tells you where to read first, wha
   - `internal/delivery/circuit_breaker.go`
   - `internal/delivery/dlq.go`
   - `internal/delivery/dlq_segment.go`
+  - `internal/delivery/dlq_operator.go`, `internal/delivery/redeliver.go`
 - Main flow:
   - Worker drains ready events and submits to dispatcher.
   - Dispatcher tracks credits, in-flight deliveries, and timeout/retry progression.
@@ -389,7 +391,7 @@ This section is organized by feature area and tells you where to read first, wha
 - Reliability decisions:
   - Circuit breaker isolates bad subscribers.
   - Non-blocking retry heap avoids hot-loop blocking.
-  - DLQ segments preserve failure evidence for replay and forensics.
+  - DLQ segments keep failed deliveries until an operator retries or deletes them.
 
 ### 6.8 Consumer Groups and Offset Store
 
@@ -426,6 +428,7 @@ This section is organized by feature area and tells you where to read first, wha
   - `internal/cluster/transport.go` — mutual TLS for the membership and Raft ports
   - `internal/cluster/memberlist_adapter.go` — not connected: the server refuses `--use-memberlist`
   - `internal/cluster/raft.go`
+  - `internal/cluster/voters.go` — keeps the Raft voters in step with the members
   - `internal/cluster/hashring.go`
 - Main flow:
   - Membership events update the ring, which proposes replicas and a preferred leader per partition.
@@ -485,9 +488,9 @@ flowchart LR
     use `AppendTermStart`, naming the formats, with no plain-append fallback.
     Requests carry offset/term matching and a batch CRC32.
   - **Quorum** — `Leader.Replicate` returns success to the client only after `min-insync-replicas` replicas **including the leader** have appended via `WAL.AppendReplicatedBatch`. In `every_event` and `batch` fsync modes a follower syncs the batch before it acknowledges (`batch` through group commit); only `periodic` acknowledges before the data is on disk, and production mode refuses `periodic`. The leader sends a publish to its followers while its own sync of it runs, and counts itself among the replicas only as far as its log is durable (`WAL.DurableThrough`).
-  - **Incremental catch-up** — when a follower reports `NextOffset < events[0].Offset`, `Leader.catchUpFollower` slices `[from, to)` from the leader's WAL into `batchSize`-sized chunks and replays them through `Append`. For very long ranges the leader also serves the server-streaming `ReplicationService.Sync` RPC.
+  - **Incremental catch-up** — when a follower reports `NextOffset < events[0].Offset`, `Leader.catchUpFollower` slices `[from, to)` from the leader's WAL into `batchSize`-sized chunks and replays them through `Append`. The leader also serves the server-streaming `ReplicationService.Sync` RPC, which no node calls.
   - **Bulk install** — `Follower.InstallSnapshot(ctx, leaderAddr, partitionID, 0)` dials the leader over the internal listener and calls `ReplicationService.Snapshot`. The leader flushes its active segment and streams each segment + sparse-index file with a `ReplicationSnapshotHeader` (per-file IEEE CRC32, first/last offset, file size, `is_index`) followed by 1 MB data chunks and a final trailer carrying `{success, last_offset, epoch}`. The follower stages files under `<dataDir>/snapshot-staging/{segments,index}/` and checks every file's size and CRC32 against its header as it completes. An interrupted transfer resumes: staged files are reported to the leader, which answers unchanged ones with a `reuse` header. A trailer epoch below the epoch this replica has accepted is refused. `WAL.InstallCheckpoint` then swaps the logs under a journal (`snapshot-install.state`): old `segments`/`index` moved to `*.old`, staged dirs moved in, the new log loaded and verified, then `*.old` removed; a crash before completion restores the old log.
-  - **Trigger** — bulk install is invoked by `PartitionManager.SyncPartitionFromLeader` under a 10-minute context, called from `Manager.JoinCluster` when a node joins, for each of its `router.GetLocalPartitions()` that it holds nothing of and once it has read the cluster state (`copiesAtJoin`; a node that holds a log is caught up as a follower instead), from the router during partition moves, and by the target of an unreplicated leadership handoff (`pullForHandoff`). After formation, `Manager.reconcileLocalLeadership` runs every 5s (and when a leadership change kicks it) and idempotently wires up `PromoteToLeader` + `AddFollower` on every locally-led partition, which is what enables streaming `Append` on a healthy cluster.
+  - **Trigger** — bulk install is invoked by `PartitionManager.SyncPartitionFromLeader` under a 10-minute context, called from `Manager.JoinCluster` when a node joins, for each of its `router.GetLocalPartitions()` that it holds nothing of and once it has read the cluster state (`copiesAtJoin`; a node that holds a log is caught up as a follower instead), from the router for a partition that moves to the node and that it lacks (`claimCopy`), and by the target of an unreplicated leadership handoff (`pullForHandoff`). After formation, `Manager.reconcileLocalLeadership` runs every 5s (and when a leadership change kicks it) and idempotently wires up `PromoteToLeader` + `AddFollower` on every locally-led partition, which is what enables streaming `Append` on a healthy cluster.
   - **Cross-region (experimental)** — `CrossRegionReplicator` queues per region, batches (100 events / 100 ms), and pushes via `CrossRegionService.ReplicateEvents`. Best-effort, no ISR semantics. Runs only with `--dev --experimental-features`.
 - Reliability decisions:
   - **Channel isolation** — replication traffic runs over `InternalGRPCServer` (default `:7947`), a separate listener from the public API on `:9000`. Public clients cannot reach replication.
@@ -741,8 +744,7 @@ flowchart TB
   - Health endpoints, metrics, tracing, audit logs, periodic stats, admin dashboard; topology ISR from each partition's leader (`LeaderReport`); `cronos-admin cluster remove-node`; certificate hot reload; HTTP TLS.
   - **Gap (documented):** the `TriggerRebalance` admin RPC returns `Unimplemented` and the dashboard action is disabled; membership-driven rebalance works ([cluster.md](architecture/features/cluster.md)).
 - Replication catch-up:
-  - Join bulk snapshot + incremental follower catch-up.
-  - **Gap (documented):** no mid-flight auto InstallSnapshot when lag exceeds threshold ([replication.md](architecture/features/replication.md)).
+  - Join bulk snapshot + incremental follower catch-up, and a snapshot for a follower that falls far behind ([replication.md](architecture/features/replication.md)).
 
 ## 8. Debugging and Navigation Playbook
 

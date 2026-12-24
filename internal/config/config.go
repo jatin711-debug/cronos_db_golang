@@ -292,6 +292,13 @@ func LoadConfig() (*types.Config, error) {
 	}
 	flag.Parse()
 	config.FlushIntervalMS = int32(flushInterval)
+	if value := os.Getenv("CRONOS_STATS_PRINT_INTERVAL_MS"); value != "" {
+		ms, err := strconv.Atoi(value)
+		if err != nil || ms <= 0 {
+			return nil, fmt.Errorf("invalid CRONOS_STATS_PRINT_INTERVAL_MS: %q is not a positive number of milliseconds", value)
+		}
+		config.StatsPrintInterval = time.Duration(ms) * time.Millisecond
+	}
 
 	// Parse cluster seeds
 	if clusterSeeds != "" {

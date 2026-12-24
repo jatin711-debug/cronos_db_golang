@@ -100,7 +100,7 @@ var (
 	consumerGroupLag = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "cronos_consumer_group_lag",
-			Help: "Consumer group lag (high_watermark - committed_offset) per group and partition",
+			Help: "Entries of the partition log the consumer group has not finished with, per group and partition",
 		},
 		[]string{"group", "partition"},
 	)
@@ -139,6 +139,14 @@ var (
 			Help: "Number of active members in consumer group",
 		},
 		[]string{"group"},
+	)
+
+	deadLetters = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "cronos_dead_letters",
+			Help: "Deliveries that failed for good and were neither retried nor deleted since, in this node's copy of the partition",
+		},
+		[]string{"partition"},
 	)
 
 	walSegmentCount = promauto.NewGaugeVec(
@@ -274,6 +282,18 @@ func SetConsumerGroupMetrics(groupID, partitionID string, lag int64, memberCount
 	consumerGroupMembers.WithLabelValues(groupID).Set(float64(memberCount))
 }
 
+// DeleteConsumerGroupMetrics stops reporting a group that was deleted on a
+// partition.
+func DeleteConsumerGroupMetrics(groupID, partitionID string) {
+	consumerGroupLag.DeleteLabelValues(groupID, partitionID)
+	consumerGroupMembers.DeleteLabelValues(groupID)
+}
+
+// SetDeadLetters sets how many dead letters a partition has.
+func SetDeadLetters(partitionID string, count int) {
+	deadLetters.WithLabelValues(partitionID).Set(float64(count))
+}
+
 // SetWALMetrics sets WAL metrics for a partition.
 func SetWALMetrics(partitionID string, segmentCount int, segmentSizeBytes int64, highWatermark int64) {
 	walSegmentCount.WithLabelValues(partitionID).Set(float64(segmentCount))
@@ -304,7 +324,8 @@ func SetDeliveryMetrics(partitionID string, activeDeliveries int64, creditsInUse
 }
 
 // IncDispatcherBackpressureSkip records a delivery skipped due to backpressure.
-// reason is a low-cardinality label such as "no_credits" or "in_flight_cap".
+// reason is a low-cardinality label such as "no_credits", "slow_stream" or
+// "in_flight_cap".
 func IncDispatcherBackpressureSkip(partitionID, reason string, n int) {
 	if n <= 0 {
 		n = 1

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jatin711-debug/cronos_db_golang/internal/partition"
+	"github.com/jatin711-debug/cronos_db_golang/internal/storage"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 )
 
@@ -261,4 +263,59 @@ func TestHealthChecker_Ready_NoWALWrites(t *testing.T) {
 	if hwmAfter != hwmBefore {
 		t.Errorf("health checks mutated the WAL: HWM before=%d, after=%d", hwmBefore, hwmAfter)
 	}
+}
+
+// Once every event of a partition is finished, retention removes all but the
+// active segment, which holds nothing right after a rotation. The probes read
+// the last event the log was given, found it gone, and reported a node that was
+// idle and well as not ready. An event that is there and cannot be read still
+// is a failure.
+func TestHealthChecker_ReadyAfterRetentionRemovedEveryEvent(t *testing.T) {
+	cfg := &types.Config{NodeID: "node-1", PartitionCount: 1, DataDir: t.TempDir(), TickMS: 10, WheelSize: 100, SegmentSizeBytes: 1024, IndexInterval: 1, FsyncMode: "batch"}
+	pm := partition.NewPartitionManager("node-1", cfg)
+	defer pm.StopAllPartitions()
+	if err := pm.CreatePartition(0, "t"); err != nil {
+		t.Fatal(err)
+	}
+	p, err := pm.GetInternalPartition(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ConsumerGroup.CreateGroup("g", "t", []int32{0}); err != nil {
+		t.Fatal(err)
+	}
+	expect := func(when string, code int) {
+		t.Helper()
+		for _, path := range []string{"/health/ready", "/health/deep?probe=true"} {
+			rr := httptest.NewRecorder()
+			// The deep probe is limited to one a second for each checker.
+			mux := http.NewServeMux()
+			NewHealthChecker(cfg, pm, nil).Register(mux)
+			mux.ServeHTTP(rr, httptest.NewRequest("GET", path, nil))
+			if rr.Code != code {
+				t.Errorf("%s: %s answered %d, want %d: %s", when, path, rr.Code, code, rr.Body.String())
+			}
+		}
+	}
+
+	event := &types.Event{MessageId: "only", Topic: "t", Payload: make([]byte, 2048), ScheduleTs: 1} // fills a segment
+	if err := p.Wal.AppendEvent(event); err != nil {
+		t.Fatal(err)
+	}
+	expect("with an event", http.StatusOK)
+	if err := p.ConsumerGroup.CommitDelivery("g", 0, []*types.Event{event}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := p.PruneWAL(context.Background(), storage.PruneOptions{AllCompleted: true}); err != nil || n != 1 {
+		t.Fatalf("pruned %d segments, want 1: %v", n, err)
+	}
+	expect("after retention removed it", http.StatusOK)
+
+	if err := p.Wal.AppendEvent(&types.Event{MessageId: "next", Topic: "t", Payload: []byte("x"), ScheduleTs: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Wal.GetActiveSegment().Close(); err != nil {
+		t.Fatal(err)
+	}
+	expect("with an event that cannot be read", http.StatusServiceUnavailable)
 }

@@ -114,11 +114,11 @@ back to dispatcher defaults; they do not disable those mechanisms.
 
 | Flag | Environment variable | Default | What it does and when to change it |
 |---|---|---|---|
-| `--ack-timeout` | `CRONOS_ACK_TIMEOUT` | `30s` | Time a delivery may remain unacknowledged before retry. Allow enough time for normal handler work; longer timeouts delay recovery after a consumer stops. |
+| `--ack-timeout` | `CRONOS_ACK_TIMEOUT` | `30s` | Time a consumer may take for a delivery before it is sent again. It runs from when the delivery was sent, or from the last acknowledgement of one sent before it. Allow more than one event takes; longer timeouts delay recovery after a consumer hangs. |
 | `--max-retries` | `CRONOS_MAX_RETRIES` | `5` | Delivery attempt limit before dead-lettering (the initial attempt counts). Increase only when failures are expected to recover. |
 | `--retry-backoff` | `CRONOS_RETRY_BACKOFF` | `1s` | Base delay before redelivery, multiplied by the attempt number. Increase to avoid repeatedly hitting a failing dependency. |
 | `--max-credits` | `CRONOS_MAX_CREDITS` | `1000` | Maximum unacknowledged deliveries for a subscription that does not request its own limit. A requested buffer size wins, capped at 50000. The Go SDK requests 1024 by default. |
-| `--max-consumer-groups` | `CRONOS_MAX_CONSUMER_GROUPS` | `10000` | Consumer groups a partition holds at most. Subscribe creates a group for any new name and groups are kept with their progress, so a subscription for a new group beyond the limit is refused with `RESOURCE_EXHAUSTED`. Groups that exist are kept, and a negative value removes the limit. Group names are limited to 255 bytes. |
+| `--max-consumer-groups` | `CRONOS_MAX_CONSUMER_GROUPS` | `10000` | Consumer groups a partition holds at most. Subscribe creates a group for any new name and groups are kept with their progress, so a subscription for a new group beyond the limit is refused with `RESOURCE_EXHAUSTED`. Groups that exist are kept until they are deleted (`cronos-admin consumer delete`), and a negative value removes the limit. Group names are limited to 255 bytes. |
 | `--cb-failure-threshold` | `CRONOS_CB_FAILURE_THRESHOLD` | `0.5` | Delivery failure fraction at which the server's breaker pauses a failing subscription. `0.5` means 50 percent. Distinct from the SDK's node breaker. |
 | `--cb-min-attempts` | `CRONOS_CB_MIN_ATTEMPTS` | `10` | Minimum delivery samples before evaluating that fraction. A larger value avoids reacting to a few early failures. |
 | `--cb-open-duration-ms` | `CRONOS_CB_OPEN_DURATION_MS` | `30000` | Milliseconds the delivery breaker stays open before probing for recovery. |
@@ -144,10 +144,10 @@ payloads held by the scheduler, not the whole process.
 | `--memory-check-interval` | `CRONOS_MEMORY_CHECK_INTERVAL` | `1000` | Milliseconds a memory measurement may be reused. A shorter interval responds sooner at extra measurement cost. |
 | `--scheduler-memory` | `CRONOS_SCHEDULER_MEMORY` | `67108864` | Node-wide scheduler payload budget in bytes (64 MiB). Minimum 32 MiB; `0` uses the default. Overflow waits as log references. Leave headroom for other memory. |
 | `--max-ingest-rate` | `CRONOS_MAX_INGEST_RATE` | `0` | Sustained publish events per second per partition. Requires a positive ingest burst size too; `0` disables this limiter. |
-| `--ingest-burst-size` | `CRONOS_INGEST_BURST_SIZE` | `0` | Token-bucket capacity for ingest bursts. Both this and the rate must be positive to enable limiting. |
-| `--tenant-limits-file` | `CRONOS_TENANT_LIMITS_FILE` | empty | JSON file mapping JWT subjects to `max_events_per_second` (at least 1), for example `{"orders-app":{"max_events_per_second":500}}`. Requires `--auth-enabled`; startup fails without it, and on an empty, malformed or out-of-range file. Per-node token buckets with one second of burst, read at startup only: a restart reloads the file and resets the buckets. A publish over the limit is refused with `RESOURCE_EXHAUSTED`. Subjects omitted from the file remain unlimited. Storage, in-flight and cluster-wide quotas are not supported, so this is not tenant isolation. |
+| `--ingest-burst-size` | `CRONOS_INGEST_BURST_SIZE` | `0` | Token-bucket capacity for ingest bursts. Both this and the rate must be positive to enable limiting. A batch of more events than this is accepted when the bucket is full, and further publishes wait until it is paid off at the sustained rate. |
+| `--tenant-limits-file` | `CRONOS_TENANT_LIMITS_FILE` | empty | JSON file mapping JWT subjects to `max_events_per_second` (at least 1), for example `{"orders-app":{"max_events_per_second":500}}`. Requires `--auth-enabled`; startup fails without it, and on an empty, malformed or out-of-range file. Per-node token buckets with one second of burst, read at startup only: a restart reloads the file and resets the buckets. A publish over the limit is refused with `RESOURCE_EXHAUSTED`. A batch of more events than one second allows is always refused, however long the client waits: publish smaller ones. Subjects omitted from the file remain unlimited. Storage, in-flight and cluster-wide quotas are not supported, so this is not tenant isolation. |
 | `--topic-rate-limit` | `CRONOS_TOPIC_RATE_LIMIT` | `0` | Events per second per JWT subject and topic, with authentication enabled. `0` disables this limit. Use with a positive burst size. |
-| `--topic-rate-burst` | `CRONOS_TOPIC_RATE_BURST` | `0` | Token-bucket capacity for that topic limit; nonpositive rate or burst disables the topic limiter. |
+| `--topic-rate-burst` | `CRONOS_TOPIC_RATE_BURST` | `0` | Token-bucket capacity for that topic limit; nonpositive rate or burst disables the topic limiter. A batch of more events than this is always refused. |
 
 ## Duplicate detection and replay
 
@@ -243,6 +243,7 @@ exported. See [CDC](architecture/features/cdc.md).
 | `CRONOS_CDC_KAFKA_BROKERS` | empty | Comma-separated Kafka brokers; nonempty registers a CDC Kafka sink. |
 | `CRONOS_CDC_KAFKA_TOPIC` | `cronos-cdc` | Destination topic when the Kafka sink is configured. |
 | `CRONOS_CDC_WEBHOOK_URL` | empty | Nonempty registers an HTTP webhook CDC sink. |
+| `CRONOS_STATS_PRINT_INTERVAL_MS` | `30000` | Milliseconds between two rounds of the stats log line and of the per-partition gauges read with it. |
 | `CRONOS_REGIONS` | empty | Comma-separated `region=address` entries for experimental cross-region peers. Requires `--dev --experimental-features`. See [replication](architecture/features/replication.md). |
 
 ## Apply changes and SIGHUP limits
@@ -257,12 +258,11 @@ Windows has no usable SIGHUP reload path.
 | Re-read variable | Effect in the running server |
 |---|---|
 | `CRONOS_MAX_CREDITS` | Existing dispatchers keep their startup value; partitions constructed later use the new config. |
-| `CRONOS_ACK_TIMEOUT` | Same dispatcher limitation. Startup takes durations such as `30s`; the reload parser instead takes integer seconds. |
+| `CRONOS_ACK_TIMEOUT` | Same dispatcher limitation. |
 | `CRONOS_MAX_RETRIES` | Existing dispatchers keep their startup value; new partitions use the new config. |
 | `CRONOS_CB_FAILURE_THRESHOLD` | Existing delivery breakers keep their startup value; new partitions use the new config. |
 | `CRONOS_LOAD_SHEDDING_THRESHOLD` | Admission reads the shared field on each check, so this value can affect existing partitions. This does not provide coordinated reload of the other limits. |
 | `CRONOS_TRACING_SAMPLE_RATIO` | The tracer was constructed at startup and keeps its original sampler. |
-| `CRONOS_STATS_PRINT_INTERVAL_MS` | Reload-only variable; the running stats ticker keeps its startup interval. There is no startup flag for it. |
 
 The listener registers no component-update callbacks in `cmd/api/main.go`.
 Its parsers also differ from startup validation. Use a restart rather than

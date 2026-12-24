@@ -58,29 +58,38 @@ func (d *Dispatcher) HandleAck(deliveryID string, success bool, nextOffset int64
 	shard := d.getShard(subID)
 	shard.mu.Lock()
 	active, exists := shard.activeDeliveries[deliveryID]
-	if !exists {
-		shard.mu.Unlock()
+	if exists {
+		delete(shard.activeDeliveries, deliveryID)
+		shard.expiry.remove(deliveryID)
+	} else if success {
+		// It timed out, and the consumer has handled it after all.
+		active = d.takeRetry(deliveryID)
+	}
+	if active != nil {
+		active.Subscription.out.noteAnswered(active, time.Now(), d.config.DefaultAckTimeout)
+	}
+	shard.mu.Unlock()
+	if active == nil {
 		return nil
 	}
-	delete(shard.activeDeliveries, deliveryID)
-	shard.expiry.remove(deliveryID)
-	shard.mu.Unlock()
 
-	if err := d.decInFlight(1); err != nil {
-		log.Printf("[DISPATCHER] in-flight underflow: %v", err)
+	if exists {
+		if err := d.decInFlight(1); err != nil {
+			log.Printf("[DISPATCHER] in-flight underflow: %v", err)
+		}
 	}
 	ackedPartition, ackedEvents := partitionOf(active.Delivery)
 	metrics.AddEventsAcknowledged(ackedPartition, ackedEvents, success)
 
 	if success {
-		d.releasePending(active.Subscription.ConsumerGroup, deliveryEvents(active.Delivery))
 		atomic.StoreInt64(&active.Subscription.NextOffset, nextOffset)
-		d.releaseCredits(active.Subscription, active.CreditsConsumed)
-		d.wakeRedrive(active.Subscription.ConsumerGroup)
 		if active.Subscription.circuitBreaker != nil {
 			active.Subscription.circuitBreaker.RecordSuccess()
 		}
-		d.notifyDeliveryComplete(active)
+		if active.Delivery.redelivered() {
+			d.redelivered(active)
+		}
+		d.finish(active)
 		return nil
 	}
 
@@ -107,7 +116,17 @@ func (d *Dispatcher) HandleAck(deliveryID string, success bool, nextOffset int64
 	return nil
 }
 
-// notifyDeliveryComplete invokes the OnDeliveryComplete callback with the tenant ID.
+// finish ends a delivery that its consumer has handled.
+func (d *Dispatcher) finish(active *ActiveDelivery) {
+	group := active.Subscription.ConsumerGroup
+	d.releasePending(group, deliveryEvents(active.Delivery))
+	d.releaseCredits(active.Subscription, active.CreditsConsumed)
+	d.wakeRedrive(group)
+	if !active.Delivery.redelivered() { // else it was counted as a dead letter
+		d.notifyDeliveryComplete(active)
+	}
+}
+
 func deliveryEvents(msg *DeliveryMessage) []*types.Event {
 	if msg.Event != nil {
 		return []*types.Event{msg.Event}
@@ -115,6 +134,7 @@ func deliveryEvents(msg *DeliveryMessage) []*types.Event {
 	return msg.Batch
 }
 
+// notifyDeliveryComplete invokes the OnDeliveryComplete callback with the tenant ID.
 func (d *Dispatcher) notifyDeliveryComplete(active *ActiveDelivery) {
 	if d.OnDeliveryComplete == nil || active == nil || active.Delivery == nil {
 		return
@@ -148,19 +168,34 @@ func (d *Dispatcher) sendToDLQ(active *ActiveDelivery, reason string) {
 			d.wakeRedrive(group) // the caller returned this delivery's credits
 		}
 	}
+	if active.Delivery.redelivered() {
+		d.redeliver.forget(active.Delivery.deadLetter)
+		log.Printf("[DISPATCHER] A dead letter of group %s failed again and stays (offset %d): %s", group, events[0].GetOffset(), reason)
+		release(false)
+		return
+	}
+	if d.handled(active) {
+		release(false)
+		d.notifyDeliveryComplete(active)
+		return
+	}
 	dlq := d.dlq.Load()
 	if dlq == nil {
 		log.Printf("[DISPATCHER] DLQ unavailable: %s", reason)
 		release(false)
 		return
 	}
-	for _, event := range events {
-		if err := dlq.Add(event, active.Delivery.DeliveryID, active.Attempt, reason, subscriber); err != nil {
-			// Not dead-lettered, so not final: leave it to be delivered again.
-			log.Printf("[DISPATCHER] DLQ write failed: %v", err)
-			release(true)
-			return
-		}
+	if err := dlq.AddDelivery(DLQEntry{
+		DeliveryID:    active.Delivery.DeliveryID,
+		Attempts:      active.Attempt,
+		LastError:     reason,
+		Subscriber:    subscriber,
+		ConsumerGroup: group,
+	}, events); err != nil {
+		// Not dead-lettered, so not final: leave it to be delivered again.
+		log.Printf("[DISPATCHER] DLQ write failed: %v", err)
+		release(true)
+		return
 	}
 	if d.OnDeadLettered != nil && active.Subscription != nil {
 		d.OnDeadLettered(group, events)
