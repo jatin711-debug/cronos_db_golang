@@ -2,6 +2,7 @@ package partition
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
@@ -29,6 +30,10 @@ func (p *Partition) setReplayError(err error) {
 // recoverDedupFromWAL replays a byte-bounded suffix after a durable checkpoint.
 // Without a matching checkpoint it scans the entire retained log. No event
 // count is evidence of durability, especially on a newly promoted follower.
+//
+// A scan of more than was needed is safe: it takes no claim away, leaves the
+// ones whose publish was accepted as they are, and skips events whose claim
+// has expired.
 func (pm *PartitionManager) recoverDedupFromWAL(partition *Partition) (retErr error) {
 	defer func() {
 		if retErr != nil {
@@ -50,10 +55,15 @@ func (pm *PartitionManager) recoverDedupFromWAL(partition *Partition) (retErr er
 	}
 	if point != nil && point.Offset >= startOffset && point.Offset <= lastOffset {
 		event, err := partition.Wal.ReadEvent(point.Offset)
-		if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrEventNotInLog):
+			// Retention removed the segment that held it. A standalone log
+			// without lifecycle records is not only pruned from its start, so
+			// this offset can be gone while older ones remain. The checkpoint
+			// cannot be checked against the log, and does not count.
+		case err != nil:
 			return fmt.Errorf("validate dedup recovery point: %w", err)
-		}
-		if event.Term == point.Term && event.MessageId == point.MessageID {
+		case event.Term == point.Term && event.MessageId == point.MessageID:
 			startOffset = point.Offset + 1
 		}
 	}
@@ -65,6 +75,9 @@ func (pm *PartitionManager) recoverDedupFromWAL(partition *Partition) (retErr er
 	}
 
 	recovered := 0
+	// The next checkpoint is the last event the walk came by. The one at
+	// lastOffset may have been removed from the log meanwhile.
+	var reached *dedup.RecoveryPoint
 	for from := startOffset; from <= lastOffset; {
 		to := min(from+logWalkEvents-1, lastOffset)
 		events, err := partition.Wal.ReadEventsWithin(from, to, logWalkBytes)
@@ -75,7 +88,9 @@ func (pm *PartitionManager) recoverDedupFromWAL(partition *Partition) (retErr er
 			from = to + 1 // removed from the log meanwhile
 			continue
 		}
-		from = events[len(events)-1].Offset + 1
+		last := events[len(events)-1]
+		from = last.Offset + 1
+		reached = &dedup.RecoveryPoint{Offset: last.Offset, Term: last.Term, MessageID: last.MessageId}
 		for _, ev := range events {
 			if logcontrol.IsTermStart(ev) {
 				if err := logcontrol.ValidateTermStart(ev); err != nil {
@@ -128,12 +143,8 @@ func (pm *PartitionManager) recoverDedupFromWAL(partition *Partition) (retErr er
 		log.Printf("[Partition %d] Dedup recovery: re-seeded %d message IDs from WAL tail (offsets %d-%d)",
 			partition.ID, recovered, startOffset, lastOffset)
 	}
-	if startOffset <= lastOffset {
-		event, err := partition.Wal.ReadEvent(lastOffset)
-		if err != nil {
-			return fmt.Errorf("read dedup recovery end: %w", err)
-		}
-		if err := partition.DedupStore.SaveRecoveryPoint(dedup.RecoveryPoint{Offset: event.Offset, Term: event.Term, MessageID: event.MessageId}); err != nil {
+	if reached != nil {
+		if err := partition.DedupStore.SaveRecoveryPoint(*reached); err != nil {
 			return fmt.Errorf("save dedup recovery point: %w", err)
 		}
 	}
