@@ -22,6 +22,10 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
+// bootstrapSettleTime is how long Dial goes on waiting for the other bootstrap
+// nodes once the client can be used.
+const bootstrapSettleTime = 250 * time.Millisecond
+
 // Client is the CronosDB SDK entry point for metadata-aware routing and transport.
 // Create one with Dial, then derive Producer/Consumer instances or call Replay.
 type Client struct {
@@ -41,7 +45,13 @@ type Client struct {
 	closeOnce sync.Once          // ensures Close is idempotent
 }
 
-// Dial creates and initializes a client with pooled connections and metadata cache.
+// Dial creates a client: it connects to all bootstrap addresses at once and
+// loads the partition metadata from the first node that answers. One node that
+// answers is enough. The client goes on connecting to the others in the
+// background, so a node that is down when Dial is called is used once it is
+// back; Close stops that. Dial fails when no node could be connected to within
+// DialTimeout, when none of those connected gave the metadata, or when ctx ends
+// first.
 func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	cfg = cfg.withDefaults()
 	if err := cfg.Validate(); err != nil {
@@ -83,9 +93,14 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	})
 
 	if err := metaManager.Refresh(ctx); err != nil {
+		metaManager.Close()
 		_ = pool.Close()
 		return nil, wrapError("client.metadata_init", ErrorKindMetadataStale, err)
 	}
+	// The first requests may need any of the nodes, and those that are up
+	// connect as fast as the first one did. One that is not up is not waited
+	// for.
+	pool.AwaitBootstrap(ctx, bootstrapSettleTime)
 
 	bgCtx, cancel := context.WithCancel(context.Background())
 	metaManager.Start(bgCtx)
