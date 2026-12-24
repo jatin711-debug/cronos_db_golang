@@ -32,7 +32,9 @@ Storage module provides durable append-only event persistence with indexed reads
 4. Segment rotation keeps prior segments **readable**; compaction and retention reclaim space.
 5. The backup scheduler periodically checkpoints every partition, including
    the active segment. A checkpoint pauses appends only while it notes where
-   each file ends; the bytes are copied while appends continue. A backup cuts
+   each file ends; the bytes are copied while appends continue, from hard
+   links in the partition's `snapshot-serving` directory, so that retention
+   does not wait for the copy either. A backup cuts
    the logs of all partitions at one instant and starts at wall-clock
    multiples of the interval. These are independent node checkpoints, not a
    cluster-wide atomic cut; cluster restore uses the earliest required cut.

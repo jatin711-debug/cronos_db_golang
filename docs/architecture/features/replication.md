@@ -83,7 +83,7 @@ own. A request has to stay under the transport's 64 MiB limit whatever the
 events weigh, so a chunk that does not fit goes as several requests, each
 continuing from the follower's acknowledged offset, and replays them through
 the same format-appropriate append RPC.
-A follower with more than four batches outstanding is skipped for new
+A follower with 64 batches outstanding (`maxPendingSendsPerFollower`) is skipped for new
 batches instead of queueing without bound; it is caught up from the WAL by
 its next send, or by the leader's maintenance loop (every 500 ms) when the
 partition is otherwise idle. A follower whose log is empty is caught up from
@@ -91,9 +91,8 @@ offset 0 the same way. A follower that has not acknowledged anything yet is
 first asked where its log ends, with an append that carries no entries;
 without that, an idle partition would neither catch it up nor learn what is on
 a quorum after a failover until somebody published.
-For very long catch-up ranges the leader may also serve
-`ReplicationService.Sync`, a server-streaming RPC that returns
-`ReplicationSyncResponse` chunks of decoded events.
+The leader also serves `ReplicationService.Sync`, a server-streaming RPC that
+returns `ReplicationSyncResponse` chunks of decoded events. No node calls it.
 
 ### Bulk install (`Snapshot`)
 
@@ -104,7 +103,9 @@ Newly joined replicas or freshly wiped followers are initialized via
 1. Dial the leader over the internal gRPC listener, using mTLS when
    `--replication-tls-enabled` is set (see `dialCredentials`).
 2. Call `ReplicationService.Snapshot`. The leader flushes its active
-   segment, then for each segment and sparse-index file, sends a
+   segment, cuts its log and links the files under
+   `<dataDir>/snapshot-serving/` (below), then for each segment and
+   sparse-index file, sends a
    `ReplicationSnapshotHeader` (filename, first/last offset, file size,
    per-file IEEE CRC32, `is_index` flag) followed by 1 MB
    `ReplicationSnapshotChunk` data frames.
@@ -143,30 +144,42 @@ that import on open. This generation protocol supplements the legacy
 dead-letter-page path described above. See
 [consistent recovery](../../RETENTION_AND_EVENT_LIFECYCLE.md#consistent-recovery-snapshots-and-backups).
 
-The full install is wrapped in a 10-minute `context` by
+The full install is wrapped in a 10-minute `context`, which also ends when the
+partition or the node is stopped, by
 `PartitionManager.SyncPartitionFromLeader`
 (`internal/partition/leadership.go`), which is itself invoked from
 `Manager.JoinCluster` (`internal/cluster/manager.go`) for each
 partition the joining node owns and holds nothing of, once it has read the
 cluster state (`copiesAtJoin`), by a follower that is far behind
-(`catchUpFromSnapshots`), and by the handoff target of a
+(`catchUpFromSnapshots`), by the router for a partition that moves to this
+node and that it lacks (`claimCopy`), and by the handoff target of a
 replication-factor-1 partition (`pullForHandoff`). A node that joins with a
 log of its own is caught up as a follower: up to v0.14.1 it copied the whole
 log at join however little it lacked, or downloaded it and refused to install
 it when it had not read the cluster state yet.
 
-`Manager.reconcileLocalLeadership` (`internal/cluster/leadership.go`) runs whenever a committed assignment
+`Manager.reconcileLocalLeadership` (`internal/cluster/leadership_reconcile.go`) runs whenever a committed assignment
 changes, and every 5s, and idempotently wires up `PromoteToLeader` +
 `AddFollower` on every partition committed to this node, which is what
 enables streaming `Append` on a healthy cluster.
 
-The leader's checkpoint copies files without holding the WAL lock: appends are
-paused only while it notes where each file ends.
+The leader goes on with the partition while it sends a snapshot. It holds the
+partition's replication lock, which publishes take, only while it notes where
+each file ends and which epoch, formats and recovery state go with that, and
+then hard-links the files under `<dataDir>/snapshot-serving/`
+(`storage.CheckpointCut.LinkTo`). Retention may remove a segment meanwhile:
+its content stays under the other name until the transfer is over. Appends
+only add behind the cut, and each file is read up to it. If the sender itself
+has to discard the end of its log, a file is shorter than the cut, the
+transfer fails with `Aborted`, and the receiver keeps its log. On a filesystem
+without hard links the files are copied there instead. What a crash leaves in
+the directory is removed when the partition is opened. Before 1.0 the leader
+copied the whole log to the system's temporary directory with the lock held.
 
 ## Leadership and fencing
 
 - **One authority.** A node leads a partition only when the Raft-committed
-  assignment says so (`internal/cluster/leadership.go`). The hash ring decides
+  assignment says so (`internal/cluster/leadership_reconcile.go`). The hash ring decides
   where replicas belong and which node would ideally lead; it never makes a
   node the leader by itself.
 - **One leader per epoch.** Every committed change raises the partition's

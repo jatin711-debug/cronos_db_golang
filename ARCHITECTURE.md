@@ -1170,7 +1170,7 @@ graph TB
 
 The ring only proposes where replicas live and which replica would ideally
 lead. Leadership comes from the assignment committed through Raft
-(`internal/cluster/leadership.go`). `syncClusterState`, on the Raft leader,
+(`internal/cluster/leadership_reconcile.go`). `syncClusterState`, on the Raft leader,
 commits the ring's replica placement, and moves leadership in one of two ways:
 a fenced election when the committed leader is dead, or a staged handoff when
 the ring prefers another live replica.
@@ -1227,7 +1227,7 @@ is still probed every fifth heartbeat round. It is removed from Raft and from
 every node's member list only by `cronos-admin cluster remove-node`.
 
 **Raft leader actions when a partition's leader is dead** (`checkPartitionHealth`
-and `electNewLeader` in `internal/cluster/leadership.go`):
+and `electNewLeader` in `internal/cluster/leadership_election.go`):
 
 ```mermaid
 flowchart LR
@@ -1406,7 +1406,7 @@ sequenceDiagram
     participant INT as InternalGRPCServer :7947
 
     F->>L: gRPC Snapshot(ReplicationSnapshotRequest with the staged files it already holds)
-    L->>L: Flush active segment
+    L->>L: Flush active segment, cut the log, link its files under snapshot-serving
     loop For each segment + .index file
         L-->>F: ReplicationSnapshotChunk{Header filename, first/last_offset, file_size, crc32, is_index, reuse}
         loop 1 MB chunks, unless the file is reused
@@ -1434,7 +1434,7 @@ Trigger policy:
 
 | Path | Trigger | Code |
 |------|---------|------|
-| `InstallSnapshot` | New node joins and owns partitions it does not yet have data for; a partition moves to it; a handoff target whose log differs from the stopped leader's | `PartitionManager.SyncPartitionFromLeader` (10-minute context), called from `internal/cluster/manager.go`, `router.go` and `leadership.go` |
+| `InstallSnapshot` | New node joins and owns partitions it does not yet have data for; a partition moves to it; a handoff target whose log differs from the stopped leader's | `PartitionManager.SyncPartitionFromLeader` (10-minute context), called from `internal/cluster/manager.go`, `router.go` and `leadership_reconcile.go` |
 | `catchUpFollower` over `Append` | Connected follower reports lag during normal `Replicate` | `Leader.catchUpFollower` |
 | Automatic lag-driven `InstallSnapshot` | Follower append handler or 30s fallback check sees lag >= `--snapshot-catchup-threshold` (default `10000`) and >= half the leader's log (rate-limited to one copy per partition per 5m) | `ReplicationServiceHandler.Append`, `Manager.requestSnapshot`, `Manager.catchUpFromSnapshots` (`internal/cluster/snapshot_catchup.go`) |
 

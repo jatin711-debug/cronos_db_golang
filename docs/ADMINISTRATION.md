@@ -139,7 +139,8 @@ cronos-admin --server=node1:7947 \
 `cluster voters` shows whether the node asked coordinates the cluster, its
 Raft term, and the Raft addresses of the nodes that count towards a majority.
 Use the same connection options with `cluster remove-node <node-id>` for a
-node that is permanently lost. A node that is still running is refused, and a
+node that is permanently lost, and before a node is started again with an
+empty disk under its old name. A node that is still running is refused, and a
 node cannot remove itself: ask another one. See
 [node replacement and removal](PRODUCTION_RELEASE.md#configuration-and-installation)
 before changing a production cluster's membership. A standalone node has no
