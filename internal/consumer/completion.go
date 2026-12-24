@@ -644,7 +644,7 @@ func (s *OffsetStore) loadFloors() (map[string]int64, error) {
 	err := s.withDB(func(db *pebble.DB) error {
 		iter, err := db.NewIter(&pebble.IterOptions{
 			LowerBound: []byte(floorKeyPrefix),
-			UpperBound: []byte(floorKeyPrefix + "~"),
+			UpperBound: prefixEnd(floorKeyPrefix),
 		})
 		if err != nil {
 			return err
@@ -657,7 +657,7 @@ func (s *OffsetStore) loadFloors() (map[string]int64, error) {
 			}
 			floors[strings.TrimPrefix(string(iter.Key()), floorKeyPrefix)] = int64(binary.BigEndian.Uint64(value))
 		}
-		return nil
+		return iter.Error()
 	})
 	return floors, err
 }

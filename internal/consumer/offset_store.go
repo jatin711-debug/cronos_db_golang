@@ -220,7 +220,7 @@ func (s *OffsetStore) loadPersistedCommitIDs() error {
 
 	iter, err := s.db.NewIter(&pebble.IterOptions{
 		LowerBound: []byte(commitIDKeyPrefix),
-		UpperBound: []byte(commitIDKeyPrefix + "~"),
+		UpperBound: prefixEnd(commitIDKeyPrefix),
 	})
 	if err != nil {
 		return err
@@ -241,6 +241,9 @@ func (s *OffsetStore) loadPersistedCommitIDs() error {
 		ts := parseCommitIDValue(iter.Value())
 		entries = append(entries, entry{id: id, ts: ts})
 	}
+	if err := iter.Error(); err != nil {
+		return err
+	}
 
 	// Keep only the most recent commitIDCapacity entries by timestamp.
 	if len(entries) > commitIDCapacity {
@@ -258,13 +261,18 @@ func (s *OffsetStore) loadPersistedCommitIDs() error {
 	return nil
 }
 
+// loadPersistedGroups reads every stored group record. A record that cannot be
+// read or decoded is an error, and the partition does not open: retention
+// keeps an event until every group known to take it has finished it, so a
+// group that is left out has events removed that it was never given. Such a
+// record used to be skipped without a word.
 func (s *OffsetStore) loadPersistedGroups() error {
 	s.groupMu.Lock()
 	defer s.groupMu.Unlock()
 
 	iter, err := s.db.NewIter(&pebble.IterOptions{
 		LowerBound: []byte(groupMetaKeyPrefix),
-		UpperBound: []byte(groupMetaKeyPrefix + "~"),
+		UpperBound: prefixEnd(groupMetaKeyPrefix),
 	})
 	if err != nil {
 		return err
@@ -272,17 +280,17 @@ func (s *OffsetStore) loadPersistedGroups() error {
 	defer iter.Close()
 
 	for iter.First(); iter.Valid(); iter.Next() {
+		// The key has the name as the client gave it.
+		groupID := string(iter.Key()[len(groupMetaKeyPrefix):])
 		data, err := iter.ValueAndErr()
 		if err != nil {
-			continue
+			return fmt.Errorf("read the record of consumer group %q: %w", groupID, err)
 		}
-		value := make([]byte, len(data))
-		copy(value, data)
-
 		var group types.ConsumerGroup
-		if err := json.Unmarshal(value, &group); err != nil {
-			continue
+		if err := json.Unmarshal(data, &group); err != nil {
+			return fmt.Errorf("the record of consumer group %q in %s does not decode; without it, events the group has not taken could be removed: %w", groupID, filepath.Join(s.dataDir, "consumer_offsets"), err)
 		}
+		group.GroupID = groupID
 		// Rebuild map pointers (json leaves nil maps if empty).
 		if group.CommittedOffsets == nil {
 			group.CommittedOffsets = make(map[int32]int64)
@@ -293,9 +301,9 @@ func (s *OffsetStore) loadPersistedGroups() error {
 		if group.Members == nil {
 			group.Members = make(map[string]*types.ConsumerMember)
 		}
-		s.groups[group.GroupID] = &group
+		s.groups[groupID] = &group
 	}
-	return nil
+	return iter.Error()
 }
 
 func (s *OffsetStore) flushPending() error {
