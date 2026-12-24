@@ -199,7 +199,7 @@ func fallbackSegmentMeta(path string, info os.FileInfo) (int64, int64, bool) {
 }
 
 func isProtectedDir(name string) bool {
-	return name == "raft" || name == "pebble" || name == "dedup" || name == "offsets" || name == "scheduler" || name == "cold_store" || name == "index" || name == "backups" || name == "consumer_offsets" || name == "consumer_groups" || name == "snapshot-staging" || name == "segments.old"
+	return name == "raft" || name == "pebble" || name == "dedup" || name == "offsets" || name == "scheduler" || name == "cold_store" || name == "index" || name == "backups" || name == "consumer_offsets" || name == "consumer_groups" || name == "snapshot-staging" || name == storage.ServedSnapshotDir || name == "segments.old"
 }
 
 func isWALSegment(path string) bool {
