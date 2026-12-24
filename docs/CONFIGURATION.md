@@ -243,6 +243,7 @@ exported. See [CDC](architecture/features/cdc.md).
 | `CRONOS_CDC_KAFKA_BROKERS` | empty | Comma-separated Kafka brokers; nonempty registers a CDC Kafka sink. |
 | `CRONOS_CDC_KAFKA_TOPIC` | `cronos-cdc` | Destination topic when the Kafka sink is configured. |
 | `CRONOS_CDC_WEBHOOK_URL` | empty | Nonempty registers an HTTP webhook CDC sink. |
+| `CRONOS_STATS_PRINT_INTERVAL_MS` | `30000` | Milliseconds between two rounds of the stats log line and of the per-partition gauges read with it. |
 | `CRONOS_REGIONS` | empty | Comma-separated `region=address` entries for experimental cross-region peers. Requires `--dev --experimental-features`. See [replication](architecture/features/replication.md). |
 
 ## Apply changes and SIGHUP limits
@@ -257,12 +258,11 @@ Windows has no usable SIGHUP reload path.
 | Re-read variable | Effect in the running server |
 |---|---|
 | `CRONOS_MAX_CREDITS` | Existing dispatchers keep their startup value; partitions constructed later use the new config. |
-| `CRONOS_ACK_TIMEOUT` | Same dispatcher limitation. Startup takes durations such as `30s`; the reload parser instead takes integer seconds. |
+| `CRONOS_ACK_TIMEOUT` | Same dispatcher limitation. |
 | `CRONOS_MAX_RETRIES` | Existing dispatchers keep their startup value; new partitions use the new config. |
 | `CRONOS_CB_FAILURE_THRESHOLD` | Existing delivery breakers keep their startup value; new partitions use the new config. |
 | `CRONOS_LOAD_SHEDDING_THRESHOLD` | Admission reads the shared field on each check, so this value can affect existing partitions. This does not provide coordinated reload of the other limits. |
 | `CRONOS_TRACING_SAMPLE_RATIO` | The tracer was constructed at startup and keeps its original sampler. |
-| `CRONOS_STATS_PRINT_INTERVAL_MS` | Reload-only variable; the running stats ticker keeps its startup interval. There is no startup flag for it. |
 
 The listener registers no component-update callbacks in `cmd/api/main.go`.
 Its parsers also differ from startup validation. Use a restart rather than

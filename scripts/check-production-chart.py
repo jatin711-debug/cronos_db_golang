@@ -38,6 +38,12 @@ def check(ephemeral=False, separate_backup=False):
     assert "--cluster-bootstrap" in app["args"][0]
     assert "--cluster-seeds" not in app["args"][0]
     assert pod["terminationGracePeriodSeconds"] > 60
+    rules = next(d for d in docs if d and d["kind"] == "PrometheusRule")
+    alerts = {r["alert"]: r["expr"] for g in rules["spec"]["groups"] for r in g["rules"]}
+    # Every replica exports the metrics of a log, only the leader those of its
+    # followers. Matching the two by partition alone finds several series for
+    # each, which Prometheus refuses to evaluate, so the alert never fired.
+    assert alerts["CronosDBReplicationLagHigh"].endswith(" > 10000"), alerts["CronosDBReplicationLagHigh"]
     assert app["startupProbe"]["httpGet"]["path"] == "/health"
     # The HTTP port carries the admin API: in production it is served over
     # TLS, and the probes have to speak it.

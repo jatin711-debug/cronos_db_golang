@@ -218,7 +218,7 @@ certificate signed by the cluster's CA when the server runs with
 |---|---|---|---|
 | `admin topology` | Nodes, and each partition's leader, replicas, in-sync replicas and high watermark. Check placement and replica health | public | `admin` |
 | `admin partition-health <id>` | A partition's high watermark, segments, timers, ready events, cold-store entries and replay error on this node. Check one partition | public | `admin` |
-| `admin replication-lag [<id>]` | Leader high watermark and each follower's offset, lag and in-sync state. Check that followers keep up | public | `admin` |
+| `admin replication-lag [<id>]` | End of the leader's log and each follower's offset, lag and in-sync state. Check that followers keep up | public | `admin` |
 | `admin consumer-groups list` | Consumer groups on every partition of this node, with member count | public | `admin` |
 | `admin consumer-group-lag <group> <id>` | A group's committed offset, the partition's high watermark, and the lag between them. Check that consumers keep up | public | `admin` |
 | `admin schema-list` | Topics with a schema, their latest version and compatibility mode | public | `admin` |

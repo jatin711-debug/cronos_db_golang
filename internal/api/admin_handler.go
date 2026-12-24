@@ -451,12 +451,17 @@ func (h *AdminServiceHandler) replicationLag(ctx context.Context, pid int32, all
 
 // buildLagResponse constructs a ReplicationLagResponse for a single local
 // partition leader. Exported only via package scope.
+//
+// Followers are measured against the end of the leader's log. The high
+// watermark is where the slowest in-sync follower is: measured against that,
+// followers were shown as nearly caught up, and all of them as caught up once
+// none was in sync any more.
 func buildLagResponse(pid int32, l interface {
-	GetHighWatermark() int64
+	LogEnd() int64
 	GetFollowerOffsets() map[string]int64
 	GetInSyncReplicas() []string
 }) *types.ReplicationLagResponse {
-	hwm := l.GetHighWatermark()
+	hwm := l.LogEnd()
 	isr := l.GetInSyncReplicas()
 	isrSet := make(map[string]struct{}, len(isr))
 	for _, id := range isr {
@@ -551,8 +556,8 @@ func (h *AdminServiceHandler) ListConsumerGroups(
 	return &types.AdminListConsumerGroupsResponse{Groups: groups}, nil
 }
 
-// GetConsumerGroupLag returns the committed-vs-high-watermark lag for a
-// single (group_id, partition_id) pair. Returns committed_offset = -1
+// GetConsumerGroupLag returns how many entries of the partition's log the
+// group has not finished with, for a single (group_id, partition_id) pair. Returns committed_offset = -1
 // and lag = -1 when the group has not committed on this partition or
 // the partition is not local.
 func (h *AdminServiceHandler) GetConsumerGroupLag(
@@ -594,11 +599,7 @@ func (h *AdminServiceHandler) GetConsumerGroupLag(
 		return resp, nil
 	}
 	resp.CommittedOffset = off
-	lag := resp.PartitionHighWatermark - off
-	if lag < 0 {
-		lag = 0
-	}
-	resp.Lag = lag
+	resp.Lag = p.ConsumerLag(off)
 	return resp, nil
 }
 

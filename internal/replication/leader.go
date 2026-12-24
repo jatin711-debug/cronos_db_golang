@@ -369,6 +369,7 @@ func (l *Leader) RemoveFollower(id string) error {
 		return fmt.Errorf("follower %s not found", id)
 	}
 	delete(l.followers, id)
+	replicationLag.DeleteLabelValues(id, l.partitionLabel())
 	l.mu.Unlock()
 
 	follower.mu.Lock()

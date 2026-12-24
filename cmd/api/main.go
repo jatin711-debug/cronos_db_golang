@@ -822,20 +822,10 @@ func run() int {
 					}
 
 					if p.ConsumerGroup != nil && p.Wal != nil {
-						hwm := p.Wal.GetHighWatermark()
 						for _, group := range p.ConsumerGroup.ListGroups() {
-							var lag int64
 							for _, part := range group.Partitions {
-								committed := group.CommittedOffsets[part]
-								if committed < 0 {
-									committed = -1
-								}
-								partLag := hwm - committed
-								if partLag < 0 {
-									partLag = 0
-								}
-								lag += partLag
-								metrics.SetConsumerGroupMetrics(group.GroupID, strconv.FormatInt(int64(part), 10), partLag, len(group.Members))
+								lag := p.ConsumerLag(group.CommittedOffsets[part])
+								metrics.SetConsumerGroupMetrics(group.GroupID, strconv.FormatInt(int64(part), 10), lag, len(group.Members))
 							}
 						}
 					}

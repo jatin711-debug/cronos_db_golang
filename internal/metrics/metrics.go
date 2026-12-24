@@ -100,7 +100,7 @@ var (
 	consumerGroupLag = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "cronos_consumer_group_lag",
-			Help: "Consumer group lag (high_watermark - committed_offset) per group and partition",
+			Help: "Entries of the partition log the consumer group has not finished with, per group and partition",
 		},
 		[]string{"group", "partition"},
 	)
