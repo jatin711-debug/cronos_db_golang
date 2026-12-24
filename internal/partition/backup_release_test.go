@@ -120,3 +120,57 @@ func TestReleaseWaitsForABackupThatIsUsingThePartition(t *testing.T) {
 		t.Fatal("partition 1 is still loaded after its release")
 	}
 }
+
+// While a backup copies the logs, the partitions go on: retention may remove
+// segments that are being copied. It used to wait until the backup had copied
+// the partition's log, which on a leader is with the lock held that publishes
+// take, and the backup still holds what it cut.
+func TestBackupDoesNotHoldUpRetention(t *testing.T) {
+	pm := startBackupTestNode(t, t.TempDir())
+	want := map[int32]int{}
+	for _, p := range pm.ListPartitions() {
+		want[p.ID] = len(populate(t, p))
+	}
+	backupCopying = func() {
+		done := make(chan error, 1)
+		go func() {
+			for _, p := range pm.ListPartitions() {
+				// Everything the backup is about to copy goes.
+				if err := p.Wal.ResetTo(p.Wal.GetNextOffset()); err != nil {
+					done <- err
+					return
+				}
+			}
+			done <- nil
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("remove the logs: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("removing log segments waits for the backup to copy them")
+		}
+	}
+	t.Cleanup(func() { backupCopying = nil })
+
+	backup := filepath.Join(t.TempDir(), "backup")
+	if err := pm.Backup(backup); err != nil {
+		t.Fatalf("backup: %v", err)
+	}
+	restored := t.TempDir()
+	if _, err := storage.RestoreBackup(backup, restored, storage.RestoreOptions{}); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	again := startBackupTestNode(t, restored)
+	for _, p := range again.ListPartitions() {
+		if got := int(p.Wal.GetNextOffset()); got == 0 || got < want[p.ID] {
+			t.Errorf("partition %d: the restored log ends at %d, want at least the %d events in it at the cut", p.ID, got, want[p.ID])
+		}
+	}
+	for _, p := range pm.ListPartitions() {
+		if left, _ := os.ReadDir(filepath.Join(p.DataDir, storage.ServedSnapshotDir)); len(left) > 0 {
+			t.Errorf("partition %d: %d directories left by the backup", p.ID, len(left))
+		}
+	}
+}

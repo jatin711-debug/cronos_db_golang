@@ -2,6 +2,7 @@ package storage
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -9,9 +10,9 @@ import (
 
 // ServedSnapshotDir is the directory below a partition's data directory in
 // which a node keeps, for as long as it sends a snapshot of the partition to
-// another node, the files it sends (CheckpointCut.Link). Nothing in it belongs
-// to the partition, and what a crash leaves in it is removed when the partition
-// is opened again.
+// another node or backs the partition up, the files it reads for that
+// (CheckpointCut.Link). Nothing in it belongs to the partition, and what a
+// crash leaves in it is removed when the partition is opened again.
 const ServedSnapshotDir = "snapshot-serving"
 
 // linkFile is os.Link; tests replace it to stand for a filesystem without
@@ -80,4 +81,32 @@ func (c *CheckpointCut) Link(dest string) (files []CheckpointFile, last int64, e
 		files = append(files, src)
 	}
 	return files, c.last, nil
+}
+
+// CopyLinked copies the files Link made available into dest, each up to where
+// it ended at the cut, and syncs them.
+func CopyLinked(files []CheckpointFile, dest string) error {
+	dirs := []string{filepath.Join(dest, "segments"), filepath.Join(dest, "index")}
+	for _, dir := range dirs {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+	}
+	for _, file := range files {
+		dir := dirs[0]
+		if file.IsIndex {
+			dir = dirs[1]
+		}
+		if err := copyFilePrefix(file.Path, filepath.Join(dir, file.Filename), file.Size); err == io.EOF {
+			return fmt.Errorf("copy %s: the log was cut short after the copy of it began", file.Filename)
+		} else if err != nil {
+			return fmt.Errorf("copy %s: %w", file.Filename, err)
+		}
+	}
+	for _, dir := range append(dirs, dest) {
+		if err := SyncDirectory(dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
