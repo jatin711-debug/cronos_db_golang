@@ -56,8 +56,6 @@ type DedupManager interface {
 type ConsumerManager interface {
 	// Subscribe creates a subscription for the given request.
 	Subscribe(request *types.SubscribeRequest) (*consumer.Subscription, error)
-	// Ack acknowledges a delivery and advances the committed offset.
-	Ack(request *types.AckRequest) error
 	// GetCommittedOffset returns the group's committed offset for a partition.
 	GetCommittedOffset(groupID string, partitionID int32) (int64, error)
 	// LeaveGroup removes a member from a consumer group.

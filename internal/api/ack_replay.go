@@ -98,26 +98,30 @@ const maxAckBatch = 256
 // caller, and that the caller may still read its topic. It returns the
 // partition, the consumer group and the records of the delivery.
 func (h *EventServiceHandler) validateAck(ctx context.Context, subject string, req *types.AckRequest) (*partition.Partition, string, []*types.Event, error) {
-	parts := strings.SplitN(req.GetDeliveryId(), ":", 3)
-	if len(parts) != 3 {
-		return nil, "", nil, fmt.Errorf("invalid delivery ID")
+	// The ID is <group>:<partition>:<subscription>-<offset>, and the names may
+	// contain colons: the partition is the one that knows the delivery.
+	parts := strings.Split(req.GetDeliveryId(), ":")
+	refusal := fmt.Errorf("invalid delivery ID")
+	for i := 1; i < len(parts)-1; i++ {
+		pid, err := strconv.ParseInt(parts[i], 10, 32)
+		if err != nil {
+			continue
+		}
+		p, err := h.partitionManager.GetInternalPartition(int32(pid))
+		if err == nil {
+			var group, topic string
+			var events []*types.Event
+			group, topic, events, err = p.Dispatcher.ValidateAck(req.DeliveryId, subject, req.NextOffset, req.Success)
+			if err == nil {
+				if err := h.checkTopicAuth(ctx, topic, "subscribe"); err != nil {
+					return nil, "", nil, err
+				}
+				return p, group, events, nil
+			}
+		}
+		refusal = err
 	}
-	pid, err := strconv.ParseInt(parts[1], 10, 32)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	p, err := h.partitionManager.GetInternalPartition(int32(pid))
-	if err != nil {
-		return nil, "", nil, err
-	}
-	group, topic, events, err := p.Dispatcher.ValidateAck(req.DeliveryId, subject, req.NextOffset, req.Success)
-	if err == nil {
-		err = h.checkTopicAuth(ctx, topic, "subscribe")
-	}
-	if err != nil {
-		return nil, "", nil, err
-	}
-	return p, group, events, nil
+	return nil, "", nil, refusal
 }
 
 // releaseAckedCredits gives back the credits of the delivery an ack names as
