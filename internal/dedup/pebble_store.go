@@ -109,13 +109,16 @@ func (p *PebbleStore) CheckAndStore(messageID string, offset int64) (bool, error
 	}
 	p.pendingMu.RUnlock()
 
-	// 2. Check PebbleDB.
-	_, closer, err := p.db.Get(key)
+	// 2. Check PebbleDB. A claim an earlier run left behind is nobody's: this
+	// one takes its place.
+	value, closer, err := p.db.Get(key)
 	if err == nil {
+		abandoned := p.isAbandonedClaim(value)
 		closer.Close()
-		return true, nil // Already exists
-	}
-	if err != pebble.ErrNotFound {
+		if !abandoned {
+			return true, nil // Already exists
+		}
+	} else if err != pebble.ErrNotFound {
 		return false, fmt.Errorf("check key: %w", err)
 	}
 
@@ -257,6 +260,39 @@ func (p *PebbleStore) DeleteIf(messageID string, stored int64) (bool, error) {
 func (p *PebbleStore) isAbandonedClaim(value []byte) bool {
 	offset, _, createdTS, err := p.parseValue(value)
 	return err == nil && offset == ClaimedOffset && createdTS < p.openedAt
+}
+
+// dropAbandoned deletes those of keys that still hold an abandoned claim, and
+// returns how many. The keys come from a snapshot: an ID claimed or recorded
+// since then is kept.
+func (p *PebbleStore) dropAbandoned(keys [][]byte) (int, error) {
+	p.claimMu.Lock()
+	defer p.claimMu.Unlock()
+	batch := p.db.NewBatch()
+	defer batch.Close()
+	dropped := 0
+	for _, key := range keys {
+		value, closer, err := p.db.Get(key)
+		if err == pebble.ErrNotFound {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("get key: %w", err)
+		}
+		abandoned := p.isAbandonedClaim(value)
+		closer.Close()
+		if !abandoned {
+			continue
+		}
+		if err := batch.Delete(key, nil); err != nil {
+			return 0, fmt.Errorf("delete key: %w", err)
+		}
+		dropped++
+	}
+	if err := batch.Commit(pebble.NoSync); err != nil {
+		return 0, fmt.Errorf("commit deletes: %w", err)
+	}
+	return dropped, nil
 }
 
 // GetOffset returns the stored WAL offset for messageID, checking pending first.

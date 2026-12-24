@@ -34,7 +34,8 @@ Deduplication prevents duplicate message processing while keeping publish latenc
   rebuilds it from Pebble once its false-positive rate over checks of absent
   IDs exceeds 5%. Until the rebuild has read Pebble, every check goes to
   Pebble, and a claim made meanwhile adds its ID to the filter itself; claims
-  pause only while the filter is emptied and a snapshot is taken. Before 1.0
+  pause only while the filter is emptied and a snapshot is taken. The same
+  rebuild fills the filter at partition start. Before 1.0
   maintenance emptied the filter and left it empty, so a retry of an accepted
   ID was taken for new, and its rate was taken over "maybe" answers alone,
   which ordinary traffic puts near 100%. A filter that stays full after a
