@@ -229,15 +229,24 @@ type ConsumerConfig struct {
 
 	// HeartbeatInterval is how often optional OnHeartbeat callbacks fire while connected.
 	HeartbeatInterval time.Duration
-	// OnJoin is called when a subscription successfully connects.
+	// OnJoin is called once the server has accepted the subscription: with the
+	// first delivery, before its handler, or when the subscription is still
+	// open after a moment and the node answers another request. A subscription
+	// the server refuses, for example because the node does not lead the
+	// partition, or whose node does not answer, is reported to OnReconnect
+	// only. The On callbacks of a subscription may run on different goroutines.
 	OnJoin func(context.Context, Assignment)
-	// OnLeave is called when a subscription disconnects cleanly or on shutdown.
+	// OnLeave is called when a subscription that OnJoin was called for ends, for
+	// whatever reason.
 	OnLeave func(context.Context, Assignment)
-	// OnHeartbeat is called periodically while the stream is alive.
+	// OnHeartbeat is called every HeartbeatInterval while an accepted
+	// subscription is open.
 	OnHeartbeat func(context.Context, Assignment)
-	// OnAssigned is called when a partition assignment is established.
+	// OnAssigned is called when a partition is assigned: right after OnJoin, or
+	// with the first delivery when the server chooses the partition.
 	OnAssigned func(context.Context, Assignment)
-	// OnRevoked is called when an assignment is lost (e.g. before reconnect).
+	// OnRevoked is called when a subscription that OnAssigned was called for
+	// ends (e.g. before a reconnect).
 	OnRevoked func(context.Context, Assignment)
 	// OnReconnect is called before each reconnect attempt with attempt number and last error.
 	OnReconnect func(context.Context, int, error)
