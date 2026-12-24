@@ -101,9 +101,11 @@ type Config struct {
 
 	// ConnectionsPerNode is how many pooled gRPC connections to keep per node address.
 	ConnectionsPerNode int
-	// DialTimeout bounds how long Dial waits when opening a connection.
+	// DialTimeout bounds one attempt to connect to a node. Dial returns as soon
+	// as one bootstrap node has answered and does not wait for the others.
 	DialTimeout time.Duration
-	// RequestTimeout is the default per-RPC timeout when the call context has no deadline.
+	// RequestTimeout is the default per-RPC timeout when the call context has no
+	// deadline. With one, a single request may take all the time that is left.
 	RequestTimeout time.Duration
 
 	// ResolveDNS enables DNS resolution of bootstrap addresses when true.

@@ -1,5 +1,12 @@
 # =============================================================================
 # CronosDB Docker Compose - Development & Production
+#
+# The single node and the first cluster node both publish ports 9000 and 8080
+# of the host, so only one of the two setups can run at a time. Name the
+# services to start; "docker compose up" without names starts both and fails:
+#
+#   docker compose up -d cronos-single
+#   docker compose up -d cronos-node1 cronos-node2 cronos-node3
 # =============================================================================
 
 services:
