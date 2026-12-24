@@ -121,9 +121,9 @@ the refusal reaches `OnReconnect`, and `Subscribe` does not return unless
 subscription, before the handler gets its first delivery, and `OnLeave` and
 `OnRevoked` when such a subscription ends. A subscription that is refused, as by
 a node that no longer leads the partition, reaches only `OnReconnect`. A server
-need not say anything when it accepts a subscription and has nothing to deliver.
-The consumer then takes it as accepted when it is still open after 250 ms and
-the node answers another request.
+up to v1.0.0-rc.1 says nothing when it accepts a subscription and has nothing to
+deliver. The consumer then takes it as accepted when it is still open after
+250 ms and the node answers another request.
 
 See the SDK reference for checkpoint stores, retries, and flow-control options.
 
