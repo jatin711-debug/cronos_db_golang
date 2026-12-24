@@ -216,6 +216,9 @@ type PartitionManager struct {
 	// when there is none.
 	diskGuard       *DiskGuard
 	schedulerBudget *scheduler.MemoryBudget
+	// peers holds the connections over which other nodes are asked where
+	// their replicas stand.
+	peers *replication.Peers
 }
 
 // tenantAccountant is the minimal interface needed for delivery callbacks.
@@ -232,6 +235,7 @@ func NewPartitionManager(nodeID string, config *types.Config) *PartitionManager 
 	}
 	pm := &PartitionManager{
 		schedulerBudget: scheduler.NewMemoryBudget(budgetBytes),
+		peers:           replication.NewPeers(),
 		partitions:      make(map[int32]*Partition),
 		nodeID:          nodeID,
 		config:          config,

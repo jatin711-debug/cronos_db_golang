@@ -683,7 +683,7 @@ func (pm *PartitionManager) RemoteReplicaPosition(ctx context.Context, addr stri
 }
 
 func (pm *PartitionManager) remoteReplicaPosition(ctx context.Context, addr string, partitionID int32, fenceEpoch int64) (ReplicaPosition, error) {
-	resp, err := replication.QueryPosition(ctx, addr, partitionID, fenceEpoch, pm.replicationTLSConfig())
+	resp, err := pm.peers.Position(ctx, addr, partitionID, fenceEpoch, pm.replicationTLSConfig())
 	if err != nil {
 		return ReplicaPosition{}, err
 	}

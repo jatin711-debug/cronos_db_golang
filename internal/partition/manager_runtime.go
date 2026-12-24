@@ -391,6 +391,7 @@ func (pm *PartitionManager) Close() error {
 	if err := pm.StopAllPartitions(); err != nil {
 		errs = append(errs, err)
 	}
+	pm.peers.Close()
 	if pm.fsyncCoalescer != nil {
 		pm.fsyncCoalescer.Close()
 		pm.fsyncCoalescer = nil
