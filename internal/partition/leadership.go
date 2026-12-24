@@ -386,7 +386,9 @@ func (pm *PartitionManager) replayForPromotion(partition *Partition) error {
 	// replicated, and has recovered the dedup store either way: the walk and
 	// the recovery are needed here only for a partition that was running.
 	if wasStarted || partition.replicated {
-		pm.replayWALTimers(partition)
+		if err := pm.replayWALTimers(partition); err != nil {
+			return err
+		}
 	}
 	if wasStarted {
 		if err := pm.recoverDedupFromWAL(partition); err != nil {

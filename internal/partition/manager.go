@@ -95,8 +95,14 @@ type Partition struct {
 	// holdStores. closePartition takes it for writing before closing a store.
 	storesMu     sync.RWMutex
 	storesClosed bool
-	// replayErr holds the last WAL timer-replay error, if any.
+	// replayErr is an error that has failed the log as well. timersErr and
+	// dedupErr say how the last attempt to recover the timers and the message
+	// IDs from the log ended (see GetReplayError and recoverAgain).
 	replayErr atomic.Pointer[error]
+	timersErr atomic.Pointer[error]
+	dedupErr  atomic.Pointer[error]
+	// recovering says that recoverAgain is at work on this partition.
+	recovering atomic.Bool
 	// replicated is true for a partition of a cluster or with more than one
 	// replica. Its log is pruned from the start only, by its leader, and the
 	// other replicas follow (see retention.go). Immutable.
