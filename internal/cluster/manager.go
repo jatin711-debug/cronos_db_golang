@@ -36,6 +36,13 @@ type Manager struct {
 	// syncCh coalesces rebalance-triggered Raft metadata sync requests so
 	// Router.watchMembershipEvents never blocks on slow Raft/RPC calls.
 	syncCh chan struct{}
+	// votersCh has the Raft leader compare the voters with the members now
+	// (kickVoters). votersMu is held while a node is made a voter or removed
+	// from the cluster. voterProblems is why a member is not a voter yet, by
+	// node ID, as last logged; only voterTasks uses it.
+	votersCh      chan struct{}
+	votersMu      sync.Mutex
+	voterProblems map[string]string
 	// leadershipMu serializes the Raft leader's decisions about assignments.
 	// They are triggered from a ticker and from membership callbacks, and each
 	// decision must see the result of the one before it.
@@ -157,6 +164,7 @@ func NewManager(cfg *Config) *Manager {
 		stopCh:             make(chan struct{}),
 		reconcileCh:        make(chan struct{}, 1),
 		syncCh:             make(chan struct{}, 1),
+		votersCh:           make(chan struct{}, 1),
 		ctx:                ctx,
 		cancel:             cancel,
 	}
@@ -311,30 +319,9 @@ func (m *Manager) Start() error {
 	m.noteMembershipChange()
 	membership.OnJoin(func(node *Node) {
 		m.noteMembershipChange()
-		// When a new node joins via gossip, add it to Raft if we're the leader
-		if raftNode != nil && raftNode.IsLeader() && node.RaftAddr != "" && m.admitsVoter(node) {
-			log.Printf("[CLUSTER] Adding node %s to Raft cluster at %s", node.ID, node.RaftAddr)
-			// Retry with exponential backoff — the target node may still be booting
-			var lastErr error
-			for attempt := 1; attempt <= 3; attempt++ {
-				if err := raftNode.Join(node.ID, node.RaftAddr); err != nil {
-					lastErr = err
-					backoff := time.Duration(attempt) * time.Second
-					log.Printf("[CLUSTER] Raft join attempt %d/3 failed for %s: %v (retrying in %v)", attempt, node.ID, err, backoff)
-					timer := time.NewTimer(backoff)
-					select {
-					case <-m.ctx.Done():
-						timer.Stop()
-						return
-					case <-timer.C:
-					}
-					continue
-				}
-				log.Printf("[CLUSTER] Successfully added node %s to Raft cluster", node.ID)
-				return
-			}
-			log.Printf("[CLUSTER] Warning: Failed to add node %s to Raft after 3 attempts: %v", node.ID, lastErr)
-		}
+		// If this node is the Raft leader, the new one becomes a voter now
+		// rather than at the next check; see voters.go.
+		m.kickVoters()
 	})
 
 	// A node leaves the list of members when it is removed (RemoveNode), which
@@ -374,6 +361,9 @@ func (m *Manager) Start() error {
 	m.starting = false
 	m.started = true
 	m.bgWG.Add(1)
+	if raftNode != nil {
+		m.bgWG.Add(1)
+	}
 	m.mu.Unlock()
 
 	rt.Start()
@@ -383,6 +373,12 @@ func (m *Manager) Start() error {
 		defer m.bgWG.Done()
 		m.leaderTasks()
 	}()
+	if raftNode != nil {
+		go func() {
+			defer m.bgWG.Done()
+			m.voterTasks(raftNode)
+		}()
+	}
 
 	log.Printf("[CLUSTER] Cluster manager started")
 
@@ -910,6 +906,9 @@ func (m *Manager) RemoveNode(nodeID string) error {
 	if !raftNode.IsLeader() {
 		return ErrNotCoordinator
 	}
+	// No node is made a voter between here and the end of the removal.
+	m.votersMu.Lock()
+	defer m.votersMu.Unlock()
 
 	voters, err := raftNode.Voters()
 	if err != nil {

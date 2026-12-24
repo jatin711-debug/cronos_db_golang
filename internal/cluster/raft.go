@@ -270,7 +270,11 @@ func (n *RaftNode) Bootstrap() error {
 	return nil
 }
 
-// Join adds nodeID at addr as a Raft voter. Must be called on the current leader.
+// Join makes nodeID a Raft voter at addr. Must be called on the current leader.
+//
+// A voter that is now at another address is given it in one step. It used to
+// be removed and added again: for as long as that took it did not count
+// towards the majority, and it was no voter at all if the second step failed.
 func (n *RaftNode) Join(nodeID, addr string) error {
 	log.Printf("[RAFT] Requesting to join node %s at %s", nodeID, addr)
 
@@ -281,20 +285,13 @@ func (n *RaftNode) Join(nodeID, addr string) error {
 
 	// Check if already joined
 	for _, srv := range configFuture.Configuration().Servers {
-		if srv.ID == raft.ServerID(nodeID) {
-			if srv.Address == raft.ServerAddress(addr) {
-				log.Printf("[RAFT] Node %s already member of cluster", nodeID)
-				return nil
-			}
-			// Node exists but with different address, remove it first
-			future := n.raft.RemoveServer(srv.ID, 0, 10*time.Second)
-			if err := future.Error(); err != nil {
-				return fmt.Errorf("remove existing server: %w", err)
-			}
+		if srv.ID == raft.ServerID(nodeID) && srv.Suffrage == raft.Voter && srv.Address == raft.ServerAddress(addr) {
+			log.Printf("[RAFT] Node %s already member of cluster", nodeID)
+			return nil
 		}
 	}
 
-	// Add as voter
+	// Add as voter, or change the address of one
 	future := n.raft.AddVoter(raft.ServerID(nodeID), raft.ServerAddress(addr), 0, 10*time.Second)
 	if err := future.Error(); err != nil {
 		return fmt.Errorf("add voter: %w", err)
