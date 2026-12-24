@@ -7,6 +7,7 @@ The partition module is the core execution unit that groups WAL, scheduler, dedu
 ## Key Files
 
 - [internal/partition/manager.go](../../../internal/partition/manager.go) — partition lifecycle, creation/routing, admission control, and release/shutdown.
+- [internal/partition/settling.go](../../../internal/partition/settling.go) — the mark of a partition that is being opened, started or promoted, and who waits for it.
 - [internal/partition/leadership.go](../../../internal/partition/leadership.go) — leader promotion/demotion, epoch fencing, follower wiring, replica position queries, and `SyncPartitionFromLeader` (bulk install trigger).
 - [internal/partition/replay.go](../../../internal/partition/replay.go) — WAL dedup recovery (`recoverDedupFromWAL`), timer replay (`replayWALTimers`), and periodic compaction dispatch.
 - [internal/partition/status.go](../../../internal/partition/status.go) — manager stats, replica offset/ISR inspection, leader reports, and partition load status.
@@ -33,8 +34,10 @@ The partition module is the core execution unit that groups WAL, scheduler, dedu
 - **Standalone** mode creates all partitions at startup; **cluster** mode creates partition 0 for shared state and **lazy-creates** others on first use.
 - Create path wires **`NewDeadLetterQueue` + `NewDispatcherWithDLQ`** so delivery failures are durable.
 - Start path runs **dedup WAL recovery** and **WAL timer replay** (`replayWALTimers`): only events whose time has not come are scheduled again. Events already due stay in the log; each subscription reads what its group has not finished from the log at its consumers' pace (`redriveRetained` in [handlers.go](../../../internal/api/handlers.go)), so a restart does not load the undelivered backlog into memory.
+- Opening, starting and promoting a partition read its log, which takes as long as the log is long. The manager lock is not held for it: the partition is marked, requests for it wait until the mark is gone, and the node's other partitions go on. At most two partitions (`maxLogWalks`) are read at a time, for the memory it takes; the next ones wait for a turn.
 - Partition storage uses WAL v2 and default fsync mode `batch`.
 - Epoch handling fences stale leaders; `ReplicateMu` preserves offset order on the RF>1 write path only.
+- A pruning pass reads the segments that may go without `ReplicateMu` or the lifecycle gate, and takes them to remove a segment or to move an event. Between the two it holds `pruneMu`, which comes before both.
 - Admission control and disk monitor prevent overload and trigger emergency compaction.
 - `--event-lifecycle` enables future-event state queries, cancellation and
   rescheduling. The disk-backed index tracks heads without payloads and is

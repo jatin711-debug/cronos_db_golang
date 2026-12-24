@@ -83,6 +83,7 @@ type WAL struct {
 	partitionLabel string // cached string form of partitionID for metrics
 	segments       []*Segment
 	activeSegment  *Segment
+	closed         bool         // set by Close; no append after it
 	nextOffset     atomic.Int64 // next offset to assign; reserved outside w.mu
 	highWatermark  int64        // highest offset appended (inclusive), synced or not
 	appendSeq      atomic.Int64 // next offset that must be appended (in-order writes)
@@ -142,6 +143,10 @@ type WAL struct {
 // reopened, which reads what the disk holds. The server stops when a log fails
 // (see LogFailed), so that it is restarted and other replicas take over.
 var ErrLogFailed = errors.New("log stopped taking writes after a write to disk failed")
+
+// ErrLogClosed is returned for an append to a log after Close. The events are
+// not in the log.
+var ErrLogClosed = errors.New("log is closed")
 
 // AppendedError is returned by an append whose events are in the log, at the
 // offsets the append gave them, although something after writing them failed.
@@ -518,6 +523,7 @@ func (w *WAL) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	w.closed = true
 	var errs []error
 
 	if w.activeSegment != nil {

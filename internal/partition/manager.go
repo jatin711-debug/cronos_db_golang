@@ -56,9 +56,10 @@ type Partition struct {
 	// RF=1 / non-leader partitions (ReplLeader == nil) never acquire it, keeping
 	// the single-node fast path fully pipelined.
 	ReplicateMu sync.Mutex
-	// leader is true while this node leads the partition. Promotion and
-	// demotion change it with the manager lock held; a replication append and a
-	// position request read it without that lock, so it is atomic.
+	// leader is true while this node leads the partition. Promotion changes it
+	// while the partition is marked (see settling.go), demotion with the manager
+	// lock held; a replication append and a position request read it without
+	// either, so it is atomic.
 	leader atomic.Bool
 	// epoch is the highest leadership epoch this replica has accepted: the
 	// cluster-assigned term used for split-brain fencing. Replication appends,
@@ -211,6 +212,11 @@ type PartitionManager struct {
 	releasing map[int32]bool
 	// closing is set once Close has begun. Guarded by mu.
 	closing bool
+	// settling marks partitions that are being opened, started or promoted
+	// (see settling.go). Guarded by mu. logWalks holds an entry for each of them
+	// that is reading its log.
+	settling map[int32]*settling
+	logWalks chan struct{}
 	// snapshotThreshold and snapshotRequest are set by SetSnapshotCatchUp.
 	// Guarded by mu.
 	snapshotThreshold int64
@@ -240,6 +246,8 @@ func NewPartitionManager(nodeID string, config *types.Config) *PartitionManager 
 		schedulerBudget: scheduler.NewMemoryBudget(budgetBytes),
 		peers:           replication.NewPeers(),
 		partitions:      make(map[int32]*Partition),
+		settling:        make(map[int32]*settling),
+		logWalks:        make(chan struct{}, maxLogWalks),
 		nodeID:          nodeID,
 		config:          config,
 		splitting:       make(map[int32]bool),
@@ -254,7 +262,7 @@ func NewPartitionManager(nodeID string, config *types.Config) *PartitionManager 
 // SetTenantAccountant configures the tenant accountant for delivery tracking.
 // It also applies the callback to all existing partition dispatchers.
 func (pm *PartitionManager) SetTenantAccountant(ta tenantAccountant) {
-	pm.mu.Lock()
+	pm.lockAllSettled()
 	defer pm.mu.Unlock()
 	pm.tenantAccountant = ta
 	for _, p := range pm.partitions {
@@ -440,7 +448,7 @@ func (pm *PartitionManager) IsSplitting(partitionID int32) bool {
 
 // SetPartitionBounds updates a partition's key range boundaries.
 func (pm *PartitionManager) SetPartitionBounds(partitionID int32, minKey, maxKey string) error {
-	pm.mu.Lock()
+	pm.lockSettled(partitionID)
 	defer pm.mu.Unlock()
 	p, exists := pm.partitions[partitionID]
 	if !exists {
@@ -454,7 +462,7 @@ func (pm *PartitionManager) SetPartitionBounds(partitionID int32, minKey, maxKey
 
 // GetPartitionBounds returns the boundaries for a partition.
 func (pm *PartitionManager) GetPartitionBounds(partitionID int32) (string, string, error) {
-	pm.mu.RLock()
+	pm.rLockSettled(partitionID)
 	defer pm.mu.RUnlock()
 	p, exists := pm.partitions[partitionID]
 	if !exists {
