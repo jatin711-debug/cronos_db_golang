@@ -7,16 +7,17 @@ The delivery module moves scheduled events to subscribers with backpressure, ret
 ## Key Files
 
 - [internal/delivery/worker.go](../../../internal/delivery/worker.go) — scheduler-driven worker that drains ready events.
-- [internal/delivery/dispatcher.go](../../../internal/delivery/dispatcher.go) — 32-shard dispatcher with credit-based flow control.
+- [internal/delivery/dispatcher.go](../../../internal/delivery/dispatcher.go), [internal/delivery/dispatch.go](../../../internal/delivery/dispatch.go) — 32-shard dispatcher with credit-based flow control.
+- [internal/delivery/sender.go](../../../internal/delivery/sender.go) — the queue and sender of each subscription, and the end of one whose consumer stopped reading.
 - [internal/delivery/retry_queue.go](../../../internal/delivery/retry_queue.go) — non-blocking min-heap retry queue ordered by `retryAt`.
 - [internal/delivery/circuit_breaker.go](../../../internal/delivery/circuit_breaker.go) — per-subscription circuit breaker (Closed→Open→HalfOpen).
 - [internal/delivery/dlq.go](../../../internal/delivery/dlq.go), [internal/delivery/dlq_segment.go](../../../internal/delivery/dlq_segment.go), [internal/delivery/dlq_journal.go](../../../internal/delivery/dlq_journal.go) — append-only DLQ segments with crash-safe snapshot compaction (binary, CRC32, 64MB rotation).
-- [internal/delivery/expiry.go](../../../internal/delivery/expiry.go) — message expiry handling for time-bounded deliveries.
+- [internal/delivery/expiry.go](../../../internal/delivery/expiry.go) — the ack deadlines of the deliveries that consumers hold.
 
 ## Main Flow
 
 1. Worker is notified by scheduler when events become ready.
-2. Dispatcher sends deliveries through subscription streams.
+2. Dispatcher assigns deliveries to subscriptions, and each subscription's sender writes them to its stream.
 3. Ack success commits progress; failures move to retry queue.
 4. Retries use backoff and circuit breaker protections.
 5. Exhausted retries move to DLQ for inspection and replay.
@@ -26,12 +27,15 @@ The delivery module moves scheduled events to subscribers with backpressure, ret
 - **Lifecycle delivery gate:** canceled and superseded copies are suppressed,
   including stale wheel/ready-queue entries. A staged mutation freezes its
   predecessor without releasing retention; the successor cannot be delivered
-  until accepted. The active-state check and send share a gate with mutations.
+  until accepted. The active-state check shares a gate with mutations, which
+  is not held during the send; an event on its way to a consumer cannot be
+  changed.
   Acks always refer to the delivered physical offset. Lifecycle operations only
   change future work; they cannot recall work already sent to a consumer. See
   the [contract](../../RETENTION_AND_EVENT_LIFECYCLE.md).
 
-- Circuit breaker isolates unstable subscribers.
+- **A consumer that does not read holds up only itself.** Dispatching queues a delivery and never waits for a stream. One goroutine for each subscription writes its deliveries in the order they were dispatched, repeats included, and ends when none is left. What waits for a stream is bounded at 8 MiB for each subscription, besides its credits. A stream that does not take one message for the ack timeout, and at least 10 s, loses its subscription: the consumer gets `ResourceExhausted` and subscribes again, and its deliveries go back to the group without counting as an attempt. The ack deadline runs from when the stream has taken a delivery.
+- The circuit breaker pauses a subscription whose sends fail or whose consumer refuses deliveries (nack). A send that succeeds counts as a success, and so does an ack; a delivery that is not acknowledged in time counts as neither. After the pause every delivery is tried again: the first success closes the breaker and the first failure opens it again.
 - Retry queue is non-blocking and deadline ordered (no inline sleep in timeout loop).
 - Dispatcher sharding reduces lock contention in high concurrency.
 - **DLQ is constructed per partition** at create time (`NewEncryptedDeadLetterQueue` + `NewDispatcherWithDLQ` in `partition.Manager`) so poison messages are not silently dropped.
@@ -53,6 +57,7 @@ hand over is redelivered from the WAL.
 | Mechanism | Behavior |
 |-----------|----------|
 | Credits | No credit → the event is held back, counted in `cronos_dispatcher_backpressure_skips_total{reason="no_credits"}`, and its offset is queued for redrive |
+| Slow stream | Deliveries for a subscription that is behind with reading are held back beyond 8 MiB, counted with `reason="slow_stream"`, and queued for redrive |
 | In-flight cap | Cap hit → same, with `reason="in_flight_cap"` |
 | Worker queue | The worker keeps at most 10,000 ready events (64 MiB); the rest are queued for redrive for every group, `reason="worker_capacity"` |
 | Disconnect / failed send | Unacked deliveries of that subscriber are queued for redrive to the rest of its group, including those that timed out and were waiting to be sent to it again. A delivery that cannot be sent again goes back to the group the same way; neither counts as an attempt |
@@ -60,7 +65,7 @@ hand over is redelivered from the WAL.
 | Circuit breaker | Open circuit skips send without burning credits |
 | Poison path | After max retries → **DLQ**, and the event is recorded complete for the group so it is not delivered again. An attempt is a delivery the consumer failed, or did not acknowledge in time while still connected |
 
-Each subscription runs `redriveRetained` (`internal/api/handlers.go`), which reads
+Each subscription runs `redriveRetained` (`internal/api/subscribe.go`), which reads
 the WAL from three sources in priority order:
 
 1. **Queued ranges** — offsets the dispatcher reported as held back
@@ -95,9 +100,16 @@ range offered twice is not delivered twice.
 ### Operator guidance
 
 1. Watch `cronos_dispatcher_backpressure_skips_total`: it counts events deferred to
-   redrive. Sustained growth means consumers are slower than publishers.
+   redrive. Sustained growth means consumers are slower than publishers. With
+   the reason `slow_stream`, a consumer does not read what it is sent; the log
+   line `has not taken a delivery for ... and is ended` names it.
 2. Ensure consumers ack; acks return credits and resume redrive.
 3. Scale consumer concurrency or credits (`max_buffer_size`) when a backlog builds.
+4. Keep the credits below what a consumer handles within `--ack-timeout`. A
+   consumer that is sent more takes longer than that for the last of them: they
+   are delivered again while it works on them, an ack that arrives between two
+   attempts is refused, and after `--max-retries` events that the consumer did
+   handle are dead-lettered.
 
 Canonical cross-link: [ARCHITECTURE.md § Known Limitations](../../../ARCHITECTURE.md#known-limitations).
 
@@ -117,21 +129,25 @@ stateDiagram-v2
     direction LR
 
     [*] --> Pending
-    Pending --> Delivered: stream send ok
+    Pending --> Queued: assigned to a subscription
+    Queued --> Delivered: stream send ok
     Delivered --> Acked: ack success
     Acked --> [*]
 
-    Pending --> RetryQueued: send failed
+    Queued --> Pending: send failed or subscription ended
+    Delivered --> Pending: subscription ended
     Delivered --> RetryQueued: nack or ack timeout
-    RetryQueued --> Pending: retry_at reached
-    RetryQueued --> DLQ: max retries exceeded
+    RetryQueued --> Queued: retry_at reached
+    RetryQueued --> Pending: subscription ended
+    Delivered --> DLQ: nack or ack timeout after max retries
     DLQ --> [*]
 
     note right of RetryQueued
         The circuit breaker is per-subscription, not
         per-delivery: after the failure threshold it opens
-        (gating dispatch via CanTry), half-opens after the
-        open duration, and closes on a successful probe.
+        (gating dispatch via CanTry), lets deliveries
+        through again after the open duration, and closes
+        on the first success.
     end note
 ```
 
