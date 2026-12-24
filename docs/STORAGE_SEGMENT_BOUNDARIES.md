@@ -41,10 +41,13 @@ retention. Production full backups use coordinated checkpoint cuts.
 
 ## Interrupted operations
 
-A successor's original boundary stays in place until that successor is deleted
-during follower truncation. A crash after its predecessor was shortened but
-before the successor was deleted may therefore cause startup to fail closed;
-rebuild that replica from its leader. Repair writes and syncs the discarded
+Follower truncation deletes the segments that go from the newest to the
+oldest, syncs the directory, and only then shortens the segment the cut lies
+in. A crash on the way leaves a log that ends later than was asked, without a
+hole, and its leader cuts it again. Before 1.0 the order was the other way
+around: a crash could leave a shortened segment before a successor that records
+its old boundary, which fails startup, or a log that opened with entries missing
+from its middle. Rebuild a replica left like that from its leader. Repair writes and syncs the discarded
 tail before updating the successor's header. A torn header update fails the
 header CRC and requires recovery from a healthy replica or backup.
 
