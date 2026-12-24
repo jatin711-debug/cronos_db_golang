@@ -171,6 +171,10 @@ func TestDeliverableThrough_FollowsTheReplicatedLog(t *testing.T) {
 	if err := p.Dispatcher.DispatchBatch(all); err != nil {
 		t.Fatal(err)
 	}
+	if p.Dispatcher.Delivering(3) || p.Dispatcher.Delivering(4) {
+		t.Fatal("entries the follower has not confirmed are on their way to the consumer")
+	}
+	waitUntil(t, "the consumer to be sent the first three", func() bool { return len(stream.got()) >= 3 })
 	if got := stream.got(); len(got) != 3 {
 		t.Fatalf("the consumer was sent offsets %v, want 0 to 2", got)
 	}

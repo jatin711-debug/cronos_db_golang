@@ -56,6 +56,7 @@ func TestAuditInFlightLimitReleasesAllUnsentGroups(t *testing.T) {
 	if err := d.Dispatch(event); err != nil {
 		t.Fatal(err)
 	}
+	settle(t, d)
 	for i, stream := range streams {
 		if stream.SendCount() != 1 {
 			t.Errorf("group %d did not recover after capacity became available", i)
@@ -80,6 +81,7 @@ func TestAuditDispatchChecksEveryRecipientTopic(t *testing.T) {
 		if err := d.Dispatch(event); err != nil {
 			t.Fatal(err)
 		}
+		settle(t, d)
 	}
 	if secret.SendCount() != 0 || allowed.SendCount() != 2 {
 		t.Fatalf("topic isolation failed: allowed=%d secret=%d", allowed.SendCount(), secret.SendCount())

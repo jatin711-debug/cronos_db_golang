@@ -140,7 +140,16 @@ func (h *EventServiceHandler) Subscribe(stream grpc.BidiStreamingServer[types.Su
 	if req.GetStartOffset() >= 0 {
 		origin = max(origin, req.GetStartOffset())
 	}
-	return h.redriveRetained(stream.Context(), partitionInternal, req.GetConsumerGroup(), req.GetTopic(), origin)
+	return h.redriveRetained(stream.Context(), partitionInternal, subscription, origin)
+}
+
+// endedStatus says why the dispatcher ended a subscription.
+func endedStatus(sub *delivery.Subscription) error {
+	err := sub.EndReason()
+	if errors.Is(err, delivery.ErrStreamStalled) {
+		return status.Errorf(codes.ResourceExhausted, "subscription ended: %v", err)
+	}
+	return status.Errorf(codes.Unavailable, "subscription ended: %v", err)
 }
 
 // groupStatus gives a refused consumer group the status code that says why.
@@ -189,7 +198,12 @@ const (
 // Nothing is read beyond what may be delivered (Partition.DeliverableThrough):
 // the end of the log can hold entries that are not on enough replicas yet, or
 // never will be. What is left of a range waits until they are.
-func (h *EventServiceHandler) redriveRetained(ctx context.Context, p *partition.Partition, group, topic string, origin int64) error {
+//
+// It also ends the subscription when the dispatcher has given it up, because
+// its consumer stopped reading. The handler's return is what ends a send that
+// waits for such a consumer: gRPC ends the stream then.
+func (h *EventServiceHandler) redriveRetained(ctx context.Context, p *partition.Partition, sub *delivery.Subscription, origin int64) error {
+	group, topic := sub.ConsumerGroup, sub.Topic
 	requests := p.Dispatcher.RegisterRedrive(group)
 	defer p.Dispatcher.UnregisterRedrive(requests)
 
@@ -308,8 +322,12 @@ func (h *EventServiceHandler) redriveRetained(ctx context.Context, p *partition.
 		}
 
 		if wait == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-sub.Ended():
+				return endedStatus(sub)
+			default:
 			}
 			continue
 		}
@@ -318,6 +336,9 @@ func (h *EventServiceHandler) redriveRetained(ctx context.Context, p *partition.
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case <-sub.Ended():
+			timer.Stop()
+			return endedStatus(sub)
 		case <-requests.Wake():
 			timer.Stop()
 		case <-timer.C:

@@ -40,6 +40,8 @@ func (d *Dispatcher) SubscribeWithInit(sub *Subscription, initialize func() erro
 		sub.circuitBreaker = NewCircuitBreaker()
 	}
 
+	sub.out = newSender()
+
 	shard.subscriptions[sub.ID] = sub
 
 	d.partitionsMu.Lock()
@@ -49,7 +51,8 @@ func (d *Dispatcher) SubscribeWithInit(sub *Subscription, initialize func() erro
 	return nil
 }
 
-// Unsubscribe removes a subscription and abandons its in-flight deliveries.
+// Unsubscribe removes a subscription and abandons its in-flight deliveries,
+// those that wait for its stream included.
 func (d *Dispatcher) Unsubscribe(subscriptionID string) error {
 	shard := d.getShard(subscriptionID)
 	shard.mu.Lock()
@@ -61,6 +64,7 @@ func (d *Dispatcher) Unsubscribe(subscriptionID string) error {
 	}
 
 	partitionID := sub.Partition.ID
+	sub.out.close(nil)
 
 	var abandoned OffsetRanges
 	for deliveryID, active := range shard.activeDeliveries {
@@ -184,7 +188,10 @@ func groupSubscriptionsByConsumer(allSubs []*Subscription) map[string][]*Subscri
 	return consumerGroupSubs
 }
 
-func (d *Dispatcher) pickSubscriber(groupSubs []*Subscription, startIdx int) *Subscription {
+// pickSubscriber returns the next subscriber that can take an event of the
+// given size, with a credit and the room for it taken. Without one it returns
+// nil, and whether room was all that was missing.
+func (d *Dispatcher) pickSubscriber(groupSubs []*Subscription, startIdx int, size int64) (picked *Subscription, full bool) {
 	for i := 0; i < len(groupSubs); i++ {
 		idx := (startIdx + i) % len(groupSubs)
 		candidate := groupSubs[idx]
@@ -192,11 +199,16 @@ func (d *Dispatcher) pickSubscriber(groupSubs []*Subscription, startIdx int) *Su
 		if candidate.circuitBreaker != nil && !candidate.circuitBreaker.CanTry() {
 			continue
 		}
-		if d.tryConsumeCredit(candidate) {
-			return candidate
+		if !d.tryConsumeCredit(candidate) {
+			continue
 		}
+		if candidate.out.reserve(size) {
+			return candidate, false
+		}
+		d.releaseCredits(candidate, 1)
+		full = true
 	}
-	return nil
+	return nil, full
 }
 
 // subscribed reports whether sub is still registered.

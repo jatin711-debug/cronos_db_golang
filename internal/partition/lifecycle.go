@@ -28,19 +28,37 @@ func (p *Partition) Replicated() bool { return p.replicated || p.expectedFollowe
 // not in lifecycle mode.
 func (p *Partition) eventIndex() *lifecycle.Index { return p.lifecycleIdx.Load() }
 
-// WithActiveEvent checks and sends a replay record under the same gate as live
-// delivery. An event canceled between the cursor read and send is suppressed.
+// WithActiveEvent checks a replay record under the same gate as live delivery
+// and sends it. An event canceled between the cursor read and send is
+// suppressed, and one cannot be canceled while it is being sent: MutateEvent
+// waits for the send. The gate itself is not held during the send.
 func (p *Partition) WithActiveEvent(e *types.Event, send func(*types.Event) error) error {
+	end, active := p.beginReplaySend(e)
+	if !active {
+		return p.Wal.Failure()
+	}
+	defer end()
+	return send(lifecycle.Public(e))
+}
+
+// beginReplaySend looks at a replay record under the delivery gate and, if it
+// may be sent, notes that it is being sent until end is called.
+func (p *Partition) beginReplaySend(e *types.Event) (end func(), active bool) {
 	p.lifecycleMu.RLock()
 	defer p.lifecycleMu.RUnlock()
 	through := int64(math.MaxInt64)
 	if p.eventIndex() != nil || p.TermStartEnabled() {
 		through = p.DeliverableThrough()
 	}
-	if p.activeEventThrough(e, through) {
-		return send(lifecycle.Public(e))
+	if !p.activeEventThrough(e, through) {
+		return nil, false
 	}
-	return p.Wal.Failure()
+	root, err := lifecycle.Root(e)
+	if err != nil {
+		p.Wal.Fail(err)
+		return nil, false
+	}
+	return p.replaySends.begin(identityOf(root)), true
 }
 
 func (p *Partition) lifecycleError() error {
@@ -61,8 +79,10 @@ func (p *Partition) lifecycleError() error {
 	return nil
 }
 
-// ActiveEvent is also used by replay and scheduler recovery. The delivery gate
-// holds lifecycleMu across this test and stream.Send, excluding durable changes.
+// ActiveEvent is also used by replay and scheduler recovery. The caller that
+// means to send the event holds lifecycleMu for reading during this test, which
+// excludes durable changes; what excludes them afterwards is that the event is
+// noted as being sent (see replaySends and delivery.Dispatcher.Delivering).
 func (p *Partition) ActiveEvent(e *types.Event) bool {
 	// Timer reconstruction includes staged successors. Sending them also
 	// requires an accepted boundary, checked separately by delivery/replay.
@@ -168,12 +188,40 @@ func (p *Partition) EventState(ref *types.EventReference) (*types.EventStateResp
 	return stateResponse(e, r), nil
 }
 
+// replaySendWait is how long a lifecycle command waits for a replay reader to
+// take the event the command is about.
+const replaySendWait = 5 * time.Second
+
+// MutateEvent cancels or reschedules a future event. While that very event is
+// being written to a replay reader the command waits, with no lock held: other
+// events, deliveries and publishes go on.
 func (p *Partition) MutateEvent(ctx context.Context, req *types.EventMutationRequest, kind string) (*types.EventStateResponse, error) {
+	limit := time.NewTimer(replaySendWait)
+	defer limit.Stop()
+	for {
+		state, sending, err := p.mutateEvent(ctx, req, kind)
+		if sending == nil {
+			return state, err
+		}
+		select {
+		case <-sending:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-limit.C:
+			return nil, status.Error(codes.Unavailable, "a replay reader is being sent this event and is not reading; nothing was changed, retry")
+		}
+	}
+}
+
+// mutateEvent makes one attempt at a command. When a replay is sending the
+// event it changes nothing and returns a channel that is closed once the send
+// is over.
+func (p *Partition) mutateEvent(ctx context.Context, req *types.EventMutationRequest, kind string) (state *types.EventStateResponse, sending <-chan struct{}, err error) {
 	if req == nil || req.RequestId == "" || len(req.RequestId) > 128 || (kind != lifecycle.Cancel && kind != lifecycle.Reschedule) || req.ExpectedRevisionOffset < 0 || req.ExpectedRevisionTerm < 0 {
-		return nil, status.Error(codes.InvalidArgument, "request ID and expected event revision are required")
+		return nil, nil, status.Error(codes.InvalidArgument, "request ID and expected event revision are required")
 	}
 	if kind == lifecycle.Cancel && req.ScheduleTs != 0 {
-		return nil, status.Error(codes.InvalidArgument, "cancel schedule_ts must be zero")
+		return nil, nil, status.Error(codes.InvalidArgument, "cancel schedule_ts must be zero")
 	}
 	replicated := p.Replicated()
 	if replicated {
@@ -192,43 +240,56 @@ func (p *Partition) MutateEvent(ctx context.Context, req *types.EventMutationReq
 	}
 	defer releaseGate()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := p.lifecycleError(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	e, r, err := p.lifecycleState(req.Reference)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if r != nil && r.RequestID == req.RequestId {
 		// Relocation preserves the last user request and its revision. The
 		// revision's predecessor is encoded there, independent of physical moves.
 		if kind != r.RequestKind || (kind == lifecycle.Reschedule && req.ScheduleTs != e.ScheduleTs) || req.ExpectedRevisionOffset != r.ExpectedOffset || req.ExpectedRevisionTerm != r.ExpectedTerm {
-			return nil, status.Error(codes.InvalidArgument, "request ID was already used with different mutation arguments")
+			return nil, nil, status.Error(codes.InvalidArgument, "request ID was already used with different mutation arguments")
 		}
-		return stateResponse(e, r), nil
+		return stateResponse(e, r), nil, nil
 	}
 	rev, term := lifecycle.Revision(e, r)
 	if req.ExpectedRevisionOffset != rev || req.ExpectedRevisionTerm != term {
-		return nil, status.Error(codes.Aborted, "event revision changed; read its current state")
+		return nil, nil, status.Error(codes.Aborted, "event revision changed; read its current state")
 	}
 	if r != nil && r.Kind == lifecycle.Cancel {
-		return nil, status.Error(codes.FailedPrecondition, "event is canceled")
+		return nil, nil, status.Error(codes.FailedPrecondition, "event is canceled")
 	}
 	now := time.Now().UnixMilli()
 	if e.ScheduleTs <= now {
-		return nil, status.Error(codes.FailedPrecondition, "only future events can be changed")
+		return nil, nil, status.Error(codes.FailedPrecondition, "only future events can be changed")
 	}
 	if kind == lifecycle.Reschedule && req.ScheduleTs <= now {
-		return nil, status.Error(codes.InvalidArgument, "new schedule must be in the future")
+		return nil, nil, status.Error(codes.InvalidArgument, "new schedule must be in the future")
+	}
+	// The gate is held, so no send of the event begins from here on. One that
+	// has begun is over, or the event is not changed.
+	root := lifecycle.Reference(e)
+	if r != nil {
+		root = r.Root
+	}
+	if sending := p.replaySends.inProgress(identityOf(root)); sending != nil {
+		return nil, sending, nil
+	}
+	if p.Dispatcher != nil && p.Dispatcher.Delivering(e.Offset) {
+		// It was due when it was dispatched, and the clock has been set back.
+		return nil, nil, status.Error(codes.FailedPrecondition, "the event is being delivered; only future events can be changed")
 	}
 	replacement, err := lifecycle.Replacement(e, kind, req.RequestId, req.ScheduleTs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err = p.appendLifecycle(replacement, e); err != nil {
-		return nil, status.Error(codes.Unavailable, err.Error())
+		return nil, nil, status.Error(codes.Unavailable, err.Error())
 	}
 	if replicated {
 		// The successor is staged: it freezes the event it replaces, which is
@@ -238,14 +299,14 @@ func (p *Partition) MutateEvent(ctx context.Context, req *types.EventMutationReq
 		leader := p.replQuorum.Load()
 		if leader == nil {
 			p.HoldUnaccepted([]*types.Event{replacement}, false)
-			return nil, status.Errorf(codes.Unavailable, "partition %d lost its replication leader; the outcome of request %s is unknown, retry it unchanged", p.ID, req.RequestId)
+			return nil, nil, status.Errorf(codes.Unavailable, "partition %d lost its replication leader; the outcome of request %s is unknown, retry it unchanged", p.ID, req.RequestId)
 		}
 		if err := leader.Replicate([]*types.Event{replacement}); err != nil {
 			// In this leader's log but not on the replicas it needs. It is
 			// held there, and accepted if catch-up brings it to a quorum, or
 			// removed if another leader's log replaces this one.
 			p.HoldUnaccepted([]*types.Event{replacement}, false)
-			return nil, status.Errorf(codes.Unavailable, "request %s is in the leader's log but not yet on the replicas it needs (%v); its outcome is unknown, retry it unchanged", req.RequestId, err)
+			return nil, nil, status.Errorf(codes.Unavailable, "request %s is in the leader's log but not yet on the replicas it needs (%v); its outcome is unknown, retry it unchanged", req.RequestId, err)
 		}
 		// Replication is in offset order: entries held after earlier failures
 		// are on the replicas now too.
@@ -262,9 +323,9 @@ func (p *Partition) MutateEvent(ctx context.Context, req *types.EventMutationReq
 	}
 	r, err = lifecycle.Decode(replacement)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return stateResponse(replacement, r), nil
+	return stateResponse(replacement, r), nil, nil
 }
 
 // appendLifecycle runs under lifecycleMu exclusively. Never make an old copy

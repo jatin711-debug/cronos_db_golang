@@ -50,6 +50,32 @@ func (s *mockStream) SendCount() int {
 	return int(atomic.LoadInt32(&s.sendCalled))
 }
 
+// settle waits until what has been dispatched so far is with its streams:
+// dispatching only queues it. The streams' records can be read then.
+func settle(t testing.TB, d *Dispatcher) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		busy := false
+		for _, shard := range d.shards {
+			shard.mu.RLock()
+			for _, sub := range shard.subscriptions {
+				sub.out.mu.Lock()
+				busy = busy || sub.out.running
+				sub.out.mu.Unlock()
+			}
+			shard.mu.RUnlock()
+		}
+		if !busy {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("deliveries are still waiting for a stream")
+		}
+		time.Sleep(50 * time.Microsecond)
+	}
+}
+
 func makeTestEvent(partitionID int32, offset int64, msgID string) *types.Event {
 	return &types.Event{
 		MessageId:   msgID,
