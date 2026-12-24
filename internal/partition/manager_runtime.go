@@ -177,6 +177,12 @@ func (pm *PartitionManager) stopPartition(partition *Partition) error {
 	partition.stopOnce.Do(func() {
 		pm.mu.Lock()
 		partition.stopping = true
+		if partition.stopCopies != nil {
+			// A copy keeps the stores open and the replication lock taken,
+			// for as long as ten minutes, and everything below waits for it.
+			// What it has received is kept for the next one.
+			partition.stopCopies()
+		}
 		pm.mu.Unlock()
 		// Wait without the manager lock. An admitted publisher may still
 		// need it to check ownership or to finish another partition.
@@ -378,6 +384,9 @@ func (pm *PartitionManager) StopAllPartitions() error {
 // It should be called once during application shutdown after all partitions
 // have been drained.
 func (pm *PartitionManager) Close() error {
+	pm.mu.Lock()
+	pm.closing = true // no partition is copied from its leader any more
+	pm.mu.Unlock()
 	var errs []error
 	if err := pm.StopAllPartitions(); err != nil {
 		errs = append(errs, err)

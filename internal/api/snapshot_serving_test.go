@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -178,5 +179,39 @@ func TestSnapshot_LeftoversOfATransferAreRemovedAtStart(t *testing.T) {
 	}
 	if _, err := os.Stat(serving); !os.IsNotExist(err) {
 		t.Fatalf("%s is still there after a start (%v)", left, err)
+	}
+}
+
+// A node that is shut down while it copies a partition from another stops at
+// once. The copy may take minutes; the partition cannot be closed while it
+// runs, and the process was killed when its time to stop ran out.
+func TestSnapshot_ACopyEndsWhenTheNodeStops(t *testing.T) {
+	source := newReplicaLog(t, "node-a")
+	if resp := source.send("node-c", 3, entries("a", 3, 0, 9)); !resp.GetSuccess() {
+		t.Fatalf("setup: %s", resp.GetError())
+	}
+	replica := newReplicaLog(t, "node-b")
+	held := holdSnapshots(t, source)
+	addr := serveReplicationService(t, held)
+	copied := make(chan error, 1)
+	go func() { copied <- replica.pm.SyncPartitionFromLeader(0, addr) }()
+	<-held.reached
+
+	closed := make(chan error, 1)
+	go func() { closed <- replica.pm.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("close: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the node does not stop while it copies a partition")
+	}
+	if err := <-copied; err == nil {
+		t.Fatal("a copy that was broken off reported success")
+	}
+	// Nor does it begin another.
+	if err := replica.pm.SyncPartitionFromLeader(0, addr); err == nil || !strings.Contains(err.Error(), "closing") {
+		t.Fatalf("a copy after the node has stopped: %v", err)
 	}
 }

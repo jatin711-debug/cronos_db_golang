@@ -145,7 +145,8 @@ func (pm *PartitionManager) replicationTLSConfig() *replication.MTLSConfig {
 }
 
 // SyncPartitionFromLeader syncs a partition from its leader via bulk snapshot
-// install over the internal replication gRPC channel.
+// install over the internal replication gRPC channel. It ends early when the
+// partition is stopped, as it is at a shutdown.
 func (pm *PartitionManager) SyncPartitionFromLeader(partitionID int32, leaderAddr string) error {
 	pm.mu.RLock()
 	partition, exists := pm.partitions[partitionID]
@@ -156,6 +157,14 @@ func (pm *PartitionManager) SyncPartitionFromLeader(partitionID int32, leaderAdd
 	}
 	// Get or create follower
 	pm.mu.Lock()
+	if pm.closing || partition.stopping {
+		pm.mu.Unlock()
+		return fmt.Errorf("partition %d is closing", partitionID)
+	}
+	if partition.copying == nil {
+		partition.copying, partition.stopCopies = context.WithCancel(context.Background())
+	}
+	copying := partition.copying
 	if partition.Follower == nil {
 		partition.Follower = replication.NewFollower(partitionID, partition.Wal, pm.nodeID, pm.replicationTLSConfig())
 		partition.Follower.SetDeadLetterSink(func(records []*types.DeadLetterRecord) error {
@@ -185,7 +194,7 @@ func (pm *PartitionManager) SyncPartitionFromLeader(partitionID int32, leaderAdd
 	pm.mu.Unlock()
 
 	// Perform bulk snapshot install.
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(copying, 10*time.Minute)
 	defer cancel()
 	if !partition.holdStores() {
 		return fmt.Errorf("partition %d is closing", partitionID)
