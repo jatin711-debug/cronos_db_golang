@@ -177,9 +177,12 @@ type ConsumerConfig struct {
 	// WorkerConcurrency is how many handler goroutines process deliveries concurrently.
 	WorkerConcurrency int
 
-	// AutoAck is kept for backward compatibility. Prefer AckMode.
+	// AutoAck is kept for backward compatibility. Prefer AckMode. It counts
+	// only while AckMode is empty: true, as DefaultConsumerConfig sets it,
+	// means AckModeAuto and false means AckModeManual.
 	AutoAck bool
-	// AckMode selects automatic vs manual acknowledgements.
+	// AckMode selects automatic vs manual acknowledgements. Empty follows
+	// AutoAck; any other value overrides it.
 	AckMode AckMode
 
 	// AckQueueSize is the capacity of the outbound ack queue.
@@ -240,7 +243,9 @@ type ConsumerConfig struct {
 	OnReconnect func(context.Context, int, error)
 }
 
-// DefaultConsumerConfig returns safe consumer defaults.
+// DefaultConsumerConfig returns safe consumer defaults. Deliveries are
+// acknowledged automatically unless the caller sets AckMode to AckModeManual or
+// AutoAck to false.
 func DefaultConsumerConfig(topic, consumerGroup string) ConsumerConfig {
 	return ConsumerConfig{
 		Topic:                topic,
@@ -250,7 +255,6 @@ func DefaultConsumerConfig(topic, consumerGroup string) ConsumerConfig {
 		MaxBufferSize:        1024,
 		WorkerConcurrency:    1,
 		AutoAck:              true,
-		AckMode:              AckModeAuto,
 		AckQueueSize:         4096,
 		AckBatchSize:         64,
 		AckFlushInterval:     50 * time.Millisecond,
@@ -335,7 +339,7 @@ func (c ConsumerConfig) Validate() error {
 		return fmt.Errorf("max_buffer_size must be > 0")
 	}
 	switch c.AckMode {
-	case AckModeAuto, AckModeManual:
+	case AckModeAuto, AckModeManual, "":
 	default:
 		return fmt.Errorf("ack_mode must be one of: %s, %s", AckModeAuto, AckModeManual)
 	}
