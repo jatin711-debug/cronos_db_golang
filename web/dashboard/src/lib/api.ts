@@ -85,7 +85,7 @@ export function normalizeAdminResponse(path: string, value: Record<string, unkno
     schemas: { schemas: [] },
     schema: { topic: "", version: 0, schema_type: "", definition: "" },
     "tenant-usage": { tenant_id: "", in_flight: 0, storage_bytes: 0, limits_configured: false, publish_rate_per_sec: 0, max_in_flight: 0 },
-    "retention/run": { success: false, error: "", events_removed: 0 },
+    "retention/run": { success: false, error: "", segments_deleted: 0, bytes_freed: 0 },
     "compaction/run": { success: false, error: "", segments_compacted: 0 },
   };
   const result = { ...defaults[endpoint], ...value };
@@ -205,7 +205,8 @@ export interface AdminConsumerGroupLagResponse {
 export interface RunRetentionResponse {
   success: boolean;
   error: string;
-  events_removed: number;
+  segments_deleted: number;
+  bytes_freed: number;
 }
 
 export interface RunCompactionResponse {

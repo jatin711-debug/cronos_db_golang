@@ -10,7 +10,7 @@ spec:
     - name: cronos-db
       rules:
         - alert: CronosDBNodeDown
-          expr: up{job=~".*cronos-db.*"} == 0
+          expr: up{job=~"{{ include "cronos-db.jobRegex" . }}"} == 0
           for: 1m
           labels:
             severity: critical
@@ -26,7 +26,7 @@ spec:
             summary: "Follower {{`{{ $labels.follower }}`}} is {{`{{ $value }}`}} events behind on partition {{`{{ $labels.partition }}`}}"
 
         - alert: CronosDBWALFlushErrors
-          expr: rate(cronos_wal_flush_errors_total{job=~".*cronos-db.*"}[5m]) > 0
+          expr: rate(cronos_wal_flush_errors_total{job=~"{{ include "cronos-db.jobRegex" . }}"}[5m]) > 0
           for: 1m
           labels:
             severity: critical
@@ -37,14 +37,14 @@ spec:
         # after, so this is seen only if a scrape comes in between; the
         # restart of the pod is the other sign.
         - alert: CronosDBLogFailed
-          expr: max by (instance) (cronos_wal_failed{job=~".*cronos-db.*"}) > 0
+          expr: max by (instance) (cronos_wal_failed{job=~"{{ include "cronos-db.jobRegex" . }}"}) > 0
           labels:
             severity: critical
           annotations:
             summary: "A write to disk failed on CronosDB node {{`{{ $labels.instance }}`}}; the node stops and must recover its logs"
 
         - alert: CronosDBWALRotationErrors
-          expr: rate(cronos_wal_rotation_errors_total{job=~".*cronos-db.*"}[5m]) > 0
+          expr: rate(cronos_wal_rotation_errors_total{job=~"{{ include "cronos-db.jobRegex" . }}"}[5m]) > 0
           for: 5m
           labels:
             severity: warning
@@ -52,7 +52,7 @@ spec:
             summary: "CronosDB node {{`{{ $labels.instance }}`}} cannot start new WAL segments; full segments keep growing"
 
         - alert: CronosDBDiskFillingUp
-          expr: max by (instance) (cronos_disk_used_ratio{job=~".*cronos-db.*"}) > {{ .Values.alerts.diskUsedWarnRatio }}
+          expr: max by (instance) (cronos_disk_used_ratio{job=~"{{ include "cronos-db.jobRegex" . }}"}) > {{ .Values.alerts.diskUsedWarnRatio }}
           for: 10m
           labels:
             severity: warning
@@ -60,7 +60,7 @@ spec:
             summary: "The data disk of CronosDB node {{`{{ $labels.instance }}`}} is {{`{{ $value | humanizePercentage }}`}} full; publishes are refused at --max-disk-usage"
 
         - alert: CronosDBPublishesRefusedDiskFull
-          expr: max by (instance) (cronos_disk_publish_refused{job=~".*cronos-db.*"}) > 0
+          expr: max by (instance) (cronos_disk_publish_refused{job=~"{{ include "cronos-db.jobRegex" . }}"}) > 0
           for: 1m
           labels:
             severity: critical
@@ -73,8 +73,8 @@ spec:
         # every node of a healthy cluster: no node leads everything.)
         - alert: CronosDBPartitionsWithoutLeader
           expr: |
-            sum(cronos_cluster_partitions_leader{job=~".*cronos-db.*"})
-              < max(cronos_cluster_partitions_total{job=~".*cronos-db.*"})
+            sum(cronos_cluster_partitions_leader{job=~"{{ include "cronos-db.jobRegex" . }}"})
+              < max(cronos_cluster_partitions_total{job=~"{{ include "cronos-db.jobRegex" . }}"})
           for: 2m
           labels:
             severity: critical
@@ -83,8 +83,8 @@ spec:
 
         - alert: CronosDBNodeMissing
           expr: |
-            cronos_cluster_nodes_alive{job=~".*cronos-db.*"}
-              < cronos_cluster_nodes_total{job=~".*cronos-db.*"}
+            cronos_cluster_nodes_alive{job=~"{{ include "cronos-db.jobRegex" . }}"}
+              < cronos_cluster_nodes_total{job=~"{{ include "cronos-db.jobRegex" . }}"}
           for: 5m
           labels:
             severity: warning
@@ -94,7 +94,7 @@ spec:
         - alert: CronosDBDeliveriesLate
           expr: |
             histogram_quantile(0.99, sum by (le) (
-              rate(cronos_delivery_lateness_seconds_bucket{job=~".*cronos-db.*"}[5m])
+              rate(cronos_delivery_lateness_seconds_bucket{job=~"{{ include "cronos-db.jobRegex" . }}"}[5m])
             )) > {{ .Values.alerts.deliveryLatenessSeconds | default 30 }}
           for: 10m
           labels:
@@ -104,8 +104,8 @@ spec:
 
         - alert: CronosDBDeliveriesNotAcknowledged
           expr: |
-            sum(rate(cronos_events_delivery_timeouts_total{job=~".*cronos-db.*"}[10m]))
-              > 0.05 * sum(rate(cronos_events_delivered_total{job=~".*cronos-db.*"}[10m]))
+            sum(rate(cronos_events_delivery_timeouts_total{job=~"{{ include "cronos-db.jobRegex" . }}"}[10m]))
+              > 0.05 * sum(rate(cronos_events_delivered_total{job=~"{{ include "cronos-db.jobRegex" . }}"}[10m]))
           for: 15m
           labels:
             severity: warning
@@ -113,7 +113,7 @@ spec:
             summary: "More than 5% of the events CronosDB delivers are not acknowledged within the ack timeout"
 
         - alert: CronosDBEventsDeadLettered
-          expr: sum(increase(cronos_events_dead_lettered_total{job=~".*cronos-db.*"}[15m])) > 0
+          expr: sum(increase(cronos_events_dead_lettered_total{job=~"{{ include "cronos-db.jobRegex" . }}"}[15m])) > 0
           labels:
             severity: warning
           annotations:
@@ -124,8 +124,8 @@ spec:
         # too small for what is due within the hot window.
         - alert: CronosDBRefusingPublishesForMemory
           expr: |
-            cronos_memory_held_bytes{job=~".*cronos-db.*"}
-              >= 0.8 * cronos_memory_limit_bytes{job=~".*cronos-db.*"}
+            cronos_memory_held_bytes{job=~"{{ include "cronos-db.jobRegex" . }}"}
+              >= 0.8 * cronos_memory_limit_bytes{job=~"{{ include "cronos-db.jobRegex" . }}"}
           for: 2m
           labels:
             severity: warning
@@ -137,7 +137,7 @@ spec:
         - alert: CronosDBRetentionHeldByFutureEvent
           expr: |
             max by (instance, partition) (
-              cronos_retention_blocked_bytes{job=~".*cronos-db.*", reason="future_schedule"}
+              cronos_retention_blocked_bytes{job=~"{{ include "cronos-db.jobRegex" . }}", reason="future_schedule"}
             ) > {{ .Values.alerts.retentionHeldByFutureEventBytes | int64 }}
           for: 30m
           labels:
