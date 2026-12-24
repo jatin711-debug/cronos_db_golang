@@ -171,4 +171,23 @@ run it again.
 
 ## Verification
 
-VERIFICATION
+On Linux amd64 with Go 1.27.5, on the branch these notes came with:
+
+- Every Go package with the race detector and the Rust filter, and again without
+  cgo; `cargo test --locked`; `go vet` for Linux, Windows and macOS; builds for
+  the five release platforms; `govulncheck`, which found nothing.
+- The acceptance tests that run as processes on one machine, 26 in all: the fault
+  campaign, the rolling upgrade from v0.16.0 and the rollback to it, growing a
+  cluster, losing and replacing nodes, planned restarts, certificates replaced
+  while running, restoring a cluster from backups, the change feed through
+  failovers, overload, and dead letters retried after a failover.
+- The integration tests against a running server, the dashboard's tests and
+  build, the chart checks, and `promtool` on the alert rules.
+
+Not run for these notes, and still to do before a release:
+
+- The tests that need the container image: `TestNetworkPartitions` and
+  `TestRestartInContainersWithABacklogLargerThanTheirMemory`. CI runs them for a
+  pull request.
+- `TestPowerLoss` and `TestSoak`, which the nightly workflow runs.
+- Any test on Windows or macOS, and a soak on several hosts.

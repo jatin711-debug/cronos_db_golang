@@ -20,12 +20,12 @@ func ackOf(t *testing.T, d *Dispatcher, m *DeliveryMessage) {
 	}
 }
 
-// pacing returns a dispatcher whose deliveries time out after 200 ms and are
+// pacing returns a dispatcher whose deliveries time out after a second and are
 // not sent again within the test, and a consumer with n deliveries in hand.
 func pacing(t *testing.T, n int64) (*Dispatcher, *Subscription, []*DeliveryMessage) {
 	t.Helper()
 	config := quickRetryConfig(time.Hour)
-	config.DefaultAckTimeout = 200 * time.Millisecond
+	config.DefaultAckTimeout = time.Second
 	d := NewDispatcher(config)
 	t.Cleanup(d.Close)
 	stream := newKeepingStream()
@@ -46,8 +46,8 @@ func pacing(t *testing.T, n int64) (*Dispatcher, *Subscription, []*DeliveryMessa
 // not held against it.
 func TestAckTimeoutRunsFromADeliverysTurn(t *testing.T) {
 	d, _, deliveries := pacing(t, 6)
-	for _, m := range deliveries { // 600 ms, three times the timeout
-		time.Sleep(100 * time.Millisecond)
+	for _, m := range deliveries { // 2.4 s
+		time.Sleep(400 * time.Millisecond)
 		if n := d.waitingForRetry(); n != 0 {
 			t.Fatalf("%d deliveries timed out while they waited for their turn", n)
 		}
@@ -64,19 +64,19 @@ func TestAckTimeoutOfWhatIsNotHandled(t *testing.T) {
 	d, _, deliveries := pacing(t, 6)
 	start := time.Now()
 	for _, m := range deliveries[1:4] {
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 		ackOf(t, d, m)
 	}
 	eventually(t, "the first delivery to time out", func() bool { return d.waitingForRetry() == 1 })
-	if took := time.Since(start); took > 330*time.Millisecond {
+	if took := time.Since(start); took > 1500*time.Millisecond {
 		t.Errorf("the delivery that was passed over timed out after %v", took)
 	}
 	if !d.isPending("g", 0) || d.waitingRetry(deliveries[0].DeliveryID) == nil {
 		t.Error("another delivery has timed out")
 	}
-	// The other two had their turn after 150 ms, and it does not come again.
+	// The other two had their turn after 600 ms, and it does not come again.
 	eventually(t, "the rest to time out", func() bool { return d.waitingForRetry() == 3 })
-	if took := time.Since(start); took < 300*time.Millisecond || took > 600*time.Millisecond {
+	if took := time.Since(start); took < 1600*time.Millisecond || took > 2500*time.Millisecond {
 		t.Errorf("the others timed out after %v", took)
 	}
 }

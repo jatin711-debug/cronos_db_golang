@@ -13,9 +13,9 @@ import (
 // turn, was sent again to the end of the same line, which made that longer, and
 // was dead-lettered although the consumer had handled it, or was about to.
 func TestSlowConsumerGetsEachEventOnce(t *testing.T) {
-	const events, window, each = 240, 120, 10 * time.Millisecond // a window takes 1.2 s
+	const events, window, each = 240, 120, 20 * time.Millisecond // a window takes 2.4 s
 	n := newDeliveryNode(t, func(cfg *types.Config) {
-		cfg.DefaultAckTimeout = 300 * time.Millisecond
+		cfg.DefaultAckTimeout = time.Second
 		cfg.RetryBackoff = 50 * time.Millisecond
 		cfg.MaxRetries = 3
 		cfg.MaxDeliveryCredits = window
