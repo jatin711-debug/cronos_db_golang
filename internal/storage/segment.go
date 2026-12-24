@@ -486,7 +486,15 @@ func (s *Segment) Close() error {
 // a rotated segment then failed with os.ErrClosed. Reads use segmentFile.ReadAt
 // (never the mmap), so dropping the mmap is safe. The segment remains fully
 // readable until retention deletes it via Delete()/Close().
-func (s *Segment) Deactivate() error {
+//
+// The file is cut to the segment's size: what was preallocated and not used
+// would otherwise stay allocated for as long as the segment is kept.
+func (s *Segment) Deactivate() error { return s.deactivate(true) }
+
+// deactivate does what Deactivate describes, and cuts the file only if trim is
+// set: the caller must know that nothing after the segment's last record was
+// ever a record.
+func (s *Segment) deactivate(trim bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.flushMu.Lock()
@@ -522,11 +530,20 @@ func (s *Segment) Deactivate() error {
 		errs = append(errs, fmt.Errorf("sync file: %w", err))
 	}
 
-	// The segment takes no more writes: free what the filesystem reserved
-	// past its end, which it would otherwise hold for as long as the segment
-	// is kept. Failing to only wastes space.
-	if err := releaseBeyondEnd(s.segmentFile); err != nil {
-		log.Printf("[SEGMENT] Could not free the space reserved past the end of %s: %v", s.filename, err)
+	// The segment takes no more writes: free what it preallocated and did not
+	// use, and what the filesystem reserved past its end (releaseBeyondEnd).
+	// Cutting a file at its length does the latter too. It has to be unmapped
+	// for this, which Windows insists on. Failing to only wastes space, and
+	// an uncut file is what earlier versions left. After a failed write the
+	// file is left as it is.
+	if len(errs) == 0 {
+		release := releaseBeyondEnd
+		if trim {
+			release = func(file *os.File) error { return file.Truncate(s.sizeBytes) }
+		}
+		if err := release(s.segmentFile); err != nil {
+			log.Printf("[SEGMENT] Could not free the unused space of %s: %v", s.filename, err)
+		}
 	}
 
 	// The index takes no more entries either: write out what it buffers and

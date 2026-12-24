@@ -5,6 +5,12 @@ either unused space or erased data. Record checksums alone cannot distinguish
 the two if all records beyond that point are gone. A sparse index is also not
 an authoritative boundary: it can be absent, incomplete or stale.
 
+A segment's file is cut to its size when the segment is closed. That saves the
+space and is no evidence either: versions before 1.0 left the unused space in
+place, and a crash can come before the cut. When a log is opened, a closed
+segment that still has such space is cut only if the next segment records its
+end, as described below.
+
 ## Boundary evidence
 
 For a newly rotated segment, the header of its successor records the closed

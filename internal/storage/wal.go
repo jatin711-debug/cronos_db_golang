@@ -352,8 +352,13 @@ func (w *WAL) loadSegments() error {
 		// Only the final segment can accept appends; deactivate historical
 		// segments immediately so reopened/snapshot-installed plaintext logs
 		// do not keep MAP_SHARED mmaps and active write state pinned in RSS.
+		// Earlier versions left closed segments twice as long as they are.
+		// The space is given back where the next segment records this one's
+		// end, which was compared above. Without that record nothing says
+		// that the zeros at a segment's end were never anything else.
 		if i < len(w.segments)-1 {
-			if err := segment.Deactivate(); err != nil {
+			next := w.segments[i+1].predecessor
+			if err := segment.deactivate(next != nil && next.first == segment.firstOffset); err != nil {
 				return fmt.Errorf("deactivate historical segment %s: %w", segment.GetFilename(), err)
 			}
 		}

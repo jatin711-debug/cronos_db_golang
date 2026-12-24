@@ -62,6 +62,17 @@ func (s *Segment) AppendPreparedBatchLocked(prepared []*PreparedRecord, indexInt
 		return fmt.Errorf("cannot append to closed segment")
 	}
 
+	// Make room for the whole batch at once, before anything of it is written.
+	if s.mmapData != nil && s.cipher == nil {
+		var size int64
+		for _, prep := range prepared {
+			size += int64(len(prep.Buf))
+		}
+		if err := s.reserveMmap(size); err != nil {
+			return err
+		}
+	}
+
 	// Track position from current size (buffered writes)
 	filePos := s.sizeBytes
 
@@ -485,20 +496,8 @@ func (s *Segment) writeRecordMmap(record []byte) (int64, error) {
 		return 0, nil
 	}
 
-	// Grow the mapping if the record would not fit. Use len(s.mmapData) — the
-	// actual mapped length — as the authoritative bound rather than s.mmapSize,
-	// so a stale/oversized mmapSize can never let the copy below run past the end
-	// of the real buffer. Ensure the new size is large enough for THIS record even
-	// when a single record exceeds the current size (doubling alone can fall short).
-	if s.mmapWritePos+recordLen > int64(len(s.mmapData)) {
-		needed := s.mmapWritePos + recordLen
-		newSize := s.mmapSize * 2
-		if newSize < needed {
-			newSize = needed
-		}
-		if err := s.remapMmap(newSize); err != nil {
-			return 0, fmt.Errorf("remap mmap: %w", err)
-		}
+	if err := s.reserveMmap(recordLen); err != nil {
+		return 0, err
 	}
 
 	// Copy directly to mmap (single memcpy, no syscall)
@@ -507,6 +506,35 @@ func (s *Segment) writeRecordMmap(record []byte) (int64, error) {
 	s.sizeBytes = s.mmapWritePos
 
 	return recordLen, nil
+}
+
+// mmapHeadroom is the most room a mapping is given beyond what an append needs
+// when it grows.
+//
+// A segment is preallocated to the size at which it is closed, so what makes
+// it grow is as a rule its last batch, which runs a little past that size. The
+// mapping, and the file with it, used to double then: every closed segment of
+// an unencrypted log kept twice its size on disk, 1 GiB for each 512 MiB, and
+// the node ran out of disk at the last append of a segment with half a
+// segment's worth of space still free. A segment that has a way to go, one
+// that a restore or a cut left without preallocated space, still doubles while
+// it is small, and grows by this much at a time after that.
+const mmapHeadroom = 4 << 20
+
+// reserveMmap makes sure the mapping has room for n more bytes of records,
+// and grows it when it does not. It uses len(s.mmapData) — the actual mapped
+// length — as the authoritative bound rather than s.mmapSize, so a
+// stale/oversized mmapSize can never let a copy run past the end of the real
+// buffer. The caller holds s.mu.
+func (s *Segment) reserveMmap(n int64) error {
+	needed := s.mmapWritePos + n
+	if needed <= int64(len(s.mmapData)) {
+		return nil
+	}
+	if err := s.remapMmap(needed, min(s.mmapSize, mmapHeadroom)); err != nil {
+		return fmt.Errorf("remap mmap: %w", err)
+	}
+	return nil
 }
 
 // segmentWriteBufSize is the size of the buffer a segment writes through when
@@ -592,8 +620,9 @@ func (s *Segment) failedWriteLocked(err error) error {
 	return s.writeErr
 }
 
-// remapMmap remaps the file with a new size.
-func (s *Segment) remapMmap(newSize int64) error {
+// remapMmap remaps the file with a new size: needed, and headroom beyond it if
+// the disk has that much.
+func (s *Segment) remapMmap(needed, headroom int64) error {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 	if err := s.failedWriteLocked(nil); err != nil {
@@ -612,8 +641,14 @@ func (s *Segment) remapMmap(newSize int64) error {
 		s.mmapData = nil
 	}
 
-	// Extend file
-	if err := preallocateFile(s.segmentFile, newSize); err != nil {
+	// Extend file. Room to spare is not worth failing an append for.
+	newSize := needed + headroom
+	err := preallocateFile(s.segmentFile, newSize)
+	if err != nil && headroom > 0 {
+		newSize = needed
+		err = preallocateFile(s.segmentFile, newSize)
+	}
+	if err != nil {
 		return fmt.Errorf("preallocate for remap: %w", err)
 	}
 
