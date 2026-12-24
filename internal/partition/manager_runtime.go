@@ -9,17 +9,8 @@ import (
 	"time"
 )
 
-// startPartitionLocked starts a partition (assumes lock is held)
-func (pm *PartitionManager) startPartitionLocked(partitionID int32) error {
-	partition, exists := pm.partitions[partitionID]
-	if !exists {
-		return fmt.Errorf("partition %d not found", partitionID)
-	}
-
-	return pm.startPartitionInternal(partition)
-}
-
-// startPartitionInternal starts a partition's background workers
+// startPartitionInternal starts a partition's background workers. The caller
+// has marked the partition (see settling) and does not hold pm.mu.
 func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 	if partition.stopping {
 		return fmt.Errorf("partition %d is stopping", partition.ID)
@@ -153,10 +144,22 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 // StartPartition starts background workers (scheduler, delivery, compaction,
 // snapshot) for an existing partition, replaying WAL timers as needed.
 func (pm *PartitionManager) StartPartition(partitionID int32) error {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
+	pm.lockSettled(partitionID)
+	partition, exists := pm.partitions[partitionID]
+	if !exists {
+		pm.mu.Unlock()
+		return fmt.Errorf("partition %d not found", partitionID)
+	}
+	if partition.started && !partition.stopping {
+		pm.mu.Unlock()
+		return nil
+	}
+	work := pm.settleLocked(partitionID)
+	pm.mu.Unlock()
+	defer pm.settled(partitionID, work)
 
-	return pm.startPartitionLocked(partitionID)
+	defer pm.walkLog()()
+	return pm.startPartitionInternal(partition)
 }
 
 // StopPartition gracefully stops delivery, drains in-flight work, and closes
@@ -175,7 +178,7 @@ func (pm *PartitionManager) StopPartition(partitionID int32) error {
 // second caller waits for the first and gets its result.
 func (pm *PartitionManager) stopPartition(partition *Partition) error {
 	partition.stopOnce.Do(func() {
-		pm.mu.Lock()
+		pm.lockSettled(partition.ID)
 		partition.stopping = true
 		pm.mu.Unlock()
 		// Wait without the manager lock. An admitted publisher may still
@@ -310,7 +313,7 @@ func (pm *PartitionManager) PinPartition(partitionID int32) {
 // It is a no-op for a partition that is not loaded or is pinned, and an error
 // for one that is still leading or has a publish in flight.
 func (pm *PartitionManager) ReleasePartition(partitionID int32) error {
-	pm.mu.Lock()
+	pm.lockSettled(partitionID)
 	partition, exists := pm.partitions[partitionID]
 	if !exists || pm.pinned[partitionID] {
 		pm.mu.Unlock()
@@ -345,7 +348,7 @@ func (pm *PartitionManager) ReleasePartition(partitionID int32) error {
 
 // StopAllPartitions stops all active partitions concurrently and gracefully.
 func (pm *PartitionManager) StopAllPartitions() error {
-	partitions := pm.ListPartitions()
+	partitions := pm.settledPartitions()
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, len(partitions))
