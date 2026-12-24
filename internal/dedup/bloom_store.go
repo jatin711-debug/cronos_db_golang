@@ -1,6 +1,7 @@
 package dedup
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -411,6 +412,9 @@ func (s *BloomPebbleStore) CheckAndStore(messageID string, offset int64) (bool, 
 // 1. Bloom filter checks are batched (better CPU cache utilization)
 // 2. PebbleDB writes are batched into a single commit
 // 3. Bloom filter adds are batched under a single lock acquisition
+//
+// When it fails, none of the IDs is claimed by it: the caller cannot tell
+// which were, and would publish none of them.
 func (s *BloomPebbleStore) CheckAndStoreBatch(messageIDs []string, offsets []int64) ([]bool, error) {
 	if len(messageIDs) != len(offsets) {
 		return nil, fmt.Errorf("message ID/offset length mismatch: %d != %d", len(messageIDs), len(offsets))
@@ -447,14 +451,17 @@ func (s *BloomPebbleStore) CheckAndStoreBatch(messageIDs []string, offsets []int
 			s.bloom.Add(id)
 		}
 		s.bloomMu.Unlock()
+		var claimed []string
 		for i, id := range uniqueIDs {
 			exists, err := s.pebble.CheckAndStore(id, uniqueOffsets[i])
 			if err != nil {
-				return nil, err
+				return nil, s.releaseClaims(claimed, err)
 			}
 			uniqueResults = append(uniqueResults, exists)
 			if exists {
 				atomic.AddUint64(&s.pebbleHits, 1)
+			} else {
+				claimed = append(claimed, id)
 			}
 		}
 		for i, original := range firstIndex {
@@ -496,15 +503,17 @@ func (s *BloomPebbleStore) CheckAndStoreBatch(messageIDs []string, offsets []int
 	uniqueResults = make([]bool, len(uniqueIDs))
 
 	// Phase 2: Check PebbleDB for "maybe exists" items (outside bloom lock)
+	var claimed []string
 	for _, idx := range maybeIndices {
 		exists, err := s.pebble.CheckAndStore(uniqueIDs[idx], uniqueOffsets[idx])
 		if err != nil {
-			return nil, err
+			return nil, s.releaseClaims(claimed, err)
 		}
 		uniqueResults[idx] = exists
 		if exists {
 			atomic.AddUint64(&s.pebbleHits, 1)
 		} else {
+			claimed = append(claimed, uniqueIDs[idx])
 			atomic.AddUint64(&s.bloomFalsePos, 1)
 			// It's new - add to bloom
 			s.bloomMu.Lock()
@@ -516,7 +525,7 @@ func (s *BloomPebbleStore) CheckAndStoreBatch(messageIDs []string, offsets []int
 	// Phase 3: Batch store all "definitely new" items in PebbleDB
 	if len(newIndices) > 0 {
 		if err := s.pebble.StoreBatch(uniqueIDs, uniqueOffsets, newIndices); err != nil {
-			return nil, err
+			return nil, s.releaseClaims(claimed, err)
 		}
 	}
 	for i, original := range firstIndex {
@@ -524,6 +533,17 @@ func (s *BloomPebbleStore) CheckAndStoreBatch(messageIDs []string, offsets []int
 	}
 
 	return results, nil
+}
+
+// releaseClaims takes back the claims a batch made before cause ended it, and
+// returns cause. The caller holds the claim stripes of these IDs, so nobody
+// else has claimed them since. IDs it found already recorded are not claims of
+// the batch, and stay.
+func (s *BloomPebbleStore) releaseClaims(claimed []string, cause error) error {
+	if err := s.pebble.RollbackClaim(claimed); err != nil {
+		return errors.Join(cause, fmt.Errorf("release %d claims of the failed batch: %w", len(claimed), err))
+	}
+	return cause
 }
 
 // RollbackBatch removes newly-claimed message IDs from the underlying Pebble

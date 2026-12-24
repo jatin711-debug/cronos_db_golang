@@ -33,6 +33,9 @@ type PebbleStore struct {
 	pendingMu sync.RWMutex
 	pending   map[string]int64 // messageID -> offset (not yet durable)
 	claimMu   sync.Mutex       // serializes check-and-buffer and flush
+	// writePending puts the buffered entries into Pebble. It is
+	// flushPendingMap; tests replace it, under claimMu, to fail a write.
+	writePending func(map[string]int64) error
 
 	quit      chan struct{}
 	wg        sync.WaitGroup
@@ -76,6 +79,8 @@ func NewPebbleStore(dataDir string, partitionID int32, ttlHours int32, mem *pebb
 		pending:     make(map[string]int64),
 		quit:        make(chan struct{}),
 	}
+
+	store.writePending = store.flushPendingMap
 
 	store.startFlushLoop()
 
@@ -122,7 +127,8 @@ func (p *PebbleStore) CheckAndStore(messageID string, offset int64) (bool, error
 }
 
 // bufferWrite adds a message ID to the pending buffer and triggers a flush if
-// the buffer is full.
+// the buffer is full. If that fails the ID is not claimed: the publish that
+// claimed it is told so and goes no further, and its retry is not a duplicate.
 func (p *PebbleStore) bufferWrite(messageID string, offset int64) error {
 	p.pendingMu.Lock()
 	p.pending[messageID] = offset
@@ -130,7 +136,10 @@ func (p *PebbleStore) bufferWrite(messageID string, offset int64) error {
 	p.pendingMu.Unlock()
 
 	if full {
-		if err := p.flushPendingLocked(p.flushPendingMap); err != nil {
+		if err := p.flushPendingLocked(p.writePending); err != nil {
+			p.pendingMu.Lock()
+			delete(p.pending, messageID)
+			p.pendingMu.Unlock()
 			return fmt.Errorf("flush pending entry: %w", err)
 		}
 	}
@@ -146,7 +155,8 @@ func (p *PebbleStore) StoreOnly(messageID string, offset int64) error {
 }
 
 // StoreBatch stores multiple message IDs in a single buffered write.
-// indices specifies which elements from messageIDs/offsets to store.
+// indices specifies which elements from messageIDs/offsets to store. As with
+// bufferWrite, none of them is claimed when it fails.
 func (p *PebbleStore) StoreBatch(messageIDs []string, offsets []int64, indices []int) error {
 	p.claimMu.Lock()
 	defer p.claimMu.Unlock()
@@ -159,7 +169,12 @@ func (p *PebbleStore) StoreBatch(messageIDs []string, offsets []int64, indices [
 	p.pendingMu.Unlock()
 
 	if full {
-		if err := p.flushPendingLocked(p.flushPendingMap); err != nil {
+		if err := p.flushPendingLocked(p.writePending); err != nil {
+			p.pendingMu.Lock()
+			for _, idx := range indices {
+				delete(p.pending, messageIDs[idx])
+			}
+			p.pendingMu.Unlock()
 			return fmt.Errorf("flush pending batch: %w", err)
 		}
 	}
@@ -312,7 +327,7 @@ func (p *PebbleStore) startFlushLoop() {
 func (p *PebbleStore) flushPending() error {
 	p.claimMu.Lock()
 	defer p.claimMu.Unlock()
-	return p.flushPendingLocked(p.flushPendingMap)
+	return p.flushPendingLocked(p.writePending)
 }
 
 // flushPendingLocked requires claimMu. Writers cannot change the pending map
