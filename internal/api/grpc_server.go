@@ -29,6 +29,10 @@ type GRPCServer struct {
 	config    *Config
 	txHandler *tx.Handler
 	serveErr  chan error
+
+	// draining is done once the open streams are told to end; see EndStreams.
+	draining   context.Context
+	endStreams context.CancelFunc
 }
 
 // Config configures the public gRPC server, interceptors, TLS, and auth.
@@ -166,6 +170,8 @@ func NewGRPCServer(config *Config) (*GRPCServer, error) {
 			RateLimitStreamInterceptor(ipRate, ipBurst),
 		)
 	}
+	draining, endStreams := context.WithCancel(context.Background())
+	stream = append(stream, DrainStreamInterceptor(draining))
 
 	// NumStreamWorkers bounds the pool of goroutines that process incoming
 	// streams instead of spawning one per stream, reducing goroutine churn and
@@ -203,6 +209,7 @@ func NewGRPCServer(config *Config) (*GRPCServer, error) {
 	if config.TLS != nil && config.TLS.Enabled {
 		tlsCfg, err := BuildServerTLSConfig(config.TLS)
 		if err != nil {
+			endStreams()
 			return nil, fmt.Errorf("TLS requested but config failed: %w", err)
 		}
 		opts = append(opts, grpc.Creds(credentials.NewTLS(tlsCfg)))
@@ -211,8 +218,10 @@ func NewGRPCServer(config *Config) (*GRPCServer, error) {
 	server := grpc.NewServer(opts...)
 
 	return &GRPCServer{
-		server: server,
-		config: config,
+		server:     server,
+		config:     config,
+		draining:   draining,
+		endStreams: endStreams,
 	}, nil
 }
 
@@ -315,12 +324,21 @@ func (g *GRPCServer) Stop() {
 	}
 }
 
+// EndStreams ends the open streams, and any opened from now on, with a status
+// that sends the client to another node. Subscriptions last until the consumer
+// ends them, so a graceful stop that waits for them never finishes.
+func (g *GRPCServer) EndStreams() {
+	g.endStreams()
+}
+
 // GracefulStopWithTimeout performs a graceful shutdown and falls back to a
-// forced Stop if the supplied context expires before the server drains.
+// forced Stop if the supplied context expires before the server drains. It
+// ends the open streams first.
 func (g *GRPCServer) GracefulStopWithTimeout(ctx context.Context) {
 	if g.server == nil {
 		return
 	}
+	g.EndStreams()
 	done := make(chan struct{})
 	go func() {
 		g.server.GracefulStop()

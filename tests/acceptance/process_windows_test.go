@@ -48,3 +48,9 @@ func freezeProcess(p *os.Process) error { return withProcessHandle(p, ntSuspendP
 
 // thawProcess lets a frozen process run again.
 func thawProcess(p *os.Process) error { return withProcessHandle(p, ntResumeProcess) }
+
+// canTerminate says whether terminateProcess works on this platform. Windows
+// has no signal that asks another process to end.
+const canTerminate = false
+
+func terminateProcess(*os.Process) error { return syscall.EWINDOWS }

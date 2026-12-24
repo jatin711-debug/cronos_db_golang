@@ -93,7 +93,7 @@ The runtime is composed in `cmd/api/main.go` in this order:
 8. Build **internal** gRPC (`:7947`): Replication, Raft (cluster mode); CrossRegion only with `--experimental-features` (replication mTLS in production).
 9. Start HTTP (`:8080`): health, metrics, embedded dashboard `/ui/`, `/api/admin/*`; over TLS with `--http-tls-enabled`.
 10. Start serve monitors, the autoscaler (always started; it only logs CPU, memory, disk and lag threshold warnings), and the stats loop.
-11. On signal, or when a partition's log fails after a failed disk write (`storage.LogFailed()`; the node then exits with status 1 so that it restarts and recovers from disk): graceful stop public/internal gRPC and HTTP, stop retention and backups, stop partitions, stop the cluster manager, then a final WAL flush.
+11. On signal, or when a partition's log fails after a failed disk write (`storage.LogFailed()`; the node then exits with status 1 so that it restarts and recovers from disk): hand the partitions this node leads to other nodes (`Manager.StepDown`, cluster mode), end the open streams and gracefully stop public/internal gRPC and HTTP, stop retention and backups, stop partitions, stop the cluster manager, then a final WAL flush.
 
 ### 4.2 Startup and Shutdown Sequence
 
@@ -140,7 +140,8 @@ sequenceDiagram
     Main->>HTTP: ListenAndServe with timeouts
     Main->>BG: Autoscaler (logs only) + stats loop
     Note over Main,BG: SIGINT / SIGTERM, or a failed partition log
-    Main->>Pub: GracefulStopWithTimeout 25s then Stop
+    Main->>Cluster: StepDown up to 12s: Raft leadership, then the partitions
+    Main->>Pub: End open streams, GracefulStopWithTimeout 10s then Stop
     Main->>Int: GracefulStopWithTimeout then Stop
     Main->>HTTP: Shutdown
     Main->>BG: Stop retention enforcer and backup scheduler
@@ -241,7 +242,7 @@ This section is organized by feature area and tells you where to read first, wha
 - Reliability decisions:
   - Explicit gRPC message size limits and keepalive policy.
   - `Start()` returns listen errors; asynchronous serve errors are surfaced via `ServeError()`.
-  - `GracefulStopWithTimeout(ctx)` drains in-flight RPCs and falls back to forced `Stop` if the context expires.
+  - `GracefulStopWithTimeout(ctx)` ends the open streams with `Unavailable` (`DrainStreamInterceptor`), drains in-flight RPCs and falls back to forced `Stop` if the context expires.
   - Health/metrics server startup errors are propagated so the node fails fast on bind or serving failures.
   - Unavailable vs failed precondition semantics for cluster ownership and follower-read gating.
   - Acks on a stream are read ahead and recorded in batches (up to 256), one durable write per partition (`processAcks`).

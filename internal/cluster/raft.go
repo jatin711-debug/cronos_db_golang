@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -314,6 +315,31 @@ func (n *RaftNode) Leave(nodeID string) error {
 	}
 
 	return nil
+}
+
+// TransferLeadership makes another voter the Raft leader, if this node is.
+// Only voters that eligible accepts are tried; the first one that takes over
+// ends it.
+func (n *RaftNode) TransferLeadership(eligible func(nodeID string) bool) error {
+	future := n.raft.GetConfiguration()
+	if err := future.Error(); err != nil {
+		return fmt.Errorf("get raft configuration: %w", err)
+	}
+	err := errors.New("no other voter is running")
+	for _, srv := range future.Configuration().Servers {
+		if string(srv.ID) == n.config.NodeID || srv.Suffrage != raft.Voter || !eligible(string(srv.ID)) {
+			continue
+		}
+		if !n.IsLeader() {
+			return nil
+		}
+		if err = n.raft.LeadershipTransferToServer(srv.ID, srv.Address).Error(); err == nil {
+			log.Printf("[RAFT] Handed the leadership over to %s", srv.ID)
+			return nil
+		}
+		log.Printf("[RAFT] Handing the leadership over to %s failed: %v", srv.ID, err)
+	}
+	return err
 }
 
 // Voter is a node that counts towards a majority in Raft.

@@ -59,9 +59,16 @@ func (h *EventServiceHandler) Ack(stream types.EventService_AckServer) error {
 
 	batch := make([]*types.AckRequest, 0, maxAckBatch)
 	for {
-		first, ok := <-incoming
-		if !ok {
-			return <-recvErr
+		var first *types.AckRequest
+		select {
+		case req, ok := <-incoming:
+			if !ok {
+				return <-recvErr
+			}
+			first = req
+		case <-stream.Context().Done():
+			// The node is being stopped. Receiving does not end by itself then.
+			return stream.Context().Err()
 		}
 		batch = append(batch[:0], first)
 	fill:

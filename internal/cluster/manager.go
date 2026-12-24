@@ -86,6 +86,11 @@ type Manager struct {
 
 	// alive is the last reading of who is alive that seesEnoughReplicas took.
 	alive atomic.Pointer[aliveView]
+	// steppingDown is set once this node is being stopped; see StepDown.
+	steppingDown atomic.Bool
+	// nodeLeft is set when a node has said that it leaves, until the Raft
+	// leader has looked at what that node led.
+	nodeLeft atomic.Bool
 }
 
 // NewManager creates a cluster Manager from the simplified startup Config.
@@ -337,10 +342,16 @@ func (m *Manager) Start() error {
 		}
 	})
 
-	// A node leaves the list of members when it is removed (RemoveNode), which
-	// has taken it out of Raft by then.
+	// A node leaves when it is stopped (StepDown), which it tells the others,
+	// or when it is removed (RemoveNode), which has taken it out of Raft by
+	// then. What it led needs another leader now, not at the next check.
 	membership.OnLeave(func(node *Node) {
 		m.noteMembershipChange()
+		m.nodeLeft.Store(true)
+		select {
+		case m.syncCh <- struct{}{}:
+		default:
+		}
 	})
 
 	// Start membership (without holding m.mu so synchronous OnJoin callbacks
@@ -480,6 +491,7 @@ func (m *Manager) leaderTasks() {
 			m.reconcileLocalLeadership()
 		case <-m.syncCh:
 			if m.IsLeader() {
+				m.replaceDepartedLeaders()
 				m.syncClusterState()
 			}
 		case <-fast.C:
@@ -494,6 +506,7 @@ func (m *Manager) leaderTasks() {
 				m.checkSnapshotsInBackground()
 			}
 			if m.IsLeader() {
+				m.replaceDepartedLeaders()
 				m.syncClusterState()
 				m.advanceTransfers()
 			}
@@ -544,6 +557,16 @@ func (m *Manager) performLeaderTasks() {
 
 	// Update cluster state in Raft
 	m.syncClusterState()
+}
+
+// replaceDepartedLeaders elects other leaders for the partitions of a node
+// that has said it leaves, once for each time one does.
+func (m *Manager) replaceDepartedLeaders() {
+	if !m.nodeLeft.Load() || !m.metadataCurrent() {
+		return
+	}
+	m.nodeLeft.Store(false)
+	m.checkPartitionHealth()
 }
 
 // updateReplicaOffsets puts the offsets and the in-sync replicas of the

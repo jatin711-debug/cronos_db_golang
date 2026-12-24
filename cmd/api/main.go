@@ -886,39 +886,49 @@ func run() int {
 	utils.GoSafe("shutdown", func() {
 		defer close(shutdownDone)
 
-		// 1. Stop accepting NEW requests first (drain phase)
-		slog.Info("Shutdown phase 1: Draining incoming requests...")
-		grpcDrainCtx, grpcDrainCancel := context.WithTimeout(shutdownCtx, 25*time.Second)
+		// 1. Hand the partitions this node leads to other nodes, while it
+		// still serves: clients are held up only for as long as that takes.
+		if clusterMgr != nil {
+			slog.Info("Shutdown phase 1: Handing over leadership...")
+			stepDownCtx, stepDownCancel := context.WithTimeout(shutdownCtx, 12*time.Second)
+			clusterMgr.StepDown(stepDownCtx)
+			stepDownCancel()
+		}
+
+		// 2. Stop accepting NEW requests, end the open streams and wait for
+		// the requests under way
+		slog.Info("Shutdown phase 2: Draining incoming requests...")
+		grpcDrainCtx, grpcDrainCancel := context.WithTimeout(shutdownCtx, 10*time.Second)
 		defer grpcDrainCancel()
 		grpcServer.GracefulStopWithTimeout(grpcDrainCtx)     // stop accepting new public gRPC connections
 		internalServer.GracefulStopWithTimeout(grpcDrainCtx) // stop accepting new internal cluster connections
 
-		// 2. Shutdown health server to stop new HTTP health checks
+		// 3. Shutdown health server to stop new HTTP health checks
 		healthShutdownCtx, healthShutdownCancel := context.WithTimeout(shutdownCtx, 5*time.Second)
 		defer healthShutdownCancel()
 		if err := healthServer.Shutdown(healthShutdownCtx); err != nil {
 			slog.Warn("Health server shutdown error", "error", err)
 		}
 
-		// 3. Stop all partitions gracefully (drains in-flight deliveries, flushes WAL)
+		// 4. Stop all partitions gracefully (drains in-flight deliveries, flushes WAL)
 		stopRetention()
 		<-retentionDone
 		backupScheduler.Stop() // wait for checkpoint readers before closing WALs
-		slog.Info("Shutdown phase 2: Stopping partitions (draining deliveries, flushing WAL)...")
+		slog.Info("Shutdown phase 3: Stopping partitions (draining deliveries, flushing WAL)...")
 		if err := pm.Close(); err != nil {
 			slog.Error("Failed to cleanly stop all partitions", "error", err)
 		}
 
-		// 4. Shutdown cluster manager
+		// 5. Shutdown cluster manager
 		if clusterMgr != nil {
-			slog.Info("Shutdown phase 3: Stopping cluster manager...")
+			slog.Info("Shutdown phase 4: Stopping cluster manager...")
 			if err := clusterMgr.Stop(); err != nil {
 				slog.Error("Failed to stop cluster manager", "error", err)
 			}
 		}
 
-		// 5. Final WAL flush for all partitions (extra safety)
-		slog.Info("Shutdown phase 4: Final WAL flush...")
+		// 6. Final WAL flush for all partitions (extra safety)
+		slog.Info("Shutdown phase 5: Final WAL flush...")
 		for i := int32(0); i < int32(cfg.PartitionCount); i++ {
 			p, err := pm.GetInternalPartition(i)
 			if err != nil || p == nil || p.Wal == nil {

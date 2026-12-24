@@ -15,6 +15,10 @@ services:
     # A node stops with status 1 when a write to its disk fails, and recovers
     # its logs when it starts again.
     restart: on-failure
+    # A node that is stopped hands its partitions over and flushes its logs.
+    # That takes a second or two, and is cut short after 60; Docker kills a
+    # container after 10 seconds unless told otherwise.
+    stop_grace_period: 75s
     command:
       - --dev
       - --data-dir=/data
@@ -62,6 +66,10 @@ services:
     # A node stops with status 1 when a write to its disk fails, and recovers
     # its logs when it starts again.
     restart: on-failure
+    # A node that is stopped hands its partitions over and flushes its logs.
+    # That takes a second or two, and is cut short after 60; Docker kills a
+    # container after 10 seconds unless told otherwise.
+    stop_grace_period: 75s
     command:
       - --dev
       - --data-dir=/data
@@ -123,6 +131,10 @@ services:
     # A node stops with status 1 when a write to its disk fails, and recovers
     # its logs when it starts again.
     restart: on-failure
+    # A node that is stopped hands its partitions over and flushes its logs.
+    # That takes a second or two, and is cut short after 60; Docker kills a
+    # container after 10 seconds unless told otherwise.
+    stop_grace_period: 75s
     command:
       - --dev
       - --data-dir=/data
@@ -183,6 +195,10 @@ services:
     # A node stops with status 1 when a write to its disk fails, and recovers
     # its logs when it starts again.
     restart: on-failure
+    # A node that is stopped hands its partitions over and flushes its logs.
+    # That takes a second or two, and is cut short after 60; Docker kills a
+    # container after 10 seconds unless told otherwise.
+    stop_grace_period: 75s
     command:
       - --dev
       - --data-dir=/data
