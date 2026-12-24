@@ -80,8 +80,9 @@ mixed-version clusters are unsupported. Keep existing directories separately if
 their data might be needed. Do not restore a version-1 backup into a version-2
 cluster.
 
-The currently active segment has no closed boundary; a zeroed active tail can
-still resemble an interrupted write, and an active segment zeroed as a whole,
+The currently active segment has no closed boundary; a zeroed active tail, or a
+zeroed sector anywhere in the active segment without a known valid indexed record
+after it, can still resemble an interrupted write, and an active segment zeroed as a whole,
 its header included, one that was being created. Removing a successor (including by
 retention) also removes the evidence it contains, and deletion of whole files,
 simultaneous loss of data and its evidence, maliciously recomputed checksums,

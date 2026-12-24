@@ -226,7 +226,7 @@ func (s *Segment) scan() error {
 		// Decrypt if needed, then parse event to get offset and timestamp
 		decrypted, err := s.decryptRecordInto(&plain, recordData, lastGoodPos+4)
 		if err != nil {
-			torn, tornErr := s.tornRecord(recordData, lastGoodPos > 64, reader)
+			torn, tornErr := s.tornRecord(recordData, lastGoodPos, reader)
 			if tornErr != nil {
 				return fmt.Errorf("read after the record at %d: %w", lastGoodPos, tornErr)
 			}
@@ -235,6 +235,9 @@ func (s *Segment) scan() error {
 			}
 			invalid = fmt.Sprintf("a record of %d bytes that was not completely written", length)
 			break
+		}
+		if s.cipher != nil && lastGoodPos == 64 {
+			s.cipher.proven.Store(true)
 		}
 		event, err := parseEventRecordWithoutLength(decrypted)
 		if err != nil {
@@ -361,41 +364,83 @@ func dataFollows(r io.Reader) (bool, error) {
 	return !allZero(window[:n]), nil
 }
 
-// tornRecord reports whether an encrypted record that does not decrypt is what
-// an interrupted write leaves: nothing is written after it, and it ends in
-// bytes that were never written. A record is written front to back and ends
-// with its authentication tag, so the zeros of preallocated space are still
-// there at its end until the write completes. An encrypted segment is written
-// through a buffer that may put out part of a record and keep the rest until
-// the next flush, so a crash can leave one.
+// tornRecord reports whether an encrypted record that does not decrypt, at
+// position in the file, is what an interrupted write leaves. rest is what
+// comes after it.
+//
+// An encrypted segment is written through a buffer that may put out part of a
+// record and keep the rest until the next flush. A record is written front to
+// back and ends with its authentication tag, so when nothing is written after
+// it and it ends in bytes that were never written, the zeros of preallocated
+// space, the write did not complete.
+//
+// What the buffer has put out is not on disk either until it is synced, and a
+// crash of the system can lose any part of it, whatever comes after: the disk
+// takes the pages in no particular order. A page that did not get there reads
+// as zeros, inside a record or across several. Ciphertext does not (see
+// unwrittenHole).
 //
 // A wrong key fails every record, the first included. After a record of the
 // same segment has decrypted, the key is known to be right and an unwritten
 // last byte is enough; the first record of a segment must have its whole tag
-// unwritten, which a written tag is with negligible probability. Anything else
-// is reported as it was: a wrong key or damage. A torn record is then handled
-// like a plaintext record whose checksum fails (see WAL.judgeInvalidTails):
-// cut off at the end of the log, damage anywhere before it.
-func (s *Segment) tornRecord(record []byte, afterValid bool, rest io.Reader) (bool, error) {
+// unwritten, which a written tag is with negligible probability. A hole counts
+// once any record of the log has decrypted. Anything else is reported as it
+// was: a wrong key or damage. A torn record is then handled like a plaintext
+// record whose checksum fails (see WAL.judgeInvalidTails): cut off at the end
+// of the log, with what follows it, and damage anywhere before that or when a
+// valid record that the index knows follows.
+func (s *Segment) tornRecord(record []byte, position int64, rest io.Reader) (bool, error) {
 	if s.cipher == nil || len(record) == 0 {
 		return false, nil
 	}
-	if follows, err := dataFollows(rest); err != nil || follows {
+	follows, err := dataFollows(rest)
+	if err != nil {
 		return false, err
 	}
-	unwritten := 1
-	if !afterValid {
-		unwritten = s.cipher.aead.Overhead()
-	}
-	if len(record) < unwritten {
-		unwritten = len(record)
-	}
-	for _, b := range record[len(record)-unwritten:] {
-		if b != 0 {
-			return false, nil
+	if !follows {
+		unwritten := 1
+		if position == 64 {
+			unwritten = s.cipher.aead.Overhead()
+		}
+		if allZero(record[len(record)-min(unwritten, len(record)):]) {
+			return true, nil
 		}
 	}
-	return true, nil
+	if !s.cipher.proven.Load() {
+		return false, nil
+	}
+	return s.unwrittenHole(position, position+4+int64(len(record)), follows)
+}
+
+// diskSector is the least that a disk writes or leaves out, and what a hole
+// left by an unfinished write begins and ends at multiples of. Filesystems
+// write whole blocks, which are larger.
+const diskSector = 512
+
+// unwrittenHole reports whether a sector that the record at start to end lies
+// in, or reaches into, was never written: it reads as zeros throughout,
+// although at least as many of its bytes as an authentication tag has belong
+// to the record or, when data follows, to what comes after it. An encrypted
+// record holds that many zeros in a row, at a given place, with a probability
+// of 2^-128.
+func (s *Segment) unwrittenHole(start, end int64, follows bool) (bool, error) {
+	from := start - start%diskSector
+	sectors := make([]byte, (end-from+diskSector-1)/diskSector*diskSector)
+	n, err := s.segmentFile.ReadAt(sectors, from)
+	if err != nil && err != io.EOF {
+		return false, err
+	}
+	for at := 0; at < n; at += diskSector {
+		sector := sectors[at:min(at+diskSector, n)]
+		first, last := from+int64(at), from+int64(at+len(sector))
+		if !follows {
+			last = min(last, end)
+		}
+		if last-max(first, start) >= int64(s.cipher.aead.Overhead()) && allZero(sector) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // unfinishedSegmentFound says what CheckLog found in an unfinishedSegment.
