@@ -13,6 +13,17 @@ import (
 // is gone when its heartbeats stay away, as before.
 const messageLeaving = "leaving"
 
+// lateHeartbeatWait is for how long after a node said that it leaves a heartbeat
+// it sent before that can still arrive. They come on another connection, which
+// is given up when nothing arrives on it for as long.
+const lateHeartbeatWait = 10 * time.Second
+
+// departure is when a node said that it leaves.
+type departure struct {
+	sent  int64     // by its own clock, in Unix milliseconds
+	heard time.Time // by this node's
+}
+
 // AnnounceLeaving tells the other nodes that this one is about to stop, and
 // stops sending heartbeats. It returns once every node has been told or ctx
 // ends. The node still hears from the others until Stop.
@@ -68,7 +79,7 @@ func (m *Membership) handleLeaving(msg *GossipMessage) {
 	if !exists {
 		return
 	}
-	m.leftAt[msg.NodeID] = msg.Timestamp
+	m.leftAt[msg.NodeID] = departure{sent: msg.Timestamp, heard: time.Now()}
 	if node.State == NodeStateLeft {
 		return
 	}
@@ -81,4 +92,23 @@ func (m *Membership) handleLeaving(msg *GossipMessage) {
 	if m.onLeave != nil {
 		go m.onLeave(left.clone())
 	}
+}
+
+// overtakenByLeaving reports whether a heartbeat is one that its sender sent
+// before it said that it leaves. The caller holds mu.
+//
+// The times are compared only for as long as such a heartbeat can be under way.
+// The clock of a machine can be set back while the node is stopped, and its next
+// process was then ignored, by the nodes it does not name as seeds, until the
+// clock had caught up.
+func (m *Membership) overtakenByLeaving(msg *GossipMessage) bool {
+	left, ok := m.leftAt[msg.NodeID]
+	if !ok {
+		return false
+	}
+	if msg.Timestamp <= left.sent && time.Since(left.heard) < lateHeartbeatWait {
+		return true
+	}
+	delete(m.leftAt, msg.NodeID)
+	return false
 }

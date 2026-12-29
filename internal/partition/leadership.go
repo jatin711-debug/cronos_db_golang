@@ -252,6 +252,9 @@ func (pm *PartitionManager) PromoteToLeader(partitionID int32, epoch int64) erro
 	if epoch <= 0 {
 		return fmt.Errorf("leadership epoch must be positive")
 	}
+	if err := p.promotions.wait(time.Now()); err != nil {
+		return err
+	}
 	pm.lockSettled(partitionID)
 	if pm.partitions[partitionID] != p || p.stopping {
 		pm.mu.Unlock()
@@ -310,7 +313,9 @@ func (pm *PartitionManager) promote(partition *Partition, epoch int64) error {
 			return err
 		}
 	}
-	if err := pm.replayForPromotion(partition); err != nil {
+	err := pm.replayForPromotion(partition)
+	partition.promotions.note(time.Now(), err)
+	if err != nil {
 		return err
 	}
 	if pm.config.ReplicationFactor <= 1 {

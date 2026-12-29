@@ -34,7 +34,9 @@ func (p *Partition) HasConsumers(group string) bool {
 // Deleting a group again that is deleted already is no error, so that the
 // caller can repeat the call until every replica has confirmed.
 //
-// It returns consumer.ErrGroupNotFound for a group the partition never had.
+// It returns consumer.ErrGroupNotFound for a group the partition never had, and
+// ErrNotPartitionLeader also when this node stopped leading meanwhile: the new
+// leader may not have heard of the deletion.
 func (p *Partition) DeleteConsumerGroup(ctx context.Context, group string) (unconfirmed []string, err error) {
 	if !p.HoldStores() {
 		return nil, fmt.Errorf("partition %d is closing", p.ID)
@@ -65,6 +67,9 @@ func (p *Partition) DeleteConsumerGroup(ctx context.Context, group string) (unco
 	}
 	if leader := p.replQuorum.Load(); leader != nil {
 		return leader.WaitGroupDeletions(ctx, p.expectedFollowers), nil
+	}
+	if !p.Decides() {
+		return nil, ErrNotPartitionLeader
 	}
 	return nil, nil
 }

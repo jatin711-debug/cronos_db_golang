@@ -189,7 +189,9 @@ An internal failure does not prove that an event was never stored.
 first reason for a failed event in `Error`. Duplicates are an answer, not a
 failure, so the SDK does not retry a batch that a node answered. An event that is
 a duplicate only because an earlier request of the same `SendBatch` stored it,
-and its answer was lost, counts in `PublishedCount`. `Results` has an
+and its answer was lost, counts in `PublishedCount`, with `Offset` `-1`. That is
+so only when all events of its partition are duplicates: they are stored
+together, so one that was new says that the lost request stored none. `Results` has an
 entry for each message of a group that a node answered, accepted or not, and an
 entry's `Offset` is set only when the whole group was accepted (or, with
 `ReturnReferences`, from the event's reference), so count with the totals.
@@ -314,7 +316,7 @@ documents every field.
 | `BlockOnQueueFull` | `true` | `SendAsync` waits when the queue is full; `false` returns an error instead |
 | `MaxQueuedBytes` | 256 MiB | Payload bytes the async queue may hold |
 | `CircuitBreaker` | none | Deprecated, without effect; configure `client.Config.CircuitBreaker` instead |
-| `Hedging` | disabled | Also send a publish that is not answered after `Delay` to other nodes. Only a partition's leader takes publishes, so this does not speed up a slow leader. It is for a leader that is frozen or cut off: the publish reaches the node that takes over at once, and not after `RequestTimeout` |
+| `Hedging` | disabled | Also send a publish that is not answered after `Delay` to other nodes. Only a partition's leader takes publishes, so this does not speed up a slow leader. It is for a leader that is frozen or cut off: the publish reaches the node that takes over at once, and not after `RequestTimeout`. A refusal by a node that does not lead, for its own rate limit for example, does not end the publish: the leader's answer counts |
 | `ReturnReferences` | `false` | Make `SendBatch` results carry complete event references, for cancel and reschedule |
 | `Partitioner` | server hash | How a partition key picks a partition. Keep the default unless you also route by partition ID |
 

@@ -223,11 +223,8 @@ func (m *Membership) handleHeartbeatMessage(msg *GossipMessage) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if left, ok := m.leftAt[msg.NodeID]; ok {
-		if msg.Timestamp <= left {
-			return // sent before it said that it leaves, and overtaken by that
-		}
-		delete(m.leftAt, msg.NodeID)
+	if m.overtakenByLeaving(msg) {
+		return
 	}
 	node, exists := m.nodes[msg.NodeID]
 	switch {

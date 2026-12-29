@@ -229,5 +229,9 @@ func (h *AdminServiceHandler) DeleteDeadLetters(ctx context.Context, req *types.
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "%d dead letters were deleted, and then: %v", deleted, err)
 	}
+	if _, moved := h.ledPartition(p.ID); moved != nil {
+		// Whoever leads now keeps those it had not heard of.
+		return nil, moved
+	}
 	return &types.DeleteDeadLettersResponse{Deleted: int32(deleted)}, nil
 }

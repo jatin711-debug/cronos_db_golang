@@ -173,6 +173,97 @@ func TestProducer_LeadersRefusalEndsHedging(t *testing.T) {
 	}
 }
 
+// A follower can refuse an event before it looks at who leads the partition: its
+// own rate limit is used up, or it has an older schema. The leader, which is only
+// slow, stores the event, and Send says so.
+func TestProducer_FollowersRefusalDoesNotEndHedging(t *testing.T) {
+	for name, refusal := range map[string]func() (*types.PublishResponse, error){
+		"rate limit": func() (*types.PublishResponse, error) {
+			return nil, status.Error(codes.ResourceExhausted, "topic rate limit exceeded for subject=a topic=orders")
+		},
+		"schema": func() (*types.PublishResponse, error) {
+			return &types.PublishResponse{ErrorCode: int32(codes.InvalidArgument), Error: "schema validation failed: x"}, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			refused := make(chan struct{})
+			follower := &auditFuncEventServer{publishFn: func(context.Context, *types.PublishRequest) (*types.PublishResponse, error) {
+				defer close(refused)
+				return refusal()
+			}}
+			leader := &auditFuncEventServer{publishFn: func(ctx context.Context, _ *types.PublishRequest) (*types.PublishResponse, error) {
+				<-refused
+				select {
+				case <-ctx.Done(): // Send has given up on the leader
+					return nil, ctx.Err()
+				case <-time.After(200 * time.Millisecond):
+					return &types.PublishResponse{Success: true, Offset: 7}, nil
+				}
+			}}
+			producer, _, _, leaderAddr, _ := hedgingCluster(t, leader, follower, HedgingPolicy{Enabled: true, Delay: time.Millisecond, MaxHedges: 1})
+			within(t, 20*time.Second, "Send", func() {
+				result, err := producer.Send(context.Background(), messageTo(0, "m"))
+				if err != nil {
+					t.Errorf("the leader stores the event and Send says %v", err)
+				} else if result.NodeAddress != leaderAddr || result.Offset != 7 {
+					t.Errorf("result %+v, want offset 7 from the leader", result)
+				}
+			})
+		})
+	}
+}
+
+// The node that has taken over from a frozen leader refuses the event. Nobody
+// waits for the frozen one.
+func TestProducer_SuccessorsRefusalEndsHedging(t *testing.T) {
+	full := &auditFuncEventServer{publishFn: func(context.Context, *types.PublishRequest) (*types.PublishResponse, error) {
+		return nil, status.Error(codes.ResourceExhausted, "partition 0 is at capacity; retry with backoff")
+	}}
+	producer, cl, meta, _, _ := hedgingCluster(t, neverAnswers(), full, HedgingPolicy{Enabled: true, Delay: 200 * time.Millisecond, MaxHedges: 1})
+	within(t, 20*time.Second, "Send", func() {
+		sent := make(chan error, 1)
+		go func() {
+			_, err := producer.Send(context.Background(), messageTo(0, "m"))
+			sent <- err
+		}()
+		time.Sleep(50 * time.Millisecond) // the first request is on its way
+		meta.mu.Lock()
+		meta.leader = "follower"
+		meta.mu.Unlock()
+		if err := cl.ForceMetadataRefresh(context.Background()); err != nil {
+			t.Error(err)
+		}
+		err := <-sent
+		var typed *Error
+		if !errors.As(err, &typed) || typed.Kind != ErrorKindOverloaded {
+			t.Errorf("got %v, want an error of kind %q", err, ErrorKindOverloaded)
+		}
+	})
+}
+
+// The ID belongs to somebody else's event. A slow leader says so while a hedged
+// request is still open, which cannot have stored this one.
+func TestProducer_DuplicateOfAnotherPublishIsRefusedWhileHedging(t *testing.T) {
+	hedged := make(chan struct{})
+	follower := &auditFuncEventServer{publishFn: func(ctx context.Context, _ *types.PublishRequest) (*types.PublishResponse, error) {
+		close(hedged)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	leader := &auditFuncEventServer{publishFn: func(context.Context, *types.PublishRequest) (*types.PublishResponse, error) {
+		<-hedged
+		return acceptedBefore, nil
+	}}
+	producer, _, _, _, _ := hedgingCluster(t, leader, follower, HedgingPolicy{Enabled: true, Delay: time.Millisecond, MaxHedges: 1})
+	within(t, 20*time.Second, "Send", func() {
+		result, err := producer.Send(context.Background(), messageTo(0, "m"))
+		var typed *Error
+		if !errors.As(err, &typed) || typed.Kind != ErrorKindValidation {
+			t.Errorf("got %+v, %v, want an error of kind %q", result, err, ErrorKindValidation)
+		}
+	})
+}
+
 // Hedged requests go to the leader the metadata names by now first, and to a
 // node that has just declined only once the first request has failed.
 func TestHedgeTargets_Order(t *testing.T) {

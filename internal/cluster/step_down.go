@@ -139,6 +139,11 @@ func (m *Manager) ledPartitions(store assignmentStore) map[int32]PartitionInfo {
 // waitForFollowers waits, for stepDownCatchUp at most, until the logs this
 // node leads cannot grow any more and enough running followers hold each to
 // its end.
+//
+// A partition that this node is still taking over does not say where its log
+// ends before it has been read through, which can take minutes. It is not waited
+// for any longer than the others: this node refuses publishes for all of its
+// partitions meanwhile, and nobody replaces it before it says that it leaves.
 func (m *Manager) waitForFollowers(ctx context.Context, store assignmentStore) {
 	m.mu.RLock()
 	hasPositions := m.positions != nil
@@ -155,7 +160,16 @@ func (m *Manager) waitForFollowers(ctx context.Context, store assignmentStore) {
 		wg.Add(1)
 		go func(partitionID int32, info PartitionInfo) {
 			defer wg.Done()
-			for !m.followersHoldLog(partitionID, info) {
+			for {
+				holds := make(chan bool, 1)
+				go func() { holds <- m.followersHoldLog(partitionID, info) }()
+				select {
+				case held := <-holds:
+					if held {
+						return
+					}
+				case <-ctx.Done():
+				}
 				select {
 				case <-ctx.Done():
 					log.Printf("[CLUSTER] Partition %d: stopping before enough followers hold the end of its log", partitionID)
