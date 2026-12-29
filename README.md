@@ -67,7 +67,7 @@ The gRPC API is at `127.0.0.1:9000` and the dashboard is at
 [http://127.0.0.1:8080/ui/](http://127.0.0.1:8080/ui/). The named volume keeps
 data between runs. `--dev` disables production security requirements.
 
-The published container targets Linux amd64. For Compose, image digest pins,
+The published container targets Linux amd64 and arm64. For Compose, image digest pins,
 and production examples, see the [Docker guide](DOCKER.md). Standalone server
 and admin binaries for Linux, macOS, and Windows are on the
 [release page](https://github.com/jatin711-debug/cronos_db_golang/releases/latest).

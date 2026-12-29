@@ -24,7 +24,7 @@ func (h *AdminServiceHandler) ledPartition(id int32) (*partition.Partition, erro
 		return nil, status.Errorf(codes.InvalidArgument, "partition_id must not be negative (got %d)", id)
 	}
 	p, err := h.pm.GetInternalPartition(id)
-	if err != nil || !p.IsLeader() {
+	if err != nil || !p.Decides() {
 		return nil, notLeading(id)
 	}
 	return p, nil
@@ -53,7 +53,7 @@ func (h *AdminServiceHandler) DeleteConsumerGroup(ctx context.Context, req *type
 		partitions = append(partitions, p)
 	} else {
 		for _, p := range h.pm.ListPartitions() {
-			if p.IsLeader() {
+			if p.Decides() {
 				partitions = append(partitions, p)
 			}
 		}

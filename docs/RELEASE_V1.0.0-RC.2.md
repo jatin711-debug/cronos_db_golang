@@ -82,7 +82,7 @@ Read these before upgrading. Everything else needs no action.
 | Command | Use |
 |---|---|
 | `cronos-admin consumer delete <group>` | Delete a consumer group and its progress on every partition. Retention keeps what a group has not finished, so a group that nobody uses any more fills the disk |
-| `cronos-admin dead-letters list`, `show` | See what a group failed for good, and why, with its payload |
+| `cronos-admin dead-letters list`, `show` | See what a group failed for good, with its payload |
 | `cronos-admin dead-letters retry` | Deliver dead letters to their group again, once the consumer is fixed |
 | `cronos-admin dead-letters delete` | Delete dead letters for good |
 

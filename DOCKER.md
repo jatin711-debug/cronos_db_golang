@@ -266,8 +266,10 @@ over HTTPS, so health checks and Prometheus have to use `https://`.
 Logs and backups written by v0.8.x or earlier use WAL segment format 1, which
 v0.9.0 and later refuse: start those versions with new, empty data directories
 on every node. From v0.9.0 on the format is unchanged and data directories are
-kept, but stop every node, upgrade and start them again; rolling upgrades and
-mixed-version clusters are unsupported. Current-term commitment (v0.8.0)
+kept. Upgrade a cluster one node at a time, and one release at a time: since
+v0.12.0 each release is tested against the one before it, upgrading node by node
+and rolling back. Its release notes say what differs while versions are mixed.
+Do not leave a cluster like that. Current-term commitment (v0.8.0)
 activates once the coordinator commits capability agreement. Activation is
 one-way; downgrade to a build that ignores the required formats is
 unsupported.

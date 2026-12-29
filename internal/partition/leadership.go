@@ -36,6 +36,11 @@ func parseLeadershipRecord(data []byte) (leadershipRecord, error) {
 // IsLeader reports whether this node currently leads the partition.
 func (p *Partition) IsLeader() bool { return p.leader.Load() }
 
+// Decides reports whether this node has the say over the partition: it leads
+// it, or runs standalone. Nobody makes a standalone node a leader, so IsLeader
+// is false there.
+func (p *Partition) Decides() bool { return p.IsLeader() || !p.Replicated() }
+
 // ReplicationLeader returns the current local replication leader. Readers
 // outside the manager lock must not race promotion or demotion on ReplLeader.
 func (p *Partition) ReplicationLeader() *replication.Leader {
