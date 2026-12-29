@@ -422,7 +422,7 @@ are; it does not handle their data.
 leader commits the new assignment with a higher epoch; every node then makes
 itself match what was committed — it promotes itself, demotes itself, starts
 following, or unloads the partition
-([`leadership.go`](../../internal/cluster/leadership.go)). A node never
+([`leadership_reconcile.go`](../../internal/cluster/leadership_reconcile.go)). A node never
 promotes itself because the ring says so.
 
 **Moving leadership without a gap in safety.** When the ring prefers another
@@ -740,7 +740,7 @@ is the real price of "build it yourself" in section 5.
 [`internal/delivery/dispatcher.go`](../../internal/delivery/dispatcher.go) →
 [`internal/consumer/completion.go`](../../internal/consumer/completion.go).
 Then the control plane:
-[`internal/cluster/leadership.go`](../../internal/cluster/leadership.go).
+[`internal/cluster/leadership_reconcile.go`](../../internal/cluster/leadership_reconcile.go).
 
 ---
 

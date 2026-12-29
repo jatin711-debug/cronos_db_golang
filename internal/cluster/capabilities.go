@@ -185,14 +185,15 @@ func (m *Manager) noteRefusedPlacement(partitionID int32, refused, requires []st
 // partition requires capabilities, every voter has to advertise them, since
 // a voter may become the Raft leader and place partitions. Once the cluster
 // holds schemas, every voter has to keep them (CapabilitySchemaRegistry).
-func (m *Manager) admitsVoter(node *Node) bool {
+func (m *Manager) admitsVoter(node *Node) bool { return m.checkVoter(node) == nil }
+
+// checkVoter is admitsVoter with the reason.
+func (m *Manager) checkVoter(node *Node) error {
 	missing := missingCapabilities(node.Capabilities, m.requiredCapabilities())
 	if len(missing) == 0 {
-		return true
+		return nil
 	}
-	log.Printf("[CLUSTER] Not adding node %s to Raft: this cluster requires %s of its voters, which it does not advertise",
-		node.ID, strings.Join(missing, ", "))
-	return false
+	return fmt.Errorf("this cluster requires %s of its voters, which node %s does not advertise", strings.Join(missing, ", "), node.ID)
 }
 
 // requiredCapabilities returns every capability some committed partition

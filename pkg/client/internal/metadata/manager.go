@@ -2,7 +2,9 @@ package metadata
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"net"
 	"sort"
 	"strconv"
@@ -15,6 +17,14 @@ import (
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/utils"
 )
+
+// nextSourceDelay is how long a refresh waits for the node it asked before it
+// asks the next one as well. The first good answer is taken, so a node that
+// does not answer costs a refresh this much, and only once: the node that did
+// answer is asked first the next time.
+const nextSourceDelay = 200 * time.Millisecond
+
+var errClosed = errors.New("metadata manager is closed")
 
 // Config controls metadata cache TTL, refresh cadence, and address resolution.
 type Config struct {
@@ -35,23 +45,40 @@ type Config struct {
 	OnTopologyChange func(removedAddresses []string, changedPartitions []int32)
 }
 
+// refresh is one round of asking the cluster for its metadata. Callers that
+// need one at the same time share it.
+type refresh struct {
+	ctx   context.Context // values of the caller it began for; no deadline
+	marks uint64          // MarkStale calls made before it began
+	done  chan struct{}   // closed when it is over
+	err   error           // set before done is closed
+}
+
 // Manager caches partition/leader metadata and refreshes it periodically.
 type Manager struct {
-	refreshMu sync.Mutex
-	bootstrap map[string]bool
-	pool      *connpool.Pool // connection pool used to fetch metadata
-	cfg       Config         // TTL, refresh, and mapping settings
+	pool *connpool.Pool // connection pool used to fetch metadata
+	cfg  Config         // TTL, refresh, and mapping settings
 
-	mu             sync.RWMutex                   // guards partitions, leaderAddrByID, lastUpdated
+	ctx    context.Context    // ends with Close; every refresh runs under it
+	cancel context.CancelFunc // ends ctx
+	wg     sync.WaitGroup     // waits for the refresh loop and running refreshes
+
+	refreshMu sync.Mutex // guards running, queued and closed
+	running   *refresh   // the refresh in progress, if any
+	queued    *refresh   // begins when running ends, for callers that need a later one
+	closed    bool       // true after Close; no refresh starts any more
+
+	mu             sync.RWMutex                   // guards partitions, leaderAddrByID, lastUpdated, source
 	partitions     map[int32]*types.PartitionInfo // partition ID → last known info
 	leaderAddrByID map[string]string              // node ID → dial address
 	lastUpdated    time.Time                      // wall time of last successful refresh
-	stale          atomic.Bool                    // forces refresh on EnsureFresh when true
-	refreshNow     chan struct{}                  // coalesced wake-up signal for MarkStale
+	source         string                         // address that answered the last refresh
 
-	stopOnce sync.Once      // ensures Close is idempotent
-	stopCh   chan struct{}  // closed to stop the refresh loop
-	wg       sync.WaitGroup // waits for background refresh goroutine
+	// marked counts the calls of MarkStale, and covered is how many of them the
+	// metadata answers: those made before the refresh it came from began.
+	marked     atomic.Uint64
+	covered    atomic.Uint64
+	refreshNow chan struct{} // coalesced wake-up signal for MarkStale
 }
 
 // NewManager creates a metadata manager.
@@ -59,20 +86,15 @@ func NewManager(pool *connpool.Pool, cfg Config) *Manager {
 	if cfg.NodeIDToAddress == nil {
 		cfg.NodeIDToAddress = map[string]string{}
 	}
-	bootstrap := make(map[string]bool)
-	if pool != nil {
-		for _, addr := range pool.Addresses() {
-			bootstrap[addr] = true
-		}
-	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
-		bootstrap:      bootstrap,
 		pool:           pool,
 		cfg:            cfg,
+		ctx:            ctx,
+		cancel:         cancel,
 		partitions:     map[int32]*types.PartitionInfo{},
 		leaderAddrByID: cloneStringMap(cfg.NodeIDToAddress),
 		refreshNow:     make(chan struct{}, 1),
-		stopCh:         make(chan struct{}),
 	}
 }
 
@@ -88,33 +110,32 @@ func (m *Manager) Start(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-m.stopCh:
+			case <-m.ctx.Done():
 				return
 			case <-m.refreshNow:
-				refreshCtx, cancel := context.WithTimeout(ctx, m.cfg.RequestTimeout)
-				_ = m.Refresh(refreshCtx)
-				cancel()
+				// Whoever marked the metadata stale has often refreshed it
+				// already, and then there is nothing left to do.
+				_ = m.EnsureFresh(ctx)
 			case <-ticker.C:
-				refreshCtx, cancel := context.WithTimeout(ctx, m.cfg.RequestTimeout)
-				_ = m.Refresh(refreshCtx)
-				cancel()
+				_ = m.await(ctx, m.join(ctx, 0))
 			}
 		}
 	})
 }
 
-// Close stops background workers.
+// Close stops background workers and the refresh in progress.
 func (m *Manager) Close() {
-	m.stopOnce.Do(func() {
-		close(m.stopCh)
-		m.wg.Wait()
-	})
+	m.refreshMu.Lock()
+	m.closed = true
+	m.refreshMu.Unlock()
+	m.cancel()
+	m.wg.Wait()
 }
 
 // MarkStale forces next EnsureFresh call to refresh metadata and wakes the
 // background refresh loop immediately.
 func (m *Manager) MarkStale() {
-	m.stale.Store(true)
+	m.marked.Add(1)
 	select {
 	case m.refreshNow <- struct{}{}:
 	default:
@@ -124,7 +145,7 @@ func (m *Manager) MarkStale() {
 // IsStaleOrExpired reports whether cached metadata has been marked stale or
 // exceeded its configured TTL.
 func (m *Manager) IsStaleOrExpired() bool {
-	if m.stale.Load() {
+	if m.covered.Load() < m.marked.Load() {
 		return true
 	}
 	m.mu.RLock()
@@ -133,135 +154,253 @@ func (m *Manager) IsStaleOrExpired() bool {
 	return expired
 }
 
-// Refresh fetches metadata from cluster nodes.
+// Refresh fetches metadata from the cluster nodes, in a refresh that begins
+// after the call: one already in progress may have asked before whatever the
+// caller wants to see happened. Callers that wait at the same time share the
+// next one. ctx bounds only the wait.
 func (m *Manager) Refresh(ctx context.Context) error {
+	return m.await(ctx, m.join(ctx, math.MaxUint64))
+}
+
+// EnsureFresh refreshes metadata if stale or TTL-expired. A refresh in progress
+// that began after the metadata was last marked stale will do.
+func (m *Manager) EnsureFresh(ctx context.Context) error {
+	if !m.IsStaleOrExpired() {
+		return nil
+	}
+	return m.await(ctx, m.join(ctx, m.marked.Load()))
+}
+
+// join returns the refresh to wait for: the one in progress when it answers
+// the first marks calls of MarkStale, and otherwise the one after it.
+func (m *Manager) join(ctx context.Context, marks uint64) *refresh {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
-	start := time.Now()
-	var refreshErr error
-	defer func() {
-		if m.cfg.OnRefresh != nil {
-			m.cfg.OnRefresh(time.Since(start), refreshErr)
+	if m.running != nil && m.running.marks >= marks {
+		return m.running
+	}
+	if m.queued != nil {
+		return m.queued
+	}
+	r := &refresh{ctx: context.WithoutCancel(ctx), done: make(chan struct{})}
+	if m.closed {
+		r.err = errClosed
+		close(r.done)
+		return r
+	}
+	if m.running != nil {
+		m.queued = r
+		return r
+	}
+	r.marks = m.marked.Load()
+	m.running = r
+	m.wg.Add(1)
+	utils.GoSafe("metadata-refresh-round", func() {
+		defer m.wg.Done()
+		for r := r; r != nil; {
+			r = m.run(r)
 		}
+	})
+	return r
+}
+
+func (m *Manager) await(ctx context.Context, r *refresh) error {
+	select {
+	case <-r.done:
+		return r.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// run carries out a refresh, lets those who wait for it go on, and returns the
+// one to carry out next, if any.
+func (m *Manager) run(r *refresh) (next *refresh) {
+	defer func() {
+		if v := recover(); v != nil {
+			// A hook of the application panicked. Nobody may be left waiting.
+			r.err = fmt.Errorf("metadata refresh panic: %v", v)
+		}
+		m.refreshMu.Lock()
+		next = m.queued
+		if next != nil {
+			next.marks = m.marked.Load()
+		}
+		m.running, m.queued = next, nil
+		m.refreshMu.Unlock()
+		close(r.done)
 	}()
 
-	addresses := m.CandidateAddresses(-1)
+	ctx, cancel := context.WithCancel(r.ctx)
+	defer cancel()
+	defer context.AfterFunc(m.ctx, cancel)()
+
+	start := time.Now()
+	r.err = m.fetch(ctx, r.marks)
+	if m.cfg.OnRefresh != nil {
+		m.cfg.OnRefresh(time.Since(start), r.err)
+	}
+	return nil
+}
+
+// fetch asks the nodes for the metadata, one after the other but without
+// waiting long for any of them, and applies the first answer.
+func (m *Manager) fetch(ctx context.Context, marks uint64) error {
+	addresses := m.sources()
 	if len(addresses) == 0 {
-		refreshErr = fmt.Errorf("no cluster addresses available")
-		return refreshErr
+		return fmt.Errorf("no cluster addresses available")
 	}
 
-	var lastErr error
-	for _, addr := range addresses {
-		if err := ctx.Err(); err != nil {
-			refreshErr = err
-			return err
-		}
-		client, err := m.pool.PartitionClient(addr)
-		if err != nil {
-			if addErr := m.pool.AddNode(ctx, addr); addErr == nil {
-				client, err = m.pool.PartitionClient(addr)
+	type answer struct {
+		addr string
+		resp *types.ListPartitionsResponse
+		err  error
+	}
+	// The answers that come after the first are not waited for.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	answers := make(chan answer, len(addresses))
+	asked, answered := 0, 0
+	askNext := func() {
+		addr := addresses[asked]
+		asked++
+		m.wg.Add(1)
+		utils.GoSafe("metadata-request", func() {
+			defer m.wg.Done()
+			resp, err := m.ask(ctx, addr)
+			answers <- answer{addr: addr, resp: resp, err: err}
+		})
+	}
+
+	askNext()
+	timer := time.NewTimer(nextSourceDelay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		case a := <-answers:
+			if a.err == nil {
+				m.apply(a.addr, a.resp, marks)
+				return nil
+			}
+			answered++
+			if answered == len(addresses) {
+				return a.err
 			}
 		}
-		if err != nil {
-			lastErr = err
-			continue
+		if asked < len(addresses) {
+			askNext()
+			timer.Reset(nextSourceDelay)
 		}
+	}
+}
 
-		reqCtx, cancel := context.WithTimeout(ctx, m.cfg.RequestTimeout)
-		resp, err := client.ListPartitions(reqCtx, &types.ListPartitionsRequest{})
-		cancel()
-		if err != nil {
-			lastErr = err
-			continue
+// sources lists the nodes to ask for metadata: the one that answered last
+// first, then the others.
+func (m *Manager) sources() []string {
+	addresses := m.CandidateAddresses(-1)
+	m.mu.RLock()
+	source := m.source
+	m.mu.RUnlock()
+	for i, addr := range addresses {
+		if addr == source {
+			copy(addresses[1:i+1], addresses[:i])
+			addresses[0] = source
+			break
 		}
+	}
+	return addresses
+}
 
-		partitions := make(map[int32]*types.PartitionInfo, len(resp.GetPartitions()))
-		leaderAddrByID := cloneStringMap(m.cfg.NodeIDToAddress)
-		// Keep discovered endpoints when refreshing through an older server
-		// during a rolling upgrade. Explicit client mappings take precedence
-		// (for example, when clients connect through a proxy).
-		m.mu.RLock()
-		if resp.GetDiscoveryVersion() == 0 {
-			for id, address := range m.leaderAddrByID {
-				if _, configured := leaderAddrByID[id]; !configured {
-					leaderAddrByID[id] = address
-				}
-			}
+// ask fetches the metadata from one node, which it connects to if need be.
+func (m *Manager) ask(ctx context.Context, addr string) (*types.ListPartitionsResponse, error) {
+	client, err := m.pool.PartitionClient(addr)
+	if errors.Is(err, connpool.ErrNodeNotFound) {
+		if err := m.pool.AddNode(ctx, addr); err != nil {
+			return nil, err
 		}
-		m.mu.RUnlock()
-		for id, address := range resp.GetNodeAddresses() {
-			if _, configured := m.cfg.NodeIDToAddress[id]; !configured && id != "" && validPublicAddress(address) {
+		client, err = m.pool.PartitionClient(addr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, m.cfg.RequestTimeout)
+	defer cancel()
+	return client.ListPartitions(reqCtx, &types.ListPartitionsRequest{})
+}
+
+// apply makes a node's answer the current metadata. marks is how many calls of
+// MarkStale came before the refresh that asked for it.
+func (m *Manager) apply(source string, resp *types.ListPartitionsResponse, marks uint64) {
+	partitions := make(map[int32]*types.PartitionInfo, len(resp.GetPartitions()))
+	leaderAddrByID := cloneStringMap(m.cfg.NodeIDToAddress)
+	// Keep discovered endpoints when refreshing through an older server
+	// during a rolling upgrade. Explicit client mappings take precedence
+	// (for example, when clients connect through a proxy).
+	m.mu.RLock()
+	if resp.GetDiscoveryVersion() == 0 {
+		for id, address := range m.leaderAddrByID {
+			if _, configured := leaderAddrByID[id]; !configured {
 				leaderAddrByID[id] = address
 			}
 		}
-		for _, info := range resp.GetPartitions() {
-			cloned := clonePartitionInfo(info)
-			partitions[cloned.GetPartitionId()] = cloned
-			leaderID := strings.TrimSpace(cloned.GetLeaderId())
-			if leaderID == "" {
-				continue
-			}
-			if _, ok := leaderAddrByID[leaderID]; ok {
-				continue
-			}
-			if strings.ContainsRune(leaderID, ':') {
-				leaderAddrByID[leaderID] = leaderID
-			}
-		}
-
-		m.mu.Lock()
-		oldAddresses := m.leaderAddrByID
-		oldPartitions := m.partitions
-		m.partitions = partitions
-		m.leaderAddrByID = leaderAddrByID
-		m.lastUpdated = time.Now()
-		m.mu.Unlock()
-
-		var changedPartitions []int32
-		for pid, info := range partitions {
-			prev := oldPartitions[pid]
-			if prev == nil || prev.GetLeaderId() != info.GetLeaderId() {
-				changedPartitions = append(changedPartitions, pid)
-			}
-		}
-		var removedAddresses []string
-		if resp.GetDiscoveryVersion() > 0 {
-			keep := make(map[string]bool, len(leaderAddrByID))
-			for _, address := range leaderAddrByID {
-				keep[address] = true
-			}
-			for _, address := range oldAddresses {
-				if !keep[address] && !m.bootstrap[address] {
-					m.pool.RemoveNode(address)
-					removedAddresses = append(removedAddresses, address)
-				}
-			}
-		}
-		m.stale.Store(false)
-		if m.cfg.OnTopologyChange != nil && (len(removedAddresses) > 0 || len(changedPartitions) > 0) {
-			m.cfg.OnTopologyChange(removedAddresses, changedPartitions)
-		}
-		return nil
 	}
-
-	if lastErr == nil {
-		lastErr = fmt.Errorf("no metadata source returned a response")
-	}
-	refreshErr = lastErr
-	return refreshErr
-}
-
-// EnsureFresh refreshes metadata if stale or TTL-expired.
-func (m *Manager) EnsureFresh(ctx context.Context) error {
-	m.mu.RLock()
-	expired := m.lastUpdated.IsZero() || time.Since(m.lastUpdated) > m.cfg.TTL
 	m.mu.RUnlock()
-
-	if !expired && !m.stale.Load() {
-		return nil
+	for id, address := range resp.GetNodeAddresses() {
+		if _, configured := m.cfg.NodeIDToAddress[id]; !configured && id != "" && validPublicAddress(address) {
+			leaderAddrByID[id] = address
+		}
 	}
-	return m.Refresh(ctx)
+	for _, info := range resp.GetPartitions() {
+		cloned := clonePartitionInfo(info)
+		partitions[cloned.GetPartitionId()] = cloned
+		leaderID := strings.TrimSpace(cloned.GetLeaderId())
+		if leaderID == "" {
+			continue
+		}
+		if _, ok := leaderAddrByID[leaderID]; ok {
+			continue
+		}
+		if strings.ContainsRune(leaderID, ':') {
+			leaderAddrByID[leaderID] = leaderID
+		}
+	}
+
+	m.mu.Lock()
+	oldAddresses := m.leaderAddrByID
+	oldPartitions := m.partitions
+	m.partitions = partitions
+	m.leaderAddrByID = leaderAddrByID
+	m.lastUpdated = time.Now()
+	m.source = source
+	m.mu.Unlock()
+
+	var changedPartitions []int32
+	for pid, info := range partitions {
+		prev := oldPartitions[pid]
+		if prev == nil || prev.GetLeaderId() != info.GetLeaderId() {
+			changedPartitions = append(changedPartitions, pid)
+		}
+	}
+	var removedAddresses []string
+	if resp.GetDiscoveryVersion() > 0 {
+		keep := make(map[string]bool, len(leaderAddrByID))
+		for _, address := range leaderAddrByID {
+			keep[address] = true
+		}
+		for _, address := range oldAddresses {
+			if !keep[address] && !m.pool.IsBootstrap(address) {
+				m.pool.RemoveNode(address)
+				removedAddresses = append(removedAddresses, address)
+			}
+		}
+	}
+	if m.cfg.OnTopologyChange != nil && (len(removedAddresses) > 0 || len(changedPartitions) > 0) {
+		m.cfg.OnTopologyChange(removedAddresses, changedPartitions)
+	}
+	m.covered.Store(marks)
 }
 
 // Partitions returns a sorted snapshot of known partition metadata.
@@ -312,7 +451,9 @@ func (m *Manager) ResolveLeaderAddress(partitionID int32) (string, bool) {
 	return addr, ok
 }
 
-// CandidateAddresses returns a leader-first candidate list for a partition.
+// CandidateAddresses returns a leader-first candidate list for a partition:
+// the leader, the connected nodes, the bootstrap nodes still being connected
+// to, and the nodes the cluster named that have not been needed yet.
 func (m *Manager) CandidateAddresses(partitionID int32) []string {
 	seen := map[string]struct{}{}
 	out := make([]string, 0)
@@ -322,7 +463,7 @@ func (m *Manager) CandidateAddresses(partitionID int32) []string {
 		seen[addr] = struct{}{}
 	}
 
-	for _, addr := range m.pool.Addresses() {
+	for _, addr := range append(m.pool.Addresses(), m.pool.Connecting()...) {
 		if _, exists := seen[addr]; exists {
 			continue
 		}

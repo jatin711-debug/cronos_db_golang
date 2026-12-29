@@ -89,6 +89,8 @@ func (m *Membership) handleConnection(conn net.Conn) {
 			return
 		case "heartbeat":
 			m.handleHeartbeatMessage(&msg)
+		case messageLeaving:
+			m.handleLeaving(&msg)
 		case "state":
 			m.handleStateRequest(conn)
 			return
@@ -129,9 +131,10 @@ func (m *Membership) dial(ctx context.Context, addr string, timeout time.Duratio
 }
 
 // GossipMessage is the wire format for the custom TCP gossip protocol
-// (join, heartbeat, state, node_joined, probe).
+// (join, heartbeat, leaving, state, node_joined, probe).
 type GossipMessage struct {
-	// Type is the message kind: "join", "heartbeat", "state", "node_joined" or "probe".
+	// Type is the message kind: "join", "heartbeat", "leaving", "state",
+	// "node_joined" or "probe". A node ignores a kind it does not know.
 	Type string `json:"type"`
 	// NodeID is the sender (or subject) node identifier.
 	NodeID string `json:"node_id"`
@@ -220,6 +223,12 @@ func (m *Membership) handleHeartbeatMessage(msg *GossipMessage) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if left, ok := m.leftAt[msg.NodeID]; ok {
+		if msg.Timestamp <= left {
+			return // sent before it said that it leaves, and overtaken by that
+		}
+		delete(m.leftAt, msg.NodeID)
+	}
 	node, exists := m.nodes[msg.NodeID]
 	switch {
 	case exists && movedTo(node, msg):

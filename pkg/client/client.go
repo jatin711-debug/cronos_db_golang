@@ -22,6 +22,10 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
+// bootstrapSettleTime is how long Dial goes on waiting for the other bootstrap
+// nodes once the client can be used.
+const bootstrapSettleTime = 250 * time.Millisecond
+
 // Client is the CronosDB SDK entry point for metadata-aware routing and transport.
 // Create one with Dial, then derive Producer/Consumer instances or call Replay.
 type Client struct {
@@ -36,12 +40,33 @@ type Client struct {
 	// address that just worked is the best lead to where the leader is.
 	servedMu sync.RWMutex
 	served   map[int32]string
+	// declined holds when a node last said that it does not lead a partition.
+	// Hedged publishes do not ask it again for declineMemory.
+	declined      map[partitionNode]time.Time
+	declineMemory time.Duration
 
 	bgCancel  context.CancelFunc // stops background metadata refresh
 	closeOnce sync.Once          // ensures Close is idempotent
 }
 
-// Dial creates and initializes a client with pooled connections and metadata cache.
+// partitionNode is a partition together with the address of a node.
+type partitionNode struct {
+	partitionID int32
+	addr        string
+}
+
+// declineMemory is for how long a node that said it does not lead a partition
+// is taken at its word. If it is elected in the meantime, a hedged publish
+// reaches it at most this much later.
+const declineMemory = time.Second
+
+// Dial creates a client: it connects to all bootstrap addresses at once and
+// loads the partition metadata from the first node that answers. One node that
+// answers is enough. The client goes on connecting to the others in the
+// background, so a node that is down when Dial is called is used once it is
+// back; Close stops that. Dial fails when no node could be connected to within
+// DialTimeout, when none of those connected gave the metadata, or when ctx ends
+// first.
 func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	cfg = cfg.withDefaults()
 	if err := cfg.Validate(); err != nil {
@@ -70,6 +95,9 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		pool:       pool,
 		breakerMgr: circuitbreaker.NewManager(cfg.CircuitBreaker),
 		served:     make(map[int32]string),
+
+		declined:      make(map[partitionNode]time.Time),
+		declineMemory: declineMemory,
 	}
 
 	metaManager := metadata.NewManager(pool, metadata.Config{
@@ -83,9 +111,14 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 	})
 
 	if err := metaManager.Refresh(ctx); err != nil {
+		metaManager.Close()
 		_ = pool.Close()
 		return nil, wrapError("client.metadata_init", ErrorKindMetadataStale, err)
 	}
+	// The first requests may need any of the nodes, and those that are up
+	// connect as fast as the first one did. One that is not up is not waited
+	// for.
+	pool.AwaitBootstrap(ctx, bootstrapSettleTime)
 
 	bgCtx, cancel := context.WithCancel(context.Background())
 	metaManager.Start(bgCtx)
@@ -134,13 +167,26 @@ func (c *Client) PartitionForKey(key string) (int32, error) {
 	return utils.HashToPartitionID(key, partitions), nil
 }
 
-// RouteForPartition returns routing candidates for a partition.
+// RouteForPartition returns routing candidates for a partition. When the cached
+// metadata is out of date it refreshes it first, for at most RequestTimeout.
+// Use RouteForPartitionContext to bound the call yourself.
 func (c *Client) RouteForPartition(partitionID int32) (*Route, error) {
+	return c.RouteForPartitionContext(context.Background(), partitionID)
+}
+
+// RouteForPartitionContext returns routing candidates for a partition. When the
+// cached metadata is out of date it refreshes it first, until ctx ends or, when
+// ctx has no deadline, for at most RequestTimeout. It returns ErrorKindTimeout
+// when ctx ends first.
+func (c *Client) RouteForPartitionContext(ctx context.Context, partitionID int32) (*Route, error) {
 	info, ok := c.metadata.GetPartitionInfo(partitionID)
 	if !ok || c.metadata.IsStaleOrExpired() {
-		ctx, cancel := context.WithTimeout(context.Background(), c.cfg.RequestTimeout)
-		_ = c.metadata.EnsureFresh(ctx)
+		refreshCtx, cancel := c.requestContext(ctx)
+		_ = c.metadata.EnsureFresh(refreshCtx)
 		cancel()
+		if ctx.Err() != nil {
+			return nil, wrapError("client.route_for_partition", ErrorKindTimeout, ctx.Err())
+		}
 		info, ok = c.metadata.GetPartitionInfo(partitionID)
 		if !ok {
 			return nil, wrapError("client.route_for_partition", ErrorKindMetadataStale, fmt.Errorf("partition %d not in metadata", partitionID))
@@ -184,6 +230,11 @@ func (c *Client) handleTopologyChange(removedAddresses []string, changedPartitio
 	c.servedMu.Lock()
 	for _, pid := range changedPartitions {
 		delete(c.served, pid)
+		for node := range c.declined {
+			if node.partitionID == pid {
+				delete(c.declined, node)
+			}
+		}
 	}
 	if len(removed) > 0 {
 		for pid, addr := range c.served {
@@ -225,13 +276,39 @@ func (c *Client) noteRefused(partitionID int32, addr string) {
 	c.servedMu.Unlock()
 }
 
+// noteDeclined records that the node at addr said that it does not lead the
+// partition.
+func (c *Client) noteDeclined(partitionID int32, addr string) {
+	c.servedMu.Lock()
+	defer c.servedMu.Unlock()
+	c.declined[partitionNode{partitionID, addr}] = time.Now()
+}
+
+// declineLeft returns for how much longer the node at addr counts as one that
+// does not lead the partition; zero or less when it does not.
+func (c *Client) declineLeft(partitionID int32, addr string) time.Duration {
+	c.servedMu.RLock()
+	defer c.servedMu.RUnlock()
+	at, ok := c.declined[partitionNode{partitionID, addr}]
+	if !ok {
+		return 0
+	}
+	return c.declineMemory - time.Since(at)
+}
+
 // RouteForKey resolves partition and route using a partition key.
 func (c *Client) RouteForKey(key string) (*Route, error) {
+	return c.RouteForKeyContext(context.Background(), key)
+}
+
+// RouteForKeyContext resolves partition and route using a partition key. ctx
+// bounds it as it does RouteForPartitionContext.
+func (c *Client) RouteForKeyContext(ctx context.Context, key string) (*Route, error) {
 	partitionID, err := c.PartitionForKey(key)
 	if err != nil {
 		return nil, err
 	}
-	return c.RouteForPartition(partitionID)
+	return c.RouteForPartitionContext(ctx, partitionID)
 }
 
 // PartitionMetadata returns a snapshot of current partition metadata.
@@ -244,36 +321,28 @@ func (c *Client) PartitionMetadata() []PartitionMetadata {
 	return out
 }
 
-func (c *Client) eventClientForAddress(addr string) (types.EventServiceClient, error) {
+// eventClientForAddress returns the event service of the node at addr. It
+// connects to the node first if the pool does not have it, which ctx bounds.
+func (c *Client) eventClientForAddress(ctx context.Context, addr string) (types.EventServiceClient, error) {
 	client, err := c.pool.EventClient(addr)
-	if err == nil {
-		return client, nil
-	}
 	if !errors.Is(err, connpool.ErrNodeNotFound) {
-		return nil, err
+		return client, err
 	}
-
-	bootstrapCtx, cancel := context.WithTimeout(context.Background(), c.cfg.DialTimeout)
-	defer cancel()
-	if addErr := c.pool.AddNode(bootstrapCtx, addr); addErr != nil {
-		return nil, addErr
+	if err := c.pool.AddNode(ctx, addr); err != nil {
+		return nil, err
 	}
 	return c.pool.EventClient(addr)
 }
 
-func (c *Client) partitionClientForAddress(addr string) (types.PartitionServiceClient, error) {
+// partitionClientForAddress returns the partition service of the node at addr,
+// connecting to it as eventClientForAddress does.
+func (c *Client) partitionClientForAddress(ctx context.Context, addr string) (types.PartitionServiceClient, error) {
 	client, err := c.pool.PartitionClient(addr)
-	if err == nil {
-		return client, nil
-	}
 	if !errors.Is(err, connpool.ErrNodeNotFound) {
-		return nil, err
+		return client, err
 	}
-
-	bootstrapCtx, cancel := context.WithTimeout(context.Background(), c.cfg.DialTimeout)
-	defer cancel()
-	if addErr := c.pool.AddNode(bootstrapCtx, addr); addErr != nil {
-		return nil, addErr
+	if err := c.pool.AddNode(ctx, addr); err != nil {
+		return nil, err
 	}
 	return c.pool.PartitionClient(addr)
 }

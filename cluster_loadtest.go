@@ -52,7 +52,7 @@ func (n *ClusterNode) nextClient() types.EventServiceClient {
 
 // ClusterLoadTestConfig holds cluster load test configuration
 type ClusterLoadTestConfig struct {
-	Nodes          []ClusterNode
+	Nodes          []*ClusterNode
 	NumPublishers  int           // Publishers per node
 	EventsPerPub   int           // Events per publisher
 	PayloadSize    int           // Payload size in bytes
@@ -96,7 +96,7 @@ type latencyShard struct {
 	latencies []time.Duration
 }
 
-func newClusterMetrics(nodes []ClusterNode, numShards int) *ClusterMetrics {
+func newClusterMetrics(nodes []*ClusterNode, numShards int) *ClusterMetrics {
 	m := &ClusterMetrics{
 		NodePublished:   make(map[string]*atomic.Int64),
 		NodeErrors:      make(map[string]*atomic.Int64),
@@ -195,7 +195,7 @@ func main() {
 	flag.Parse()
 
 	// Build node list
-	allNodes := []ClusterNode{
+	allNodes := []*ClusterNode{
 		{ID: "node1", GRPCAddr: *node1GRPC, HTTPAddr: *node1HTTP},
 		{ID: "node2", GRPCAddr: *node2GRPC, HTTPAddr: *node2HTTP},
 		{ID: "node3", GRPCAddr: *node3GRPC, HTTPAddr: *node3HTTP},
@@ -255,7 +255,7 @@ func main() {
 }
 
 // checkClusterHealth verifies all nodes are responding
-func checkClusterHealth(nodes []ClusterNode) error {
+func checkClusterHealth(nodes []*ClusterNode) error {
 	for _, node := range nodes {
 		resp, err := http.Get(fmt.Sprintf("http://%s/health", node.HTTPAddr))
 		if err != nil {
@@ -381,7 +381,7 @@ func runClusterLoadTest(config ClusterLoadTestConfig) *ClusterMetrics {
 				wg.Add(1)
 				go func(nIdx, pid int) {
 					defer wg.Done()
-					runNodePublisher(config, metrics, &config.Nodes[nIdx], pid)
+					runNodePublisher(config, metrics, config.Nodes[nIdx], pid)
 				}(nodeIdx, pubIdx)
 			}
 		}
@@ -525,7 +525,7 @@ func runBatchPublisher(config ClusterLoadTestConfig, metrics *ClusterMetrics, pu
 			batchWg.Add(1)
 			go func(nIdx int, evts []*types.Event) {
 				defer batchWg.Done()
-				node := &config.Nodes[nIdx]
+				node := config.Nodes[nIdx]
 				// Round-robin across connections for this node
 				client := node.nextClient()
 				req := &types.PublishBatchRequest{Events: evts, AllowDuplicate: config.AllowDuplicate}
@@ -576,7 +576,7 @@ func runRoundRobinPublisher(config ClusterLoadTestConfig, metrics *ClusterMetric
 		if !ok {
 			nodeIdx = (publisherID + i) % len(config.Nodes)
 		}
-		node := &config.Nodes[nodeIdx]
+		node := config.Nodes[nodeIdx]
 		client := node.nextClient()
 		scheduleTime := time.Now().Add(config.ScheduleDelay)
 

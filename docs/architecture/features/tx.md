@@ -27,7 +27,7 @@ runs prepare and commit phases across partition participants.
 1. Transaction request enters transaction service handler.
 2. Coordinator Prepare path executes phase-1 state transition and participant checks.
 3. Commit path applies phase-2 commit operations from prepared state.
-4. Recovery path replays durable transaction log on restart.
+4. After a restart the transactions in `tx_log.json` are loaded again, and a recovery loop finishes or aborts them.
 
 ## Design of the Experimental Implementation
 
@@ -42,8 +42,9 @@ guarantees.
   only with `--experimental-features`.
 - With `--auth-enabled`, the handler applies no per-RPC authorization: any
   authenticated subject can begin, prepare, commit or abort (`transaction_handler.go`).
-- A recovery loop (every 30 s) re-drives Commit for Prepared and Committing
-  transactions and aborts Pending ones past their timeout. Whether this holds
+- A recovery loop (every 30 s) re-drives Commit for Committing transactions and
+  aborts Pending and Prepared ones past their timeout: a vote to prepare is not
+  a decision to commit. Whether this holds
   up across crashes, failovers and replicated partitions has not been
   verified.
 
@@ -63,7 +64,7 @@ stateDiagram-v2
     Pending --> Aborted : any vote no / AbortTransaction / recovery timeout
     Pending --> Committing : CommitTransaction auto-prepares when Pending
     Prepared --> Committing : CommitTransaction
-    Prepared --> Aborted : AbortTransaction
+    Prepared --> Aborted : AbortTransaction / recovery timeout
     Committing --> Committed : all participant commit markers written
     Committing --> Committing : commit callback failure - stays Committing, recovery loop retries with backoff
     Committed --> [*]
@@ -73,9 +74,9 @@ stateDiagram-v2
         Coordinator statuses are exactly: Pending, Prepared,
         Committing, Committed, Aborted. There are no
         FailedCommit or Recovering states: the recovery loop
-        (30s ticker) re-drives Commit for Prepared/Committing
-        transactions and only aborts Pending transactions
-        that exceeded their timeout.
+        (30s ticker) re-drives Commit for Committing
+        transactions and aborts Pending and Prepared
+        transactions that exceeded their timeout.
     end note
 ```
 

@@ -1,6 +1,7 @@
 package dedup
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -8,7 +9,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/jatin711-debug/cronos_db_golang/internal/metrics"
 	"github.com/jatin711-debug/cronos_db_golang/internal/pebblemem"
 )
@@ -185,7 +185,8 @@ func (bf *GoBloomFilter) Close() {}
 // BloomPebbleStore combines a bloom filter with PebbleDB for fast-path dedup.
 // Negative bloom results skip Pebble reads entirely; positives fall through to
 // the durable store. On startup the bloom is rebuilt from Pebble before serving
-// the fast path so restart does not break idempotency.
+// the fast path so restart does not break idempotency; until then every check
+// goes to Pebble.
 type BloomPebbleStore struct {
 	bloom  BloomFilter
 	pebble *PebbleStore
@@ -196,6 +197,11 @@ type BloomPebbleStore struct {
 	bloomReady atomic.Bool   // true after startup rebuild completes
 	bloomEpoch atomic.Uint64 // bumped on reset so batch paths reclassify
 	rebuildWG  sync.WaitGroup
+	// rebuildMu lets one rebuild of the filter run at a time. Two at once
+	// would each empty what the other had filled, and the first to finish
+	// would declare a filter ready that lacks IDs. It is taken before every
+	// other lock.
+	rebuildMu sync.Mutex
 
 	// bloomMu protects bloom filter reset from concurrent Add operations.
 	// Readers (CheckAndStore) take RLock; reset takes Lock.
@@ -268,70 +274,15 @@ func (s *BloomPebbleStore) unlockClaimStripes(stripes []int) {
 	}
 }
 
-// rebuildBloom prevents a restart from treating every existing ID as new.
-// Claim stripes are held for the snapshot so no concurrent check-and-store can
-// create an entry between the Pebble scan and publishing bloomReady=true.
+// rebuildBloom fills the filter of a store that was just opened, so that a
+// restart does not treat every existing ID as new.
 //
-// The same scan drops claims abandoned by an earlier run. Without that, an ID
-// whose publish was cut off before it reached the log would be refused as
-// "in progress" on every retry until its TTL expired.
+// Claims used to wait for the whole of it. On a store with many IDs that is
+// seconds of reading, and the start of the partition, which records IDs too,
+// waited as well.
 func (s *BloomPebbleStore) rebuildBloom() {
 	defer s.rebuildWG.Done()
-	for i := 0; i < bloomClaimStripeCount; i++ {
-		s.claimLocks[i].Lock()
-	}
-	// Keep Pebble pending-buffer movement and flushes out of the snapshot. The
-	// lock order is claim stripes -> Pebble claim lock, matching the normal
-	// check path and avoiding a rebuild/check deadlock.
-	s.pebble.claimMu.Lock()
-	defer s.pebble.claimMu.Unlock()
-	defer func() {
-		for i := bloomClaimStripeCount - 1; i >= 0; i-- {
-			s.claimLocks[i].Unlock()
-		}
-	}()
-
-	iter, err := s.pebble.db.NewIter(nil)
-	if err != nil {
-		log.Printf("[DEDUP-%d] bloom rebuild iterator failed: %v", s.pebble.partitionID, err)
-		return
-	}
-	defer iter.Close()
-
-	var abandoned [][]byte
-	s.bloomMu.Lock()
-	for iter.First(); iter.Valid(); iter.Next() {
-		if s.pebble.isAbandonedClaim(iter.Value()) {
-			abandoned = append(abandoned, append([]byte(nil), iter.Key()...))
-			continue
-		}
-		s.bloom.Add(string(iter.Key()))
-	}
-	s.pebble.pendingMu.RLock()
-	for key := range s.pebble.pending {
-		s.bloom.Add(key)
-	}
-	s.pebble.pendingMu.RUnlock()
-	s.bloomMu.Unlock()
-	if err := iter.Error(); err != nil {
-		log.Printf("[DEDUP-%d] bloom rebuild failed: %v", s.pebble.partitionID, err)
-		return
-	}
-	if len(abandoned) > 0 {
-		batch := s.pebble.db.NewBatch()
-		for _, key := range abandoned {
-			_ = batch.Delete(key, nil)
-		}
-		err := batch.Commit(pebble.NoSync)
-		batch.Close()
-		if err != nil {
-			// The IDs stay refused, which is safe; they are just not retryable.
-			log.Printf("[DEDUP-%d] dropping %d abandoned claims failed: %v", s.pebble.partitionID, len(abandoned), err)
-		} else {
-			log.Printf("[DEDUP-%d] dropped %d claims abandoned by an earlier run", s.pebble.partitionID, len(abandoned))
-		}
-	}
-	s.bloomReady.Store(true)
+	s.refreshBloom()
 }
 
 // CheckAndStore claims messageID using the bloom filter as a fast negative path,
@@ -411,6 +362,9 @@ func (s *BloomPebbleStore) CheckAndStore(messageID string, offset int64) (bool, 
 // 1. Bloom filter checks are batched (better CPU cache utilization)
 // 2. PebbleDB writes are batched into a single commit
 // 3. Bloom filter adds are batched under a single lock acquisition
+//
+// When it fails, none of the IDs is claimed by it: the caller cannot tell
+// which were, and would publish none of them.
 func (s *BloomPebbleStore) CheckAndStoreBatch(messageIDs []string, offsets []int64) ([]bool, error) {
 	if len(messageIDs) != len(offsets) {
 		return nil, fmt.Errorf("message ID/offset length mismatch: %d != %d", len(messageIDs), len(offsets))
@@ -447,14 +401,17 @@ func (s *BloomPebbleStore) CheckAndStoreBatch(messageIDs []string, offsets []int
 			s.bloom.Add(id)
 		}
 		s.bloomMu.Unlock()
+		var claimed []string
 		for i, id := range uniqueIDs {
 			exists, err := s.pebble.CheckAndStore(id, uniqueOffsets[i])
 			if err != nil {
-				return nil, err
+				return nil, s.releaseClaims(claimed, err)
 			}
 			uniqueResults = append(uniqueResults, exists)
 			if exists {
 				atomic.AddUint64(&s.pebbleHits, 1)
+			} else {
+				claimed = append(claimed, id)
 			}
 		}
 		for i, original := range firstIndex {
@@ -496,15 +453,17 @@ func (s *BloomPebbleStore) CheckAndStoreBatch(messageIDs []string, offsets []int
 	uniqueResults = make([]bool, len(uniqueIDs))
 
 	// Phase 2: Check PebbleDB for "maybe exists" items (outside bloom lock)
+	var claimed []string
 	for _, idx := range maybeIndices {
 		exists, err := s.pebble.CheckAndStore(uniqueIDs[idx], uniqueOffsets[idx])
 		if err != nil {
-			return nil, err
+			return nil, s.releaseClaims(claimed, err)
 		}
 		uniqueResults[idx] = exists
 		if exists {
 			atomic.AddUint64(&s.pebbleHits, 1)
 		} else {
+			claimed = append(claimed, uniqueIDs[idx])
 			atomic.AddUint64(&s.bloomFalsePos, 1)
 			// It's new - add to bloom
 			s.bloomMu.Lock()
@@ -516,7 +475,7 @@ func (s *BloomPebbleStore) CheckAndStoreBatch(messageIDs []string, offsets []int
 	// Phase 3: Batch store all "definitely new" items in PebbleDB
 	if len(newIndices) > 0 {
 		if err := s.pebble.StoreBatch(uniqueIDs, uniqueOffsets, newIndices); err != nil {
-			return nil, err
+			return nil, s.releaseClaims(claimed, err)
 		}
 	}
 	for i, original := range firstIndex {
@@ -524,6 +483,17 @@ func (s *BloomPebbleStore) CheckAndStoreBatch(messageIDs []string, offsets []int
 	}
 
 	return results, nil
+}
+
+// releaseClaims takes back the claims a batch made before cause ended it, and
+// returns cause. The caller holds the claim stripes of these IDs, so nobody
+// else has claimed them since. IDs it found already recorded are not claims of
+// the batch, and stay.
+func (s *BloomPebbleStore) releaseClaims(claimed []string, cause error) error {
+	if err := s.pebble.RollbackClaim(claimed); err != nil {
+		return errors.Join(cause, fmt.Errorf("release %d claims of the failed batch: %w", len(claimed), err))
+	}
+	return cause
 }
 
 // RollbackBatch removes newly-claimed message IDs from the underlying Pebble
@@ -698,18 +668,27 @@ func (s *BloomPebbleStore) ResetBloom() {
 // is taken, not for the scan. One that finished before has its ID in the
 // snapshot or in the pending buffer, which is read with it; one that runs
 // after adds its ID to the filter itself (see CheckAndStore).
+//
+// The scan also drops claims abandoned by an earlier run (see
+// PebbleStore.isAbandonedClaim), which is of use when the store was just
+// opened. Until it has, claiming such an ID replaces the claim.
 func (s *BloomPebbleStore) refreshBloom() {
+	s.rebuildMu.Lock()
+	defer s.rebuildMu.Unlock()
 	for i := 0; i < bloomClaimStripeCount; i++ {
 		s.claimLocks[i].Lock()
 	}
 	s.pebble.claimMu.Lock()
 	s.bloomMu.Lock()
-	s.bloomReady.Store(false)
+	if s.bloomReady.Swap(false) {
+		// They describe the filter that is given up. At the start there was
+		// none, and claims have been counted meanwhile.
+		atomic.StoreUint64(&s.bloomHits, 0)
+		atomic.StoreUint64(&s.bloomFalsePos, 0)
+		atomic.StoreUint64(&s.pebbleHits, 0)
+	}
 	s.bloom.Reset()
 	s.bloomEpoch.Add(1)
-	atomic.StoreUint64(&s.bloomHits, 0)
-	atomic.StoreUint64(&s.bloomFalsePos, 0)
-	atomic.StoreUint64(&s.pebbleHits, 0)
 	s.bloomMu.Unlock()
 	iter, iterErr := s.pebble.db.NewIter(nil)
 	s.pebble.pendingMu.RLock()
@@ -725,7 +704,7 @@ func (s *BloomPebbleStore) refreshBloom() {
 	if iterErr != nil {
 		// Checks keep going to Pebble, which is correct, until a later
 		// refresh succeeds.
-		log.Printf("[DEDUP-%d] bloom refresh iterator failed; checking every ID in Pebble: %v", s.pebble.partitionID, iterErr)
+		log.Printf("[DEDUP-%d] bloom rebuild iterator failed; checking every ID in Pebble: %v", s.pebble.partitionID, iterErr)
 		return
 	}
 	defer iter.Close()
@@ -740,7 +719,12 @@ func (s *BloomPebbleStore) refreshBloom() {
 		s.bloomMu.Unlock()
 		keys = keys[:0]
 	}
+	var abandoned [][]byte
 	for iter.First(); iter.Valid(); iter.Next() {
+		if s.pebble.isAbandonedClaim(iter.Value()) {
+			abandoned = append(abandoned, append([]byte(nil), iter.Key()...))
+			continue
+		}
 		keys = append(keys, string(iter.Key()))
 		if len(keys) == addBatch {
 			add()
@@ -749,8 +733,16 @@ func (s *BloomPebbleStore) refreshBloom() {
 	keys = append(keys, pending...)
 	add()
 	if err := iter.Error(); err != nil {
-		log.Printf("[DEDUP-%d] bloom refresh failed; checking every ID in Pebble: %v", s.pebble.partitionID, err)
+		log.Printf("[DEDUP-%d] bloom rebuild failed; checking every ID in Pebble: %v", s.pebble.partitionID, err)
 		return
+	}
+	if len(abandoned) > 0 {
+		dropped, err := s.pebble.dropAbandoned(abandoned)
+		if err != nil {
+			log.Printf("[DEDUP-%d] dropping %d abandoned claims failed: %v", s.pebble.partitionID, len(abandoned), err)
+		} else {
+			log.Printf("[DEDUP-%d] dropped %d claims abandoned by an earlier run", s.pebble.partitionID, dropped)
+		}
 	}
 	s.bloomReady.Store(true)
 }

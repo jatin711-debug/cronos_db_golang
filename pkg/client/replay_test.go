@@ -146,3 +146,55 @@ func TestReplayRequestCount(t *testing.T) {
 		}
 	}
 }
+
+// partitionInfoServer answers GetPartition with info.
+type partitionInfoServer struct {
+	testPartitionServer
+	info *types.PartitionInfo
+}
+
+func (s *partitionInfoServer) GetPartition(context.Context, *types.GetPartitionRequest) (*types.PartitionInfo, error) {
+	return s.info, nil
+}
+
+// A node that does not hold the partition answers with the state of the log
+// left empty. That is not a log which ends at offset 0.
+func TestSeekLatest_AsksANodeThatHoldsThePartition(t *testing.T) {
+	elsewhere := &types.PartitionInfo{Topic: "test-topic", LeaderId: "node1"}
+	holding := func(last, highWatermark int64) *types.PartitionInfo {
+		return &types.PartitionInfo{Topic: "test-topic", LeaderId: "node1", LastOffset: last, HighWatermark: highWatermark, SegmentCount: 1}
+	}
+	for _, test := range []struct {
+		name  string
+		nodes []*types.PartitionInfo
+		want  int64 // -1 for an error
+	}{
+		{"next node holds it", []*types.PartitionInfo{elsewhere, holding(41, 41)}, 42},
+		{"empty log", []*types.PartitionInfo{elsewhere, holding(-1, -1)}, 0},
+		{"log with one event", []*types.PartitionInfo{holding(0, 0), elsewhere}, 1},
+		{"no node holds it", []*types.PartitionInfo{elsewhere, elsewhere}, -1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var addresses []string
+			for _, info := range test.nodes {
+				addresses = append(addresses, startTestPartitionServer(t, &partitionInfoServer{info: info}))
+			}
+			client, err := Dial(context.Background(), DefaultConfig(addresses...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			client.pool.AwaitBootstrap(context.Background(), 10*time.Second)
+			offset, err := client.SeekLatest(context.Background(), 0)
+			if test.want < 0 {
+				if err == nil {
+					t.Fatalf("offset %d of a partition that no node holds, want an error", offset)
+				}
+				return
+			}
+			if err != nil || offset != test.want {
+				t.Fatalf("got offset %d, %v, want %d", offset, err, test.want)
+			}
+		})
+	}
+}

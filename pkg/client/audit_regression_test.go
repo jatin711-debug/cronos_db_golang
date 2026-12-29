@@ -809,11 +809,11 @@ func TestProducer_MetaPartitionKeyRouting(t *testing.T) {
 	}
 	defer p.Close()
 
-	pid1, _, err := p.resolveRouteForMessage(Message{MessageID: "unrelated-id-1", PartitionKey: "tenant-42"})
+	pid1, _, err := p.resolveRouteForMessage(context.Background(), Message{MessageID: "unrelated-id-1", PartitionKey: "tenant-42"})
 	if err != nil {
 		t.Fatalf("resolveRouteForMessage PartitionKey: %v", err)
 	}
-	pid2, _, err := p.resolveRouteForMessage(Message{MessageID: "different-id-2", Meta: map[string]string{"partition_key": "tenant-42"}})
+	pid2, _, err := p.resolveRouteForMessage(context.Background(), Message{MessageID: "different-id-2", Meta: map[string]string{"partition_key": "tenant-42"}})
 	if err != nil {
 		t.Fatalf("resolveRouteForMessage Meta[partition_key]: %v", err)
 	}

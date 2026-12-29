@@ -2,7 +2,11 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
@@ -171,5 +175,117 @@ func TestWAL_ReadSkipsSegmentsPrunedSinceItLooked(t *testing.T) {
 	}
 	if got, want := fmt.Sprint(offsetsOf(t, w)), "[0 2 3]"; got != want {
 		t.Fatalf("log holds offsets %s, want %s", got, want)
+	}
+}
+
+// A replica's log is cut when its leader's log says otherwise. Interrupted
+// partway, it must come back as a shorter log without holes, which the leader
+// cuts again: a log with entries missing in its middle would be taken for one
+// that holds them. Here the cut stops at a segment that cannot be deleted, as
+// a crash would stop it there.
+func TestWAL_InterruptedTruncationLeavesNoHole(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("replaces files that are open")
+	}
+	config := &WALConfig{SegmentSizeBytes: 1024, IndexInterval: 1, FsyncMode: "batch"}
+	for _, tc := range []struct {
+		name     string
+		offset   int64 // the log is cut to end before it
+		stopAt   int   // the segment that cannot be deleted
+		segments int
+	}{
+		{"cut between segments, stopped among the later ones", 2, 3, 6},
+		{"cut inside a segment, stopped among the later ones", 1, 3, 6},
+		{"cut inside a segment, stopped at the one after it", 1, 1, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			w, err := NewWAL(dir, 0, config, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; len(w.GetSegments()) < tc.segments; i++ { // two events fill a segment
+				if err := w.AppendEvent(&types.Event{MessageId: fmt.Sprint(i), Topic: "orders", Payload: make([]byte, 480), ScheduleTs: 1}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			segments := w.GetSegments()
+			if segments[0].GetLastOffset() != 1 {
+				t.Fatal("test needs two events in each segment")
+			}
+			path := filepath.Join(dir, "segments", segments[tc.stopAt].GetFilename())
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(path, "in-the-way"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.TruncateToOffset(tc.offset); !errors.Is(err, ErrLogFailed) {
+				t.Fatalf("truncation that could not delete a segment: %v", err)
+			}
+			_ = w.Close() // reports the failure again
+			if err := os.RemoveAll(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			w, err = NewWAL(dir, 0, config, nil)
+			if err != nil {
+				t.Fatalf("the log did not open after the interruption: %v", err)
+			}
+			defer w.Close()
+			for i, offset := range offsetsOf(t, w) {
+				if offset != int64(i) {
+					t.Fatalf("the log holds offsets %v", offsetsOf(t, w))
+				}
+			}
+			if last := w.GetLastOffset(); last < tc.offset {
+				t.Fatalf("the log ends at offset %d, before the cut at %d", last, tc.offset)
+			}
+			if _, err := w.TruncateToOffset(tc.offset); err != nil {
+				t.Fatal(err)
+			}
+			if got := offsetsOf(t, w); int64(len(got)) != tc.offset || w.GetNextOffset() != tc.offset {
+				t.Fatalf("after the second cut at %d the log holds %v and continues at %d", tc.offset, got, w.GetNextOffset())
+			}
+		})
+	}
+}
+
+// Retention on a standalone log can remove the last closed segments while one
+// before them waits for its events. The active segment, which may hold nothing
+// yet, is then all that says how far the log got. Opening the log took it for
+// a leftover, removed it, and gave the offsets of finished events to new ones.
+func TestWAL_OffsetsOfPrunedEventsAreNotReused(t *testing.T) {
+	dir := t.TempDir()
+	w := oneEventSegments(t, dir, 4)
+	if n, err := w.Prune(context.Background(), PruneOptions{AllCompleted: true}, func(e *types.Event) bool { return e.Offset > 0 }); err != nil || n != 3 {
+		t.Fatalf("pruned %d segments, want 3: %v", n, err)
+	}
+	for _, when := range []string{"after pruning", "after a restart"} {
+		if next, last := w.GetNextOffset(), w.GetLastOffset(); next != 4 || last != 3 {
+			t.Fatalf("%s the log ends at offset %d and continues at %d, want 3 and 4", when, last, next)
+		}
+		if got := fmt.Sprint(offsetsOf(t, w)); got != "[0]" {
+			t.Fatalf("%s the log holds offsets %s", when, got)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		if w, err = NewWAL(dir, 0, damageConfig, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer w.Close()
+	event := &types.Event{MessageId: "new", Topic: "orders", Payload: []byte("x"), ScheduleTs: 1}
+	if err := w.AppendEvent(event); err != nil || event.Offset != 4 {
+		t.Fatalf("a new event got offset %d, want 4: %v", event.Offset, err)
 	}
 }

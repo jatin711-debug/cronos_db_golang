@@ -204,7 +204,7 @@ func (g *GroupManager) ExportProgressDelta(partitionID int32, since uint64) (gro
 		}
 		sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
 		offsets = compactSorted(offsets)
-		groups = append(groups, &types.ConsumerGroupProgress{GroupId: id, Topic: group.Topic, CommittedOffset: floor, CompletedOffsets: offsets})
+		groups = append(groups, &types.ConsumerGroupProgress{GroupId: id, Topic: group.Topic, CommittedOffset: floor, CompletedOffsets: offsets, CreatedTs: group.CreatedTS})
 	}
 	sort.Slice(groups, func(i, j int) bool { return groups[i].GroupId < groups[j].GroupId })
 	return groups, version, true

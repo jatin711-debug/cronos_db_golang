@@ -14,53 +14,49 @@ import (
 
 // TokenBucket implements a simple token bucket rate limiter for ingest admission.
 type TokenBucket struct {
-	tokens     atomic.Int64 // currently available tokens
-	maxTokens  int64        // burst capacity (max tokens held)
-	refillRate int64        // tokens added per second
-	lastRefill atomic.Int64 // Unix nano of last refill
+	maxTokens  float64 // burst capacity (max tokens held)
+	refillRate float64 // tokens added per second
+
 	mu         sync.Mutex
+	tokens     float64   // available tokens; negative while a large batch is paid off
+	lastRefill time.Time // when tokens were last added
 }
 
 // NewTokenBucket creates a token bucket with the given burst capacity (maxTokens)
 // and steady refill rate (tokens per second). Starts full.
 func NewTokenBucket(maxTokens, refillRate int64) *TokenBucket {
-	tb := &TokenBucket{
-		maxTokens:  maxTokens,
-		refillRate: refillRate,
+	return &TokenBucket{
+		maxTokens:  float64(maxTokens),
+		refillRate: float64(refillRate),
+		tokens:     float64(maxTokens),
+		lastRefill: time.Now(),
 	}
-	tb.tokens.Store(maxTokens)
-	tb.lastRefill.Store(time.Now().UnixNano())
-	return tb
 }
 
 // TryConsume attempts to consume n tokens. Returns true if successful.
+//
+// A batch of more events than the bucket holds is let through when the bucket
+// is full, and paid off before anything else is: the rate stays what it is.
+// It could never be published otherwise, however long its client waited.
 func (tb *TokenBucket) TryConsume(n int64) bool {
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
 
-	// Refill tokens based on elapsed time
-	now := time.Now().UnixNano()
-	last := tb.lastRefill.Load()
-	elapsed := now - last
-	if elapsed > 0 {
-		refill := (elapsed * tb.refillRate) / 1e9
-		if refill > 0 {
-			current := tb.tokens.Load()
-			newTokens := current + refill
-			if newTokens > tb.maxTokens {
-				newTokens = tb.maxTokens
-			}
-			tb.tokens.Store(newTokens)
-			tb.lastRefill.Store(now)
-		}
+	// The elapsed time is a monotonic one, which setting the clock does not
+	// change, and is counted in seconds: in nanoseconds it overflowed when
+	// multiplied by the rate, after 2.6 hours without a publish at a million
+	// events per second, and the bucket was not filled again.
+	now := time.Now()
+	if elapsed := now.Sub(tb.lastRefill).Seconds(); elapsed > 0 {
+		tb.tokens = min(tb.maxTokens, tb.tokens+elapsed*tb.refillRate)
+		tb.lastRefill = now
 	}
 
-	// Try to consume
-	current := tb.tokens.Load()
-	if current < n {
+	cost := float64(n)
+	if tb.tokens < min(cost, tb.maxTokens) {
 		return false
 	}
-	tb.tokens.Store(current - n)
+	tb.tokens -= cost
 	return true
 }
 

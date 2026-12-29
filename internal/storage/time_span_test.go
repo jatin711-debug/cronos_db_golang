@@ -177,3 +177,44 @@ func TestWAL_TimeSpan_NamesTheSegmentsThatCanHoldAWindow(t *testing.T) {
 	}
 	checkTimeSpans(t, w, "cut")
 }
+
+// The schedule time of a segment's first event is part of what the WAL status
+// reports. It was kept only by the process that wrote the event: after a
+// restart it read as 0, and in the active segment the first event appended
+// since then passed for the first one.
+func TestSegmentFirstTimeSurvivesReopening(t *testing.T) {
+	dir := t.TempDir()
+	config := &WALConfig{SegmentSizeBytes: 1024, IndexInterval: 1, FsyncMode: "batch", FlushIntervalMS: 10}
+	w, err := NewWAL(dir, 0, config, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendAt := func(w *WAL, id string, scheduleTS int64, size int) {
+		t.Helper()
+		if err := w.AppendEvent(&types.Event{MessageId: id, Topic: "t", Payload: make([]byte, size), ScheduleTs: scheduleTS}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendAt(w, "closed-0", 5000, 16)
+	appendAt(w, "closed-1", 7000, 2048) // fills the first segment
+	appendAt(w, "active-0", 3000, 16)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err = NewWAL(dir, 0, config, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	appendAt(w, "active-1", 9000, 16)
+	segments := w.GetSegments()
+	if len(segments) != 2 {
+		t.Fatalf("%d segments, want 2", len(segments))
+	}
+	for i, want := range []int64{5000, 3000} {
+		if got := segments[i].GetFirstTS(); got != want {
+			t.Errorf("segment %d: first event at %d, want %d", i, got, want)
+		}
+	}
+}

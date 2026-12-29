@@ -1,7 +1,6 @@
 package delivery
 
 import (
-	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -102,6 +101,7 @@ func TestAudit_RetryAfterReleaseAckedCreditsDoesNotInflateCredits(t *testing.T) 
 	if err := d.DispatchBatch(testEvents(0, 1)); err != nil {
 		t.Fatal(err)
 	}
+	settle(t, d)
 	deliveryID := makeDeliveryIDBatch(sub.ID, 0, 2)
 
 	// Simulate ACK received -> ReleaseAckedCredits returns 2 credits (Credits: 2 -> 4),
@@ -151,6 +151,7 @@ func TestAudit_HandleAckNackIsNonBlocking(t *testing.T) {
 	if err := d.DispatchBatch(testEvents(0, 0)); err != nil {
 		t.Fatal(err)
 	}
+	settle(t, d)
 
 	start := time.Now()
 	if err := d.HandleAck(stream.lastMsg.DeliveryID, false, 0); err != nil {
@@ -190,16 +191,4 @@ func TestAudit_WorkerRestartStopAndBreakerIsOpen(t *testing.T) {
 	if cb.State() != CircuitOpen {
 		t.Fatalf("expected IsOpen() not to mutate state, got %v", cb.State())
 	}
-
-	// Ensure DLQ StartRetryWorker ignores non-positive interval and StopRetryWorker waits cleanly.
-	dlq, err := NewDeadLetterQueue(t.TempDir(), 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dlq.StartRetryWorker(0)
-	dlq.StartRetryWorker(10 * time.Millisecond)
-	if err := dlq.Close(); err != nil {
-		t.Fatalf("dlq.Close: %v", err)
-	}
-	_ = errors.New("ok")
 }

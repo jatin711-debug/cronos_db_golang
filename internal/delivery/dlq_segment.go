@@ -136,43 +136,50 @@ func (sw *DLQSegmentWriter) writable() error {
 	return nil
 }
 
-// WriteEntry appends a DLQ entry to the active segment.
-func (sw *DLQSegmentWriter) WriteEntry(data []byte) error {
+// WriteEntries appends records to the active segment and syncs them together.
+// It returns where each of them is.
+func (sw *DLQSegmentWriter) WriteEntries(records [][]byte) ([]types.DeadLetterCursor, error) {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 
 	if err := sw.writable(); err != nil {
-		return err
+		return nil, err
 	}
-	if len(data) > dlqMaxRecordSize {
-		return fmt.Errorf("dlq record too large: %d bytes", len(data))
+	for _, data := range records {
+		if len(data) > dlqMaxRecordSize {
+			return nil, fmt.Errorf("dlq record too large: %d bytes", len(data))
+		}
 	}
 	// Check rotation
 	if sw.size > dlqSegmentSize {
 		if err := sw.rotate(); err != nil {
 			sw.failure = fmt.Errorf("rotate dlq segment: %w", err)
-			return sw.failure
+			return nil, sw.failure
 		}
 	}
 
-	// Record format: [length:4][crc32:4][data:N]
-	length := 4 + len(data) // Bytes after the length field: CRC plus payload.
-	record := make([]byte, 4+length)
-	binary.BigEndian.PutUint32(record[0:4], uint32(length))
-	binary.BigEndian.PutUint32(record[4:8], crc32.ChecksumIEEE(data))
-	copy(record[8:], data)
-
-	if _, err := sw.activeFile.Write(record); err != nil {
-		sw.failure = fmt.Errorf("write dlq entry: %w", err)
-		return sw.failure
+	positions := make([]types.DeadLetterCursor, len(records))
+	size := sw.size
+	for i, data := range records {
+		// Record format: [length:4][crc32:4][data:N]
+		length := 4 + len(data) // Bytes after the length field: CRC plus payload.
+		record := make([]byte, 4+length)
+		binary.BigEndian.PutUint32(record[0:4], uint32(length))
+		binary.BigEndian.PutUint32(record[4:8], crc32.ChecksumIEEE(data))
+		copy(record[8:], data)
+		if _, err := sw.activeFile.Write(record); err != nil {
+			sw.failure = fmt.Errorf("write dlq entry: %w", err)
+			return nil, sw.failure
+		}
+		positions[i] = types.DeadLetterCursor{Segment: sw.seqNum, Position: size}
+		size += int64(len(record))
 	}
 	if err := sw.activeFile.Sync(); err != nil {
 		sw.failure = fmt.Errorf("sync dlq entry: %w", err)
-		return sw.failure
+		return nil, sw.failure
 	}
-
-	sw.size += int64(len(record))
-	return nil
+	sw.size = size
+	return positions, nil
 }
 
 // rotate closes the current segment and opens a new one.
@@ -255,19 +262,19 @@ type DLQDamage struct {
 // Scan returns valid records from the current journal in sequence order.
 func (sw *DLQSegmentWriter) Scan() ([][]byte, DLQDamage, error) {
 	var results [][]byte
-	damage, err := sw.scan(func(data []byte) error {
+	damage, err := sw.scan(func(_ types.DeadLetterCursor, data []byte) error {
 		results = append(results, data)
 		return nil
 	})
 	return results, damage, err
 }
 
-func (sw *DLQSegmentWriter) scan(visit func([]byte) error) (DLQDamage, error) {
+func (sw *DLQSegmentWriter) scan(visit func(at types.DeadLetterCursor, data []byte) error) (DLQDamage, error) {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 	var damage DLQDamage
-	_, _, err := sw.walk(types.DeadLetterCursor{}, &damage, func(data []byte) (bool, error) {
-		return false, visit(data)
+	_, _, err := sw.walk(types.DeadLetterCursor{}, &damage, func(at types.DeadLetterCursor, data []byte) (bool, error) {
+		return false, visit(at, data)
 	})
 	return damage, err
 }
@@ -282,7 +289,7 @@ func (sw *DLQSegmentWriter) GetSegmentCount() int {
 // Compact replaces the journal with the records selected by keep (all when
 // nil). The snapshot is authoritative even if cleanup subsequently fails.
 func (sw *DLQSegmentWriter) Compact(keep func(data []byte) bool) error {
-	_, err := sw.compactChecked(func(data []byte) (bool, error) {
+	_, err := sw.compactChecked(func(_, _ types.DeadLetterCursor, data []byte) (bool, error) {
 		return keep == nil || keep(data), nil
 	})
 	return err
@@ -290,8 +297,9 @@ func (sw *DLQSegmentWriter) Compact(keep func(data []byte) bool) error {
 
 // compactChecked reports whether the rename committed. Until then the old
 // active file stays open and usable. After the rename no write may ever go
-// to an older file, even when reopening or syncing the new one fails.
-func (sw *DLQSegmentWriter) compactChecked(keep func([]byte) (bool, error)) (bool, error) {
+// to an older file, even when reopening or syncing the new one fails. keep is
+// told where a record is and where it goes if it is kept.
+func (sw *DLQSegmentWriter) compactChecked(keep func(from, to types.DeadLetterCursor, data []byte) (bool, error)) (bool, error) {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 	if err := sw.writable(); err != nil {
@@ -321,7 +329,7 @@ func (sw *DLQSegmentWriter) compactChecked(keep func([]byte) (bool, error)) (boo
 	return true, errors.Join(closeErr, sw.cleanupLocked())
 }
 
-func (sw *DLQSegmentWriter) writeSnapshot(next dlqSegment, keep func([]byte) (bool, error)) error {
+func (sw *DLQSegmentWriter) writeSnapshot(next dlqSegment, keep func(from, to types.DeadLetterCursor, data []byte) (bool, error)) error {
 	tmp := next.path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
@@ -340,8 +348,8 @@ func (sw *DLQSegmentWriter) writeSnapshot(next dlqSegment, keep func([]byte) (bo
 	size := int64(dlqHeaderSize)
 	w := bufio.NewWriterSize(f, dlqCompactBufSize)
 	var header [8]byte
-	_, _, err = sw.walk(types.DeadLetterCursor{}, nil, func(data []byte) (bool, error) {
-		ok, err := keep(data)
+	_, _, err = sw.walk(types.DeadLetterCursor{}, nil, func(from types.DeadLetterCursor, data []byte) (bool, error) {
+		ok, err := keep(from, types.DeadLetterCursor{Segment: next.seq, Position: size}, data)
 		if err != nil || !ok {
 			return false, err
 		}

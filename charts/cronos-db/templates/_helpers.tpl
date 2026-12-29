@@ -88,3 +88,28 @@ How the HTTP port is spoken to: HTTPS when the pods serve it over TLS.
 {{- define "cronos-db.httpScheme" -}}
 {{- if and .Values.tls.enabled .Values.tls.http -}}HTTPS{{- else -}}HTTP{{- end -}}
 {{- end }}
+
+{{/*
+Hash of the settings in the ConfigMap. Pods read them when they start, so a
+change has to restart them. The seeds and the expected nodes follow the replica
+count and matter only to a node that joins or forms a cluster: scaling does not
+restart the running pods.
+*/}}
+{{- define "cronos-db.configChecksum" -}}
+{{- $config := include (print $.Template.BasePath "/configmap.yaml") . | fromYaml }}
+{{- omit $config.data "CRONOS_CLUSTER_SEEDS" "CRONOS_CLUSTER_EXPECTED_NODES" | toJson | sha256sum }}
+{{- end }}
+
+{{/*
+Regular expression for the "job" label of the scraped pods. A ServiceMonitor
+sets it to the name of the Service, which nameOverride and fullnameOverride
+change; other scrape configurations commonly say "cronos-db".
+*/}}
+{{- define "cronos-db.jobRegex" -}}
+{{- $fullname := include "cronos-db.fullname" . }}
+{{- if contains "cronos-db" $fullname -}}
+.*cronos-db.*
+{{- else -}}
+.*(cronos-db|{{ $fullname }}).*
+{{- end }}
+{{- end }}

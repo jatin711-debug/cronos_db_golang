@@ -2,6 +2,7 @@ package delivery
 
 import (
 	"fmt"
+	"log"
 	"sync/atomic"
 	"time"
 )
@@ -38,34 +39,78 @@ func (d *Dispatcher) releaseCredits(sub *Subscription, n int32) {
 }
 
 // trackDeliveryIfSubscribed registers an active delivery only if sub is still
-// registered on its shard. Preserving creditsConsumed from the caller avoids
-// re-inflating credits that ReleaseAckedCredits already returned.
-func (d *Dispatcher) trackDeliveryIfSubscribed(delivery *DeliveryMessage, sub *Subscription, creditsConsumed int32) bool {
+// registered on its shard, and returns nil if it is not. Preserving
+// creditsConsumed from the caller avoids re-inflating credits that
+// ReleaseAckedCredits already returned. size is the room the delivery has
+// taken in the subscription's sender.
+func (d *Dispatcher) trackDeliveryIfSubscribed(delivery *DeliveryMessage, sub *Subscription, creditsConsumed int32, size int64) *ActiveDelivery {
 	if sub == nil {
-		return false
+		return nil
 	}
-	now := time.Now()
-	ackDeadline := now.Add(d.config.DefaultAckTimeout)
-
-	shard := d.getShard(sub.ID)
-	shard.mu.Lock()
-	if shard.subscriptions[sub.ID] != sub {
-		shard.mu.Unlock()
-		return false
-	}
-	shard.activeDeliveries[delivery.DeliveryID] = &ActiveDelivery{
+	active := &ActiveDelivery{
 		Delivery:        delivery,
 		Subscription:    sub,
 		Attempt:         delivery.Attempt,
-		CreatedTS:       now.UnixMilli(),
-		AckDeadline:     ackDeadline,
+		CreatedTS:       time.Now().UnixMilli(),
 		CreditsConsumed: creditsConsumed,
+		size:            size,
 	}
-	// Index by deadline for O(k log n) expiry. A retry re-tracks the same
-	// delivery id, which updates the existing deadline in place.
-	shard.expiry.add(delivery.DeliveryID, ackDeadline.UnixNano())
+	shard := d.getShard(sub.ID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if shard.subscriptions[sub.ID] != sub {
+		return nil
+	}
+	shard.activeDeliveries[delivery.DeliveryID] = active
+	return active
+}
+
+// awaitAck starts the ack deadline of a delivery that its stream has taken,
+// unless it has been acknowledged already.
+//
+// The deadline used to start before the send. A delivery that waited for a
+// consumer that was not reading then timed out without having left the node,
+// and after enough of that its events were dead-lettered.
+func (d *Dispatcher) awaitAck(active *ActiveDelivery) {
+	shard := d.getShard(active.Subscription.ID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	id := active.Delivery.DeliveryID
+	if shard.activeDeliveries[id] != active {
+		return
+	}
+	active.sentAt = time.Now()
+	active.AckDeadline = active.Subscription.out.deadline(active, d.config.DefaultAckTimeout)
+	shard.expiry.add(id, active.AckDeadline.UnixNano())
+}
+
+// onItsWay reports whether a delivery is still to be sent or acknowledged.
+func (d *Dispatcher) onItsWay(active *ActiveDelivery) bool {
+	shard := d.getShard(active.Subscription.ID)
+	shard.mu.RLock()
+	defer shard.mu.RUnlock()
+	return shard.activeDeliveries[active.Delivery.DeliveryID] == active
+}
+
+// takeBack removes a delivery that is on its way from the deliveries in
+// flight. It reports false when an ack, a timeout or the end of the
+// subscription has taken it already.
+func (d *Dispatcher) takeBack(active *ActiveDelivery) bool {
+	shard := d.getShard(active.Subscription.ID)
+	shard.mu.Lock()
+	id := active.Delivery.DeliveryID
+	held := shard.activeDeliveries[id] == active
+	if held {
+		delete(shard.activeDeliveries, id)
+		shard.expiry.remove(id)
+	}
 	shard.mu.Unlock()
-	return true
+	if held {
+		if err := d.decInFlight(1); err != nil {
+			log.Printf("[DISPATCHER] in-flight underflow: %v", err)
+		}
+	}
+	return held
 }
 
 // giveBack returns a delivery that was not acknowledged to its consumer
@@ -80,6 +125,10 @@ func (d *Dispatcher) giveBack(active *ActiveDelivery) {
 	group := active.Subscription.ConsumerGroup
 	d.releaseCredits(active.Subscription, active.CreditsConsumed)
 	d.releasePending(group, events)
+	if active.Delivery.redelivered() {
+		d.redeliver.putBack(active.Delivery.deadLetter)
+		return
+	}
 	d.requestRedriveOf(group, events)
 }
 

@@ -46,13 +46,17 @@ func IsOverloaded(err error) bool {
 	return ok && st.Code() == codes.ResourceExhausted
 }
 
+// IsTimeout reports whether a request ended because its time was up. The node
+// may be frozen or cut off, and the partition may be led elsewhere by now, but
+// no node has said so.
+func IsTimeout(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded
+}
+
 // IsLeaderRelated reports whether an error likely indicates stale routing.
 func IsLeaderRelated(err error) bool {
 	if err == nil {
 		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
 	}
 	st, ok := status.FromError(err)
 	if ok && (st.Code() == codes.FailedPrecondition || st.Code() == codes.Unavailable) {

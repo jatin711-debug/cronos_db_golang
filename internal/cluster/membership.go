@@ -78,6 +78,12 @@ type Membership struct {
 	// clusterFormed says whether this node belongs to a cluster, for nodes
 	// that ask before they create one. Guarded by mu.
 	clusterFormed func() bool
+	// leaving is set once this node has told the others that it stops. It
+	// sends no heartbeats from then on.
+	leaving atomic.Bool
+	// leftAt is, per node that said it leaves, when that was by its own clock,
+	// in Unix milliseconds. Guarded by mu. See handleLeaving.
+	leftAt map[string]int64
 }
 
 // SetClusterFormed sets what this node answers when another asks whether a
@@ -185,6 +191,7 @@ func NewMembership(config *ClusterConfig) (*Membership, error) {
 		nodes:       make(map[string]*Node),
 		gossipConns: make(map[string]*gossipConn),
 		unreachable: make(map[string]bool),
+		leftAt:      make(map[string]int64),
 		state: &ClusterState{
 			ClusterID:  config.ClusterID,
 			Nodes:      make(map[string]*Node),
@@ -274,6 +281,7 @@ func (m *Membership) Join(node *Node) error {
 	defer m.mu.Unlock()
 
 	node = node.clone()
+	delete(m.leftAt, node.ID)
 	if known, exists := m.nodes[node.ID]; exists {
 		// Update existing node
 		back := known.State != NodeStateAlive && node.State == NodeStateAlive
@@ -328,6 +336,7 @@ func (m *Membership) Leave(nodeID string) error {
 	left.State = NodeStateLeft
 	left.UpdatedAt = time.Now()
 	delete(m.nodes, nodeID)
+	delete(m.leftAt, nodeID)
 	delete(m.state.Nodes, nodeID)
 	m.state.UpdatedAt = time.Now()
 

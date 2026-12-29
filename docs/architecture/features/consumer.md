@@ -51,7 +51,8 @@ a restart or a failover. Delivery is at least once.
   metadata, floors and sparse progress with the matching WAL generation after
   clearing stale state. See [consistent recovery](../../RETENTION_AND_EVENT_LIFECYCLE.md#consistent-recovery-snapshots-and-backups).
 
-- **Limits on what clients create** (v0.10.0). A group name and a subscription (member) ID are at most 255 bytes (`consumer.MaxGroupIDLength`, `MaxMemberIDLength`), and a partition holds at most `--max-consumer-groups` groups, default 10,000, negative for no limit (`GroupManager.admitGroupLocked`). A group persists with its progress after its subscriptions end, and Subscribe creates one for any name it is given, hence the limit. No RPC deletes a group.
+- **Limits on what clients create** (v0.10.0). A group name and a subscription (member) ID are at most 255 bytes (`consumer.MaxGroupIDLength`, `MaxMemberIDLength`), and a partition holds at most `--max-consumer-groups` groups, default 10,000, negative for no limit (`GroupManager.admitGroupLocked`). A group persists with its progress after its subscriptions end, and Subscribe creates one for any name it is given, hence the limit. `AdminService.DeleteConsumerGroup` deletes one.
+- **Deleting a group** ([group_deletion.go](../../../internal/consumer/group_deletion.go), [group_deletions.go](../../../internal/replication/group_deletions.go)). A partition's leader removes the group's record, offsets, floor and completions in one synced write, and leaves a marker with the group's name and the time (`gdel:` in the offset store). Followers are told of the deleted groups before they are sent progress, each time they are connected and whenever one is added, so that a replica that was away does not bring the group back when it comes to lead. The time a group was created tells it from an earlier one of its name; it travels with the progress (`created_ts`). A deletion is refused while the dispatcher has a subscription of the group. The response names the replicas that have not confirmed within 5 seconds, which includes those of a build up to v1.0.0-rc.1: they ignore deletions. A marker is kept for 30 days, and at most 10,000 of them; a replica that is away for longer than that and is then elected brings the group back. A leader that is replaced before a follower has heard of a deletion takes the group again from the next one.
 
 ## Consumer-group RPCs
 
@@ -64,7 +65,7 @@ a restart or a failover. Delivery is at least once.
 | `ListConsumerGroups` | Every group on that state, with the same metadata. |
 | `RebalanceConsumerGroup` | Reassigns the group's partitions among its members and returns the assignment (`GroupManager.TriggerRebalance`); failures are `success=false`. |
 
-`AdminService` has its own, read-only views for the dashboard (admin as well; see [dashboard.md](dashboard.md)). `AdminService.ListConsumerGroups` lists `(group, topic)` pairs de-duplicated over every local partition, with partitions and member count. `AdminService.GetConsumerGroupLag` takes a group and an explicit partition and returns the committed offset, the partition's high watermark and `lag` (never negative); all three are `-1` when the partition is not local or the group has not committed there.
+`AdminService` has its own views for the dashboard (admin as well; see [dashboard.md](dashboard.md)). `AdminService.ListConsumerGroups` lists `(group, topic)` pairs de-duplicated over every local partition, with partitions and member count. `AdminService.GetConsumerGroupLag` takes a group and an explicit partition and returns the committed offset, the partition's high watermark and `lag` (never negative); all three are `-1` when the partition is not local or the group has not committed there.
 
 ## Debug Pointers
 

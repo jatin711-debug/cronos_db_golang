@@ -11,6 +11,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 
 	"github.com/jatin711-debug/cronos_db_golang/pkg/utils"
 )
@@ -64,6 +65,9 @@ type SegmentCipher struct {
 	key         []byte      // 32-byte AES-256 key material
 	aead        cipher.AEAD // GCM instance shared across encrypt/decrypt calls
 	partitionID int32       // mixed into legacy v1 counter nonces
+	// proven is set once a record of a log has decrypted: the key is that
+	// log's, and a record that does not decrypt is not the key's fault.
+	proven atomic.Bool
 }
 
 // NewSegmentCipher creates a cipher from a 32-byte key and the owning partition ID.

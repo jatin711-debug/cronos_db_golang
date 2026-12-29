@@ -757,19 +757,25 @@ func (s *Scheduler) recover() error {
 	// currentAbsoluteMs == now. Either way, delays are computed against real time,
 	// so timers no longer fire spuriously on restart. Events that matured during
 	// downtime are handled separately by WAL replay (see replayWALTimers).
-	if checkpoint.StartTimeMs > 0 {
+	//
+	// So does a checkpoint whose origin has not come yet, which a node writes
+	// that started with its clock ahead. The wheel cannot be before its tick 0,
+	// so it stood still until the clock had reached that origin, and no event
+	// of the partition came due; the origin was written back at every
+	// checkpoint, so further restarts did not help.
+	now := time.Now().UnixMilli()
+	if checkpoint.StartTimeMs > now {
+		log.Printf("[SCHEDULER] Partition %d: the clock was %s ahead when %s was begun; timers start from the present clock",
+			s.partitionID, time.Duration(checkpoint.StartTimeMs-now)*time.Millisecond, checkpointPath)
+	}
+	if checkpoint.StartTimeMs > 0 && checkpoint.StartTimeMs <= now {
 		s.startTimeMs = checkpoint.StartTimeMs
 		s.timingWheel.startTimeMs = checkpoint.StartTimeMs
-		now := time.Now().UnixMilli()
 		tickMs := int64(s.timingWheel.tickMs)
 		if tickMs <= 0 {
 			tickMs = 1
 		}
-		rebased := (now - checkpoint.StartTimeMs) / tickMs
-		if rebased < 0 {
-			rebased = 0
-		}
-		s.timingWheel.currentTick = rebased
+		s.timingWheel.currentTick = (now - checkpoint.StartTimeMs) / tickMs
 	} else {
 		s.timingWheel.currentTick = 0
 	}

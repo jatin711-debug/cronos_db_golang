@@ -80,6 +80,7 @@ func main() {
 	rootCmd.AddCommand(
 		partitionCmd(),
 		consumerCmd(),
+		deadLettersCmd(),
 		clusterCmd(),
 		adminCmd(),
 		schemaCmd(),
@@ -99,6 +100,21 @@ func main() {
 // every unary and streaming RPC via small client interceptors. Admin RPCs
 // require Subject.Admin=true; the token is what carries the subject claim.
 func dial() error {
+	conn, err := connect(serverAddr)
+	if err != nil {
+		return err
+	}
+	client = types.NewEventServiceClient(conn)
+	partClient = types.NewPartitionServiceClient(conn)
+	cgClient = types.NewConsumerGroupServiceClient(conn)
+	adminClient = types.NewAdminServiceClient(conn)
+	raftClient = types.NewRaftServiceClient(conn)
+	return nil
+}
+
+// connect opens a connection to a node with the credentials the command was
+// given.
+func connect(address string) (*grpc.ClientConn, error) {
 	var creds credentials.TransportCredentials
 	if tlsEnabled {
 		tlsCfg := &tls.Config{
@@ -108,18 +124,18 @@ func dial() error {
 		if tlsCAFile != "" {
 			caPEM, err := os.ReadFile(tlsCAFile)
 			if err != nil {
-				return fmt.Errorf("read CA cert: %w", err)
+				return nil, fmt.Errorf("read CA cert: %w", err)
 			}
 			roots := x509.NewCertPool()
 			if !roots.AppendCertsFromPEM(caPEM) {
-				return fmt.Errorf("parse CA cert: no certificates loaded")
+				return nil, fmt.Errorf("parse CA cert: no certificates loaded")
 			}
 			tlsCfg.RootCAs = roots
 		}
 		if tlsCertFile != "" && tlsKeyFile != "" {
 			cert, err := tls.LoadX509KeyPair(tlsCertFile, tlsKeyFile)
 			if err != nil {
-				return fmt.Errorf("load client cert/key: %w", err)
+				return nil, fmt.Errorf("load client cert/key: %w", err)
 			}
 			tlsCfg.Certificates = []tls.Certificate{cert}
 		}
@@ -136,16 +152,11 @@ func dial() error {
 		)
 	}
 
-	conn, err := grpc.NewClient(serverAddr, opts...)
+	conn, err := grpc.NewClient(address, opts...)
 	if err != nil {
-		return fmt.Errorf("dial %s: %w", serverAddr, err)
+		return nil, fmt.Errorf("dial %s: %w", address, err)
 	}
-	client = types.NewEventServiceClient(conn)
-	partClient = types.NewPartitionServiceClient(conn)
-	cgClient = types.NewConsumerGroupServiceClient(conn)
-	adminClient = types.NewAdminServiceClient(conn)
-	raftClient = types.NewRaftServiceClient(conn)
-	return nil
+	return conn, nil
 }
 
 // bearerUnaryInterceptor attaches `authorization: Bearer <token>` to the
@@ -242,7 +253,7 @@ func partitionCmd() *cobra.Command {
 	return cmd
 }
 
-// consumerCmd groups consumer-group lag and list subcommands.
+// consumerCmd groups consumer-group lag, list and delete subcommands.
 func consumerCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "consumer",
@@ -285,7 +296,7 @@ func consumerCmd() *cobra.Command {
 		},
 	}
 
-	cmd.AddCommand(lagCmd, listGroupsCmd)
+	cmd.AddCommand(lagCmd, listGroupsCmd, consumerDeleteCmd())
 	return cmd
 }
 
@@ -392,6 +403,9 @@ func debugCmd() *cobra.Command {
 			})
 			if err != nil {
 				return err
+			}
+			if !resp.GetSuccess() {
+				return fmt.Errorf("the event was not published: %s", resp.GetError())
 			}
 			fmt.Printf("Published: success=%v offset=%d partition=%d\n", resp.Success, resp.Offset, resp.PartitionId)
 			return nil
@@ -870,8 +884,8 @@ func adminRetentionRunCmd() *cobra.Command {
 				return err
 			}
 			if !resp.GetSuccess() {
-				fmt.Printf("retention: success=false error=%s\n", resp.GetError())
-				return nil
+				return fmt.Errorf("retention failed: %s (segments_deleted=%d bytes_freed=%d)",
+					resp.GetError(), resp.GetSegmentsDeleted(), resp.GetBytesFreed())
 			}
 			fmt.Printf("retention: success=true segments_deleted=%d bytes_freed=%d\n",
 				resp.GetSegmentsDeleted(), resp.GetBytesFreed())
@@ -901,8 +915,7 @@ func adminCompactionRunCmd() *cobra.Command {
 				return err
 			}
 			if !resp.GetSuccess() {
-				fmt.Printf("compaction: success=false error=%s\n", resp.GetError())
-				return nil
+				return fmt.Errorf("compaction failed: %s (segments_removed=%d)", resp.GetError(), resp.GetSegmentsCompacted())
 			}
 			fmt.Printf("compaction: success=true segments_removed=%d\n", resp.GetSegmentsCompacted())
 			return nil

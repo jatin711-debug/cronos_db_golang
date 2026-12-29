@@ -118,7 +118,7 @@ type schemaCompatibility struct {
 // new state to the listener. Reports are made in the order the changes are
 // applied (notifyMu), and outside mu, as the listener compiles definitions
 // and writes files.
-func (f *ClusterFSM) applySchemaCommand(cmd Command) interface{} {
+func (f *ClusterFSM) applySchemaCommand(cmd Command, index uint64) interface{} {
 	f.notifyMu.Lock()
 	defer f.notifyMu.Unlock()
 
@@ -134,6 +134,9 @@ func (f *ClusterFSM) applySchemaCommand(cmd Command) interface{} {
 		changed, err = f.setSchemaCompatibilityLocked(cmd.Payload)
 	default:
 		err = fmt.Errorf("not a schema command: %d", cmd.Type)
+	}
+	if err == nil {
+		f.schemaIndex = index
 	}
 	notify := f.onSchemaChange
 	f.mu.Unlock()
@@ -254,6 +257,16 @@ func (f *ClusterFSM) SchemaTopics() []TopicSchemas {
 	return f.schemaTopicsLocked()
 }
 
+// SchemaIndex returns the index of the last metadata entry that changed any
+// topic's schemas. A node that has applied it (AppliedIndex) holds every schema
+// this FSM held when it was asked. Ask after reading a topic, and the index
+// covers what was read.
+func (f *ClusterFSM) SchemaIndex() uint64 {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.schemaIndex
+}
+
 // HasSchemas reports whether the cluster holds a schema or compatibility
 // mode for any topic.
 func (f *ClusterFSM) HasSchemas() bool {
@@ -306,6 +319,10 @@ func (n *RaftNode) SetOnSchemaChange(fn func([]TopicSchemas)) { n.fsm.SetOnSchem
 // to this node's FSM (including schema listeners).
 func (n *RaftNode) AppliedIndex() uint64 { return n.fsm.AppliedIndex() }
 
+// SchemaIndex returns the index of the last metadata entry that changed any
+// topic's schemas; see ClusterFSM.SchemaIndex.
+func (n *RaftNode) SchemaIndex() uint64 { return n.fsm.SchemaIndex() }
+
 // ProposeSchemaAppend commits a schema append and returns the index of its
 // entry. Fails if not leader, and with ErrSchemaConflict if the topic has
 // changed since the append was checked.
@@ -334,6 +351,7 @@ type schemaStore interface {
 	HasSchemas() bool
 	SchemaTopic(topic string) (TopicSchemas, bool)
 	SchemaTopics() []TopicSchemas
+	SchemaIndex() uint64
 	ProposeSchemaAppend(req SchemaAppend) (uint64, error)
 	ProposeSchemaCompatibility(topic, mode string) (uint64, error)
 	AppliedIndex() uint64
@@ -375,6 +393,16 @@ func (m *Manager) SchemaTopic(topic string) (TopicSchemas, bool) {
 		return TopicSchemas{}, false
 	}
 	return store.SchemaTopic(topic)
+}
+
+// SchemaIndex returns the index of the last metadata entry that changed any
+// topic's schemas; see ClusterFSM.SchemaIndex.
+func (m *Manager) SchemaIndex() uint64 {
+	store := m.schemaStore()
+	if store == nil {
+		return 0
+	}
+	return store.SchemaIndex()
 }
 
 // SchemaTopics returns what the committed metadata holds for every topic.

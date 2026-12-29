@@ -24,3 +24,9 @@ func freezeProcess(p *os.Process) error { return p.Signal(syscall.SIGSTOP) }
 
 // thawProcess lets a frozen process run again.
 func thawProcess(p *os.Process) error { return p.Signal(syscall.SIGCONT) }
+
+// canTerminate says whether terminateProcess works on this platform.
+const canTerminate = true
+
+// terminateProcess asks a process to end, which it may take its time to do.
+func terminateProcess(p *os.Process) error { return p.Signal(syscall.SIGTERM) }

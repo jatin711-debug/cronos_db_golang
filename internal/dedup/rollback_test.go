@@ -1,6 +1,8 @@
 package dedup
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -117,5 +119,129 @@ func TestManager_RollbackBatch(t *testing.T) {
 	}
 	if dup {
 		t.Fatal("id x should be new after rollback")
+	}
+}
+
+// A batch whose check fails part of the way is not published, and its producer
+// is told so. What it had claimed by then must not be left behind: every retry
+// of those IDs was refused as "in progress" until the node was restarted.
+func TestFailedBatchCheckClaimsNothing(t *testing.T) {
+	const batch = 1500 // more than the buffer takes before it writes
+	for _, tc := range []struct {
+		name string
+		open func(t *testing.T) (*Manager, *PebbleStore)
+	}{
+		{"filter ready", func(t *testing.T) (*Manager, *PebbleStore) {
+			store, m := newRefreshTestStore(t, 100_000)
+			// The filter answers "maybe" for some IDs that are not recorded.
+			// They are looked up, and claimed, before the others are stored.
+			for i := 0; i < batch; i += 5 {
+				store.bloom.Add(fmt.Sprintf("id-%d", i))
+			}
+			return m, store.pebble
+		}},
+		{"filter being rebuilt", func(t *testing.T) (*Manager, *PebbleStore) {
+			store, m := newRefreshTestStore(t, 100_000)
+			store.bloomReady.Store(false)
+			return m, store.pebble
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, store := tc.open(t)
+			if err := m.Put("accepted", 7, time.Now().UnixNano()); err != nil {
+				t.Fatal(err)
+			}
+			ids, offsets := []string{"accepted"}, []int64{ClaimedOffset}
+			for i := 0; i < batch; i++ {
+				ids, offsets = append(ids, fmt.Sprintf("id-%d", i)), append(offsets, ClaimedOffset)
+			}
+
+			writeErr := errors.New("simulated Pebble commit failure")
+			setWrite := func(write func(map[string]int64) error) {
+				store.claimMu.Lock()
+				defer store.claimMu.Unlock()
+				store.writePending = write
+			}
+			setWrite(func(map[string]int64) error { return writeErr })
+			if _, err := m.IsDuplicateBatch(ids, offsets); !errors.Is(err, writeErr) {
+				t.Fatalf("batch over a failing store: %v", err)
+			}
+			setWrite(store.flushPendingMap)
+
+			duplicates, err := m.IsDuplicateBatch(ids, offsets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refused := 0
+			for _, duplicate := range duplicates[1:] {
+				if duplicate {
+					refused++
+				}
+			}
+			if refused > 0 {
+				t.Errorf("%d of %d IDs are refused after their batch had failed", refused, batch)
+			}
+			// What was recorded before the batch is not the batch's to release.
+			if stored, found, err := m.GetOffset("accepted"); !duplicates[0] || err != nil || !found || stored != 7 {
+				t.Errorf("accepted ID after the failed batch: duplicate=%v offset=%d found=%v err=%v", duplicates[0], stored, found, err)
+			}
+		})
+	}
+}
+
+// failingStore is a store without batches that cannot answer for one ID.
+type failingStore struct {
+	*MemoryStore
+	failOn string
+}
+
+func (s failingStore) CheckAndStore(id string, offset int64) (bool, error) {
+	if id == s.failOn {
+		return false, errors.New("simulated lookup failure")
+	}
+	return s.MemoryStore.CheckAndStore(id, offset)
+}
+
+// The same holds for a store that is asked for one ID after another.
+func TestFailedBatchCheckClaimsNothingWithoutBatchSupport(t *testing.T) {
+	store := NewMemoryStore()
+	if err := store.Put("accepted", 7, 1); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(failingStore{store, "bad"})
+	if _, err := m.IsDuplicateBatch([]string{"accepted", "new", "bad"}, []int64{ClaimedOffset, ClaimedOffset, ClaimedOffset}); err == nil {
+		t.Fatal("the failed lookup was not reported")
+	}
+	if dup, err := m.IsDuplicate("new", ClaimedOffset); err != nil || dup {
+		t.Fatalf("retry after the failed batch: dup=%v err=%v", dup, err)
+	}
+	if dup, err := m.IsDuplicate("accepted", ClaimedOffset); err != nil || !dup {
+		t.Fatalf("accepted ID after the failed batch: dup=%v err=%v", dup, err)
+	}
+}
+
+// A single check that fails has claimed nothing either.
+func TestFailedCheckClaimsNothing(t *testing.T) {
+	store, m := newRefreshTestStore(t, 100_000)
+	writeErr := errors.New("simulated Pebble commit failure")
+	pebble := store.pebble
+	pebble.claimMu.Lock()
+	pebble.writePending = func(map[string]int64) error { return writeErr }
+	pebble.claimMu.Unlock()
+	var failed string
+	for i := 0; failed == ""; i++ {
+		id := fmt.Sprintf("id-%d", i)
+		if _, err := m.IsDuplicate(id, ClaimedOffset); err != nil {
+			failed = id
+		}
+	}
+	pebble.claimMu.Lock()
+	pebble.writePending = pebble.flushPendingMap
+	pebble.claimMu.Unlock()
+	if dup, err := m.IsDuplicate(failed, ClaimedOffset); err != nil || dup {
+		t.Fatalf("retry of %s after its check had failed: dup=%v err=%v", failed, dup, err)
+	}
+	if dup, err := m.IsDuplicate("id-0", ClaimedOffset); err != nil || !dup {
+		t.Fatalf("a claim made before the failure was lost: dup=%v err=%v", dup, err)
 	}
 }

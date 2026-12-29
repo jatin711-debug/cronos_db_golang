@@ -82,6 +82,7 @@ func TestDispatcher_FirstDeliveryWaitsForConsumerGroup(t *testing.T) {
 	if err := d.Dispatch(event); err != nil {
 		t.Fatal(err)
 	}
+	settle(t, d)
 	if stream.err != nil || stream.SendCount() != 1 || !groups.IsCompleted(sub.ConsumerGroup, 0, 0) {
 		t.Fatalf("first delivery did not complete: sent=%d, ACK error=%v", stream.SendCount(), stream.err)
 	}

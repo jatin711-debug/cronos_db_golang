@@ -177,9 +177,12 @@ type ConsumerConfig struct {
 	// WorkerConcurrency is how many handler goroutines process deliveries concurrently.
 	WorkerConcurrency int
 
-	// AutoAck is kept for backward compatibility. Prefer AckMode.
+	// AutoAck is kept for backward compatibility. Prefer AckMode. It counts
+	// only while AckMode is empty: true, as DefaultConsumerConfig sets it,
+	// means AckModeAuto and false means AckModeManual.
 	AutoAck bool
-	// AckMode selects automatic vs manual acknowledgements.
+	// AckMode selects automatic vs manual acknowledgements. Empty follows
+	// AutoAck; any other value overrides it.
 	AckMode AckMode
 
 	// AckQueueSize is the capacity of the outbound ack queue.
@@ -196,15 +199,19 @@ type ConsumerConfig struct {
 	// checkpoints).
 	CheckpointStore OffsetCheckpointStore
 	// ResumeCheckpoint loads StartOffset from CheckpointStore when true, a
-	// checkpoint exists, StartOffset is negative and PartitionID is pinned
-	// (not -1).
+	// checkpoint exists and StartOffset is negative. With PartitionID -1 every
+	// partition resumes from its own checkpoint. It does not apply when the
+	// client knows neither the partitions nor Config.PartitionCount and lets
+	// the server choose one.
 	ResumeCheckpoint bool
 	// MaxPayloadBytes skips deliveries whose payload is larger than this
 	// without calling the handler; with AckModeAuto they are acknowledged as
 	// failed, so the server retries them and finally dead-letters them.
 	// 0 uses the client's MaxRecvMsgSize.
 	MaxPayloadBytes int
-	// PreferredCodec is the default codec for Delivery.Decode helpers.
+	// PreferredCodec has no effect.
+	//
+	// Deprecated: pass the codec to Delivery.Decode or DecodePayload instead.
 	PreferredCodec Codec
 
 	// NodeAddress optionally pins the initial subscribe attempt to a specific node.
@@ -226,21 +233,32 @@ type ConsumerConfig struct {
 
 	// HeartbeatInterval is how often optional OnHeartbeat callbacks fire while connected.
 	HeartbeatInterval time.Duration
-	// OnJoin is called when a subscription successfully connects.
+	// OnJoin is called once the server has accepted the subscription: with the
+	// first delivery, before its handler, or when the subscription is still
+	// open after a moment and the node answers another request. A subscription
+	// the server refuses, for example because the node does not lead the
+	// partition, or whose node does not answer, is reported to OnReconnect
+	// only. The On callbacks of a subscription may run on different goroutines.
 	OnJoin func(context.Context, Assignment)
-	// OnLeave is called when a subscription disconnects cleanly or on shutdown.
+	// OnLeave is called when a subscription that OnJoin was called for ends, for
+	// whatever reason.
 	OnLeave func(context.Context, Assignment)
-	// OnHeartbeat is called periodically while the stream is alive.
+	// OnHeartbeat is called every HeartbeatInterval while an accepted
+	// subscription is open.
 	OnHeartbeat func(context.Context, Assignment)
-	// OnAssigned is called when a partition assignment is established.
+	// OnAssigned is called when a partition is assigned: right after OnJoin, or
+	// with the first delivery when the server chooses the partition.
 	OnAssigned func(context.Context, Assignment)
-	// OnRevoked is called when an assignment is lost (e.g. before reconnect).
+	// OnRevoked is called when a subscription that OnAssigned was called for
+	// ends (e.g. before a reconnect).
 	OnRevoked func(context.Context, Assignment)
 	// OnReconnect is called before each reconnect attempt with attempt number and last error.
 	OnReconnect func(context.Context, int, error)
 }
 
-// DefaultConsumerConfig returns safe consumer defaults.
+// DefaultConsumerConfig returns safe consumer defaults. Deliveries are
+// acknowledged automatically unless the caller sets AckMode to AckModeManual or
+// AutoAck to false.
 func DefaultConsumerConfig(topic, consumerGroup string) ConsumerConfig {
 	return ConsumerConfig{
 		Topic:                topic,
@@ -250,7 +268,6 @@ func DefaultConsumerConfig(topic, consumerGroup string) ConsumerConfig {
 		MaxBufferSize:        1024,
 		WorkerConcurrency:    1,
 		AutoAck:              true,
-		AckMode:              AckModeAuto,
 		AckQueueSize:         4096,
 		AckBatchSize:         64,
 		AckFlushInterval:     50 * time.Millisecond,
@@ -267,12 +284,7 @@ func DefaultConsumerConfig(topic, consumerGroup string) ConsumerConfig {
 
 func (c ConsumerConfig) withDefaults() ConsumerConfig {
 	out := c
-	if out.PartitionID == 0 && c.PartitionID == 0 {
-		// Keep explicit partition 0 if user passed it.
-	}
-	if out.StartOffset == 0 && c.StartOffset == 0 {
-		// Keep explicit offset 0 if user passed it.
-	}
+	// PartitionID and StartOffset keep their zero values: both are valid.
 	if out.MaxBufferSize == 0 {
 		out.MaxBufferSize = 1024
 	}
@@ -335,7 +347,7 @@ func (c ConsumerConfig) Validate() error {
 		return fmt.Errorf("max_buffer_size must be > 0")
 	}
 	switch c.AckMode {
-	case AckModeAuto, AckModeManual:
+	case AckModeAuto, AckModeManual, "":
 	default:
 		return fmt.Errorf("ack_mode must be one of: %s, %s", AckModeAuto, AckModeManual)
 	}

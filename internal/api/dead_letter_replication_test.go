@@ -141,7 +141,7 @@ func TestDeadLettersSurviveLeaderLossAfterRetention(t *testing.T) {
 	if err := b.p.DLQ.Close(); err != nil {
 		t.Fatal(err)
 	}
-	b.p.DLQ, err = delivery.NewDeadLetterQueue(b.p.DataDir, 0)
+	b.p.DLQ, err = delivery.NewDeadLetterQueue(b.p.DataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +238,7 @@ func TestDLQCompactionPropagatesToFollowers(t *testing.T) {
 		if err := node.p.DLQ.Close(); err != nil {
 			t.Fatal(err)
 		}
-		reopened, err := delivery.NewDeadLetterQueue(node.p.DataDir, 0)
+		reopened, err := delivery.NewDeadLetterQueue(node.p.DataDir)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -276,7 +276,7 @@ func TestFollowerDLQCompactionRejectsStaleLeaderAndReleasesReplicateMu(t *testin
 		t.Fatal(err)
 	}
 	var lockChecked bool
-	r.p.DLQ, err = delivery.NewEncryptedDeadLetterQueue(t.TempDir(), 20, probeEntryCipher{
+	r.p.DLQ, err = delivery.NewEncryptedDeadLetterQueue(t.TempDir(), probeEntryCipher{
 		EntryCipher: cipher,
 		onDecrypt: func() {
 			lockChecked = true

@@ -2,10 +2,15 @@ package partition
 
 import (
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
 
+// Up to v0.16.0 a partition wrote a snapshot.json that names the end of its
+// log as scheduled. Data directories still have one, and it must not keep the
+// timers from being taken from the log.
 func TestAuditSnapshotRestoresPendingTimer(t *testing.T) {
 	cfg := &types.Config{DataDir: t.TempDir(), PartitionCount: 1, TickMS: 10, WheelSize: 100, SegmentSizeBytes: 1 << 20, IndexInterval: 1, FsyncMode: "batch", FlushIntervalMS: 100, DedupTTLHours: 24, BloomCapacity: 1000}
 	pm := NewPartitionManager("audit", cfg)
@@ -20,7 +25,8 @@ func TestAuditSnapshotRestoresPendingTimer(t *testing.T) {
 	if err := p.Scheduler.Schedule(ev); err != nil {
 		t.Fatal(err)
 	}
-	if err := NewSnapshotManager(p.DataDir, 0).CreateSnapshot(p); err != nil {
+	leftover := filepath.Join(p.DataDir, "snapshot.json")
+	if err := os.WriteFile(leftover, []byte(`{"partition_id":0,"high_watermark":0,"last_scheduled_offset":0,"consumer_offsets":{},"timestamp":1,"version":1}`), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := pm.Close(); err != nil {
@@ -44,13 +50,27 @@ func TestAuditSnapshotRestoresPendingTimer(t *testing.T) {
 		if n := restored.Scheduler.GetTimingWheelDepth(); n != 1 {
 			t.Fatalf("pending timer lost after restart %d: got %d, want 1", restart, n)
 		}
-		if err := NewSnapshotManager(restored.DataDir, 0).CreateSnapshot(restored); err != nil {
-			t.Fatal(err)
-		}
 		if err := pm2.Close(); err != nil {
 			t.Fatal(err)
 		}
 		closed = true
+	}
+}
+
+// Nothing reads that file. It was written and synced for every partition every
+// five minutes and at every stop.
+func TestPartitionWritesNoSnapshotFile(t *testing.T) {
+	cfg := &types.Config{DataDir: t.TempDir(), PartitionCount: 1, TickMS: 10, WheelSize: 100, DedupTTLHours: 1, BloomCapacity: 1000}
+	pm := NewPartitionManager("node", cfg)
+	p, err := pm.GetOrCreateInternalPartition(0, "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pm.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(p.DataDir, "snapshot.json")); !os.IsNotExist(err) {
+		t.Fatalf("snapshot.json after a stop: %v", err)
 	}
 }
 

@@ -42,19 +42,57 @@ func newInstanceID() string {
 // one when it shuts down or stops leading the partition.
 var errStreamEnded = errors.New("the server ended the subscription")
 
+// acceptSettleTime is how long a subscription stays open before the consumer
+// concludes that a server which has said nothing accepted it. A refusal takes
+// no longer than a round trip.
+const acceptSettleTime = 250 * time.Millisecond
+
+// assignmentTracker follows one subscription and tells the caller once when
+// the server has accepted it and which partition it is assigned.
 type assignmentTracker struct {
 	mu       sync.Mutex
 	current  Assignment
+	joined   bool
 	assigned bool
 
+	acceptOnce sync.Once
+	accepted   chan struct{} // closed when the server has accepted the subscription
+
+	onJoin   func(context.Context, Assignment)
 	onAssign func(context.Context, Assignment)
 }
 
 func newAssignmentTracker(initial Assignment, onAssign func(context.Context, Assignment)) *assignmentTracker {
 	return &assignmentTracker{
 		current:  initial,
+		accepted: make(chan struct{}),
 		onAssign: onAssign,
 	}
+}
+
+// accept records that the server has accepted the subscription. When it
+// returns, the callbacks have too, also if another goroutine made them.
+func (a *assignmentTracker) accept(ctx context.Context) {
+	a.acceptOnce.Do(func() {
+		a.mu.Lock()
+		a.joined = true
+		assignment := a.current
+		a.mu.Unlock()
+		if a.onJoin != nil {
+			a.onJoin(ctx, assignment)
+		}
+		if assignment.PartitionID >= 0 {
+			a.notifyAssigned(ctx)
+		}
+		close(a.accepted)
+	})
+}
+
+// state returns the assignment and what the caller has been told of it.
+func (a *assignmentTracker) state() (assignment Assignment, joined, assigned bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.current, a.joined, a.assigned
 }
 
 func (a *assignmentTracker) assignment() Assignment {
@@ -120,6 +158,8 @@ type Consumer struct {
 	// received is set when the current connection hands over a delivery: the
 	// node it goes to serves the partition.
 	received atomic.Bool
+
+	acceptSettleTime time.Duration
 }
 
 // NewConsumer creates a consumer runtime.
@@ -140,9 +180,10 @@ func NewConsumer(client *Client, cfg ConsumerConfig, handler MessageHandler) (*C
 	}
 
 	return &Consumer{
-		client:  client,
-		cfg:     cfg,
-		handler: handler,
+		client:           client,
+		cfg:              cfg,
+		handler:          handler,
+		acceptSettleTime: acceptSettleTime,
 	}, nil
 }
 
@@ -176,7 +217,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 		cfg := c.cfg
 		cfg.PartitionID = partitionID
 		cfg.SubscriptionID = fmt.Sprintf("%s-p%d", c.cfg.SubscriptionID, partitionID)
-		sub := &Consumer{client: c.client, cfg: cfg, handler: c.handler}
+		sub := &Consumer{client: c.client, cfg: cfg, handler: c.handler, acceptSettleTime: c.acceptSettleTime}
 		utils.GoSafe("consumer-partition", func() {
 			var runErr error
 			defer func() {
@@ -251,7 +292,7 @@ func (c *Consumer) runPartition(ctx context.Context) error {
 		}
 		moved = false
 
-		candidates := c.candidateAddresses()
+		candidates := c.candidateAddresses(ctx)
 		if len(candidates) == 0 {
 			return c.wrapErr("consumer.run", ErrorKindValidation, fmt.Errorf("no candidate node addresses"))
 		}
@@ -296,7 +337,7 @@ func (c *Consumer) runPartition(ctx context.Context) error {
 	}
 }
 
-func (c *Consumer) candidateAddresses() []string {
+func (c *Consumer) candidateAddresses(ctx context.Context) []string {
 	seen := map[string]struct{}{}
 	out := make([]string, 0, len(c.client.pool.Addresses())+3)
 
@@ -305,7 +346,7 @@ func (c *Consumer) candidateAddresses() []string {
 		seen[c.cfg.NodeAddress] = struct{}{}
 	}
 	if c.cfg.PartitionID >= 0 {
-		route, err := c.client.RouteForPartition(c.cfg.PartitionID)
+		route, err := c.client.RouteForPartitionContext(ctx, c.cfg.PartitionID)
 		if err == nil {
 			for _, addr := range route.CandidateAddresses {
 				if _, exists := seen[addr]; exists || addr == "" {
@@ -327,7 +368,7 @@ func (c *Consumer) candidateAddresses() []string {
 }
 
 func (c *Consumer) consumeFromNode(ctx context.Context, addr string) error {
-	eventClient, err := c.client.eventClientForAddress(addr)
+	eventClient, err := c.client.eventClientForAddress(ctx, addr)
 	if err != nil {
 		return c.wrapErr("consumer.node_client", ErrorKindTransport, err)
 	}
@@ -373,17 +414,19 @@ func (c *Consumer) consumeFromNode(ctx context.Context, addr string) error {
 		NodeAddress:    addr,
 	}
 	assignmentState := newAssignmentTracker(assignment, c.cfg.OnAssigned)
-	if c.cfg.OnJoin != nil {
-		c.cfg.OnJoin(subCtx, assignmentState.assignment())
-	}
-	if c.cfg.PartitionID >= 0 {
-		assignmentState.notifyAssigned(subCtx)
-	}
+	assignmentState.onJoin = c.cfg.OnJoin
 
 	ackQueue := make(chan ackEnvelope, c.cfg.AckQueueSize)
 	deliveries := make(chan *types.Delivery, c.cfg.MaxBufferSize)
 
 	var infraWG sync.WaitGroup
+	infraWG.Add(1)
+	utils.GoSafe("consumer-accept", func() {
+		defer infraWG.Done()
+		if c.awaitAccepted(subCtx, addr, subscribeStream) {
+			assignmentState.accept(subCtx)
+		}
+	})
 	infraWG.Add(1)
 	utils.GoSafe("consumer-heartbeat", func() {
 		defer infraWG.Done()
@@ -430,11 +473,11 @@ func (c *Consumer) consumeFromNode(ctx context.Context, addr string) error {
 	workerWG.Wait()
 	infraWG.Wait()
 
-	finalAssignment := assignmentState.assignment()
-	if c.cfg.OnRevoked != nil {
+	finalAssignment, joined, assigned := assignmentState.state()
+	if c.cfg.OnRevoked != nil && assigned {
 		c.cfg.OnRevoked(context.Background(), finalAssignment)
 	}
-	if c.cfg.OnLeave != nil {
+	if c.cfg.OnLeave != nil && joined {
 		c.cfg.OnLeave(context.Background(), finalAssignment)
 	}
 
@@ -442,6 +485,53 @@ func (c *Consumer) consumeFromNode(ctx context.Context, addr string) error {
 		return nil
 	}
 	return recvErr
+}
+
+// awaitAccepted waits until the server has accepted the subscription and
+// returns false when the subscription ends first.
+//
+// A server that accepts a subscription may say so by sending the response
+// header, and otherwise sends nothing before the first delivery, which can be
+// a long time away. One that refuses ends the stream at once. So a stream that
+// is still open after a while was accepted, provided that the node is alive:
+// one that is frozen does not refuse either. It has to answer another request
+// first.
+func (c *Consumer) awaitAccepted(ctx context.Context, addr string, stream grpc.BidiStreamingClient[types.SubscribeRequest, types.Delivery]) bool {
+	header := make(chan bool, 1)
+	utils.GoSafe("consumer-accept-header", func() {
+		md, err := stream.Header()
+		header <- err == nil && md != nil
+	})
+	timer := time.NewTimer(c.acceptSettleTime)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case accepted := <-header:
+			return accepted
+		case <-timer.C:
+		}
+		if c.nodeAnswers(ctx, addr) {
+			return ctx.Err() == nil
+		}
+		timer.Reset(c.acceptSettleTime)
+	}
+}
+
+// nodeAnswers reports whether the node at addr answers a request, whatever it
+// answers.
+func (c *Consumer) nodeAnswers(ctx context.Context, addr string) bool {
+	partitionClient, err := c.client.partitionClientForAddress(ctx, addr)
+	if err != nil {
+		return false
+	}
+	reqCtx, cancel := c.client.requestContext(ctx)
+	defer cancel()
+	start := time.Now()
+	_, err = partitionClient.GetPartition(reqCtx, &types.GetPartitionRequest{PartitionId: max(0, c.cfg.PartitionID)})
+	c.client.observeRequest("partition.get", addr, start, err)
+	return answered(err)
 }
 
 func (c *Consumer) recvLoop(
@@ -465,6 +555,7 @@ func (c *Consumer) recvLoop(
 			return err
 		}
 		if assignmentState != nil {
+			assignmentState.accept(ctx)
 			assignmentState.updateFromDelivery(ctx, delivery)
 		}
 		if !c.received.Swap(true) && c.cfg.PartitionID >= 0 {
@@ -586,8 +677,12 @@ func (c *Consumer) observeState(deliveryQueueDepth int, ackQueueDepth int) {
 
 func (c *Consumer) heartbeatLoop(ctx context.Context, assignmentState *assignmentTracker) {
 	if c.cfg.OnHeartbeat == nil {
-		<-ctx.Done()
 		return
+	}
+	select {
+	case <-ctx.Done():
+		return
+	case <-assignmentState.accepted:
 	}
 	ticker := time.NewTicker(c.cfg.HeartbeatInterval)
 	defer ticker.Stop()

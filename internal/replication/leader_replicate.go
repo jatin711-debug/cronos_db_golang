@@ -562,13 +562,6 @@ func (l *Leader) appendToFollower(f *FollowerInfo, events []*types.Event, checks
 		log.Printf("[LEADER] Follower %s acknowledges appends again (partition %d, through offset %d)", f.ID, l.partitionID, resp.GetLastOffset())
 	}
 
-	if l.wal != nil {
-		lag := l.wal.GetHighWatermark() - resp.GetLastOffset()
-		if lag < 0 {
-			lag = 0
-		}
-		replicationLag.WithLabelValues(f.ID, fmt.Sprintf("%d", l.partitionID)).Set(float64(lag))
-	}
 	return nil
 }
 

@@ -146,3 +146,30 @@ func TestAuditDir(t *testing.T) {
 		t.Fatalf("entry 2 = %+v, want invalid", entries[2])
 	}
 }
+
+// One text can define more than one type. Registering it as another type is a
+// change like any other: refused unless compatibility is off, and then a new
+// version. It used to be answered as the version there was, of the old type.
+func TestRegisteringTheSameTextAsAnotherTypeIsAChange(t *testing.T) {
+	r, err := NewRegistry(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const definition = `{"type":"string"}`
+	if version, err := r.Register("orders", TypeJSON, definition); err != nil || version != 1 {
+		t.Fatalf("register: version %d, %v", version, err)
+	}
+	if version, err := r.Register("orders", TypeAvro, definition); err == nil {
+		t.Fatalf("the change of type was accepted as version %d", version)
+	}
+	version, _, err := r.RegisterWithCompatibility("orders", TypeAvro, definition, nil, CompatNone)
+	if err != nil || version != 2 {
+		t.Fatalf("change the type without a compatibility check: version %d, %v", version, err)
+	}
+	if latest, ok := r.Get("orders"); !ok || latest.Type != TypeAvro {
+		t.Fatalf("latest is %+v, want the Avro schema", latest)
+	}
+	if version, _, err := r.RegisterWithCompatibility("orders", TypeAvro, definition, nil, ""); err != nil || version != 2 {
+		t.Fatalf("the same definition and type again: version %d, %v", version, err)
+	}
+}

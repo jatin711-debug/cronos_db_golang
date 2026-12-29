@@ -315,3 +315,42 @@ func TestEnforcer_SafeExclusions(t *testing.T) {
 		t.Error("timer_replay_checkpoint.json was deleted!")
 	}
 }
+
+// The files of a snapshot that is sent to another node are the log's own under
+// a second name. They are neither counted as more of the log nor removed.
+func TestEnforcer_LeavesServedSnapshotsAlone(t *testing.T) {
+	partition := filepath.Join(t.TempDir(), "partitions", "0")
+	segments := filepath.Join(partition, "segments")
+	served := filepath.Join(partition, "snapshot-serving", "snapshot-1", "segments")
+	old := time.Now().Add(-100 * time.Hour)
+	for _, dir := range []string{segments, served} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names := []string{"00000000000000000001.log", "00000000000000000002.log"}
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(segments, name), make([]byte, 100), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(filepath.Join(segments, name), filepath.Join(served, name)); err != nil {
+			t.Skipf("the filesystem has no hard links: %v", err)
+		}
+		if err := os.Chtimes(filepath.Join(segments, name), old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The log takes 200 bytes, which the policy allows.
+	e := NewEnforcer(filepath.Dir(filepath.Dir(partition)), RetentionPolicy{MaxSizeBytes: 250})
+	if err := e.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{segments, served} {
+		for _, name := range names {
+			if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+				t.Errorf("%s/%s was removed: %v", dir, name, err)
+			}
+		}
+	}
+}

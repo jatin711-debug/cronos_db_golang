@@ -124,10 +124,13 @@ func (s dlqSegment) isSnapshot() (bool, error) {
 	}
 }
 
+// dlqVisitor is given a record and where it is in the journal.
+type dlqVisitor func(at types.DeadLetterCursor, data []byte) (stop bool, err error)
+
 // walk reads one record at a time. Recovery passes a damage report to salvage
 // valid records around a bad one. Replication and compaction must fail instead
 // of turning a partial read into an authoritative copy. The caller holds sw.mu.
-func (sw *DLQSegmentWriter) walk(cursor types.DeadLetterCursor, damage *DLQDamage, visit func([]byte) (stop bool, err error)) (types.DeadLetterCursor, bool, error) {
+func (sw *DLQSegmentWriter) walk(cursor types.DeadLetterCursor, damage *DLQDamage, visit dlqVisitor) (types.DeadLetterCursor, bool, error) {
 	for _, seg := range sw.segments {
 		if seg.seq < cursor.Segment {
 			continue
@@ -137,7 +140,7 @@ func (sw *DLQSegmentWriter) walk(cursor types.DeadLetterCursor, damage *DLQDamag
 			pos = max(pos, cursor.Position)
 		}
 		cursor = types.DeadLetterCursor{Segment: seg.seq, Position: pos}
-		stop, err := seg.walk(&cursor.Position, damage, visit)
+		stop, err := seg.walk(&cursor.Position, damage, func(data []byte) (bool, error) { return visit(cursor, data) })
 		if err != nil {
 			return cursor, false, fmt.Errorf("read dlq segment %s at %d: %w", filepath.Base(seg.path), cursor.Position, err)
 		}

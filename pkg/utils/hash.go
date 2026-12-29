@@ -38,6 +38,8 @@ func (c *CRC32Calculator) Verify(data []byte, expected uint32) bool {
 }
 
 // SHA1Hasher computes hex-encoded SHA-1 digests.
+//
+// Deprecated: nothing in CronosDB uses it. Use crypto/sha256 for new code.
 type SHA1Hasher struct {
 	hasher hash.Hash // reusable SHA-1 state
 }
@@ -64,7 +66,9 @@ func (h *SHA1Hasher) Verify(data []byte, hashStr string) bool {
 }
 
 // ConsistentHash is a simple CRC32-based consistent hash ring (single vnode per node).
-// Prefer the cluster hashring for production placement; this helper is a lightweight utility.
+//
+// Deprecated: nothing in CronosDB uses it, and it does not place partitions the
+// way a cluster does.
 type ConsistentHash struct {
 	ring       map[uint32]string // hash position → node name
 	sortedKeys []uint32          // sorted ring positions for clockwise walks

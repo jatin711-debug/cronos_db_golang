@@ -36,6 +36,13 @@ type Manager struct {
 	// syncCh coalesces rebalance-triggered Raft metadata sync requests so
 	// Router.watchMembershipEvents never blocks on slow Raft/RPC calls.
 	syncCh chan struct{}
+	// votersCh has the Raft leader compare the voters with the members now
+	// (kickVoters). votersMu is held while a node is made a voter or removed
+	// from the cluster. voterProblems is why a member is not a voter yet, by
+	// node ID, as last logged; only voterTasks uses it.
+	votersCh      chan struct{}
+	votersMu      sync.Mutex
+	voterProblems map[string]string
 	// leadershipMu serializes the Raft leader's decisions about assignments.
 	// They are triggered from a ticker and from membership callbacks, and each
 	// decision must see the result of the one before it.
@@ -86,6 +93,11 @@ type Manager struct {
 
 	// alive is the last reading of who is alive that seesEnoughReplicas took.
 	alive atomic.Pointer[aliveView]
+	// steppingDown is set once this node is being stopped; see StepDown.
+	steppingDown atomic.Bool
+	// nodeLeft is set when a node has said that it leaves, until the Raft
+	// leader has looked at what that node led.
+	nodeLeft atomic.Bool
 }
 
 // NewManager creates a cluster Manager from the simplified startup Config.
@@ -157,6 +169,7 @@ func NewManager(cfg *Config) *Manager {
 		stopCh:             make(chan struct{}),
 		reconcileCh:        make(chan struct{}, 1),
 		syncCh:             make(chan struct{}, 1),
+		votersCh:           make(chan struct{}, 1),
 		ctx:                ctx,
 		cancel:             cancel,
 	}
@@ -311,36 +324,21 @@ func (m *Manager) Start() error {
 	m.noteMembershipChange()
 	membership.OnJoin(func(node *Node) {
 		m.noteMembershipChange()
-		// When a new node joins via gossip, add it to Raft if we're the leader
-		if raftNode != nil && raftNode.IsLeader() && node.RaftAddr != "" && m.admitsVoter(node) {
-			log.Printf("[CLUSTER] Adding node %s to Raft cluster at %s", node.ID, node.RaftAddr)
-			// Retry with exponential backoff — the target node may still be booting
-			var lastErr error
-			for attempt := 1; attempt <= 3; attempt++ {
-				if err := raftNode.Join(node.ID, node.RaftAddr); err != nil {
-					lastErr = err
-					backoff := time.Duration(attempt) * time.Second
-					log.Printf("[CLUSTER] Raft join attempt %d/3 failed for %s: %v (retrying in %v)", attempt, node.ID, err, backoff)
-					timer := time.NewTimer(backoff)
-					select {
-					case <-m.ctx.Done():
-						timer.Stop()
-						return
-					case <-timer.C:
-					}
-					continue
-				}
-				log.Printf("[CLUSTER] Successfully added node %s to Raft cluster", node.ID)
-				return
-			}
-			log.Printf("[CLUSTER] Warning: Failed to add node %s to Raft after 3 attempts: %v", node.ID, lastErr)
-		}
+		// If this node is the Raft leader, the new one becomes a voter now
+		// rather than at the next check; see voters.go.
+		m.kickVoters()
 	})
 
-	// A node leaves the list of members when it is removed (RemoveNode), which
-	// has taken it out of Raft by then.
+	// A node leaves when it is stopped (StepDown), which it tells the others,
+	// or when it is removed (RemoveNode), which has taken it out of Raft by
+	// then. What it led needs another leader now, not at the next check.
 	membership.OnLeave(func(node *Node) {
 		m.noteMembershipChange()
+		m.nodeLeft.Store(true)
+		select {
+		case m.syncCh <- struct{}{}:
+		default:
+		}
 	})
 
 	// Start membership (without holding m.mu so synchronous OnJoin callbacks
@@ -354,6 +352,7 @@ func (m *Manager) Start() error {
 	rt = NewRouter(membership, m.config.NumPartitions, m.config.ReplicationFactor, m.config.VirtualNodes, pa)
 	// Routing and metadata report the committed leader, not the ring's wish.
 	rt.SetCommittedSource(m.committed)
+	rt.SetCopyClaim(m.claimCopy)
 	// Signal background syncCh non-blockingly so watchMembershipEvents never
 	// stalls behind slow Raft/RPC calls.
 	rt.SetOnRebalance(func() {
@@ -374,6 +373,9 @@ func (m *Manager) Start() error {
 	m.starting = false
 	m.started = true
 	m.bgWG.Add(1)
+	if raftNode != nil {
+		m.bgWG.Add(1)
+	}
 	m.mu.Unlock()
 
 	rt.Start()
@@ -383,6 +385,12 @@ func (m *Manager) Start() error {
 		defer m.bgWG.Done()
 		m.leaderTasks()
 	}()
+	if raftNode != nil {
+		go func() {
+			defer m.bgWG.Done()
+			m.voterTasks(raftNode)
+		}()
+	}
 
 	log.Printf("[CLUSTER] Cluster manager started")
 
@@ -480,6 +488,7 @@ func (m *Manager) leaderTasks() {
 			m.reconcileLocalLeadership()
 		case <-m.syncCh:
 			if m.IsLeader() {
+				m.replaceDepartedLeaders()
 				m.syncClusterState()
 			}
 		case <-fast.C:
@@ -494,6 +503,7 @@ func (m *Manager) leaderTasks() {
 				m.checkSnapshotsInBackground()
 			}
 			if m.IsLeader() {
+				m.replaceDepartedLeaders()
 				m.syncClusterState()
 				m.advanceTransfers()
 			}
@@ -544,6 +554,16 @@ func (m *Manager) performLeaderTasks() {
 
 	// Update cluster state in Raft
 	m.syncClusterState()
+}
+
+// replaceDepartedLeaders elects other leaders for the partitions of a node
+// that has said it leaves, once for each time one does.
+func (m *Manager) replaceDepartedLeaders() {
+	if !m.nodeLeft.Load() || !m.metadataCurrent() {
+		return
+	}
+	m.nodeLeft.Store(false)
+	m.checkPartitionHealth()
 }
 
 // updateReplicaOffsets puts the offsets and the in-sync replicas of the
@@ -710,6 +730,23 @@ func (m *Manager) JoinCluster(leaderAddr string) error {
 	}
 
 	synced := 0
+	copyFrom := func(partitionID int32, leader *Node) bool {
+		release, ok := m.claimCopy(partitionID, leader.ID)
+		if !ok {
+			return false
+		}
+		defer release()
+		log.Printf("[CLUSTER] Syncing partition %d from leader %s", partitionID, leader.Address)
+		if err := partitionAccessor.GetOrCreatePartition(partitionID); err != nil {
+			log.Printf("[CLUSTER] Failed to create partition %d: %v", partitionID, err)
+			return false
+		}
+		if err := partitionAccessor.SyncPartitionFromLeader(partitionID, leader.Address); err != nil {
+			log.Printf("[CLUSTER] Failed to sync partition %d: %v", partitionID, err)
+			return false
+		}
+		return true
+	}
 	for _, partitionID := range localPartitions {
 		leader, err := router.GetPartitionLeader(partitionID)
 		if err != nil {
@@ -723,28 +760,50 @@ func (m *Manager) JoinCluster(leaderAddr string) error {
 		if leader.ID == localNodeID {
 			continue // Nothing to sync from remote
 		}
-		if !m.copiesAtJoin(partitionID, leader.ID) {
-			continue
+		if copyFrom(partitionID, leader) {
+			synced++
 		}
-
-		log.Printf("[CLUSTER] Syncing partition %d from leader %s", partitionID, leader.Address)
-		if err := partitionAccessor.GetOrCreatePartition(partitionID); err != nil {
-			log.Printf("[CLUSTER] Failed to create partition %d: %v", partitionID, err)
-			continue
-		}
-		if err := partitionAccessor.SyncPartitionFromLeader(partitionID, leader.Address); err != nil {
-			log.Printf("[CLUSTER] Failed to sync partition %d: %v", partitionID, err)
-			continue
-		}
-		synced++
 	}
 
 	log.Printf("[CLUSTER] Join cluster complete, synced %d/%d local partitions", synced, len(localPartitions))
 	return nil
 }
 
-// copiesAtJoin reports whether a node that joins copies a partition's whole
-// log from its leader before it serves anything.
+// claimCopy reserves the copy of a partition's whole log from its leader for
+// the caller, a node that joins or that the ring has just given the partition,
+// if there is to be one (see copiesAtJoin) and no other copy of the partition
+// is under way. The copy counts as under way until release is called.
+//
+// A change of the ring used to have the node copy the partition whatever it
+// held. When a node fails, the ring often names one of the partition's other
+// replicas first. That replica holds the log already, and downloaded all of
+// it from the new leader, turning the leader's appends away meanwhile: of the
+// two replicas left, one, so that no publish was acknowledged until it had
+// finished.
+func (m *Manager) claimCopy(partitionID int32, leaderID string) (release func(), ok bool) {
+	if !m.copiesAtJoin(partitionID, leaderID) {
+		return nil, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped || m.pulling[partitionID] {
+		return nil, false
+	}
+	if m.pulling == nil {
+		m.pulling = make(map[int32]bool)
+	}
+	m.pulling[partitionID] = true
+	m.bgWG.Add(1)
+	return func() {
+		m.mu.Lock()
+		delete(m.pulling, partitionID)
+		m.mu.Unlock()
+		m.bgWG.Done()
+	}, true
+}
+
+// copiesAtJoin reports whether a node that joins, or that the ring gives a
+// partition, copies the partition's whole log from its leader.
 //
 // That is for a node that holds nothing of the partition. One that holds a
 // log is caught up as a follower, by replay or by a copy as its distance from
@@ -808,7 +867,15 @@ func (m *Manager) IsLeader() bool {
 	return true
 }
 
-// GetLeader returns the current leader
+// GetLeader returns the node that is the Raft leader, or nil while there is
+// none or this node has not heard of it.
+//
+// The leader is known by its node ID. Its Raft address cannot tell: Raft
+// reports the address the leader's host name resolved to, and members are
+// listed with the name they were configured with. The two only match where
+// nodes are configured with IP addresses; with host names, as in the Helm
+// chart and docker-compose.yml, no member was ever taken for the leader, and
+// schema changes and node removals asked of any other node were refused.
 func (m *Manager) GetLeader() *Node {
 	m.mu.RLock()
 	rn := m.raft
@@ -818,17 +885,15 @@ func (m *Manager) GetLeader() *Node {
 		return nil
 	}
 	if rn != nil {
-		leaderAddr := rn.GetLeader()
-		if leaderAddr == "" {
+		leaderID := rn.LeaderID()
+		if leaderID == "" {
 			return nil
 		}
-		// Find node with this Raft address
-		for _, node := range mem.GetNodes() {
-			if node.RaftAddr == leaderAddr {
-				return node
-			}
+		node, err := mem.GetNode(leaderID)
+		if err != nil {
+			return nil
 		}
-		return nil
+		return node
 	}
 	return mem.GetLocalNode()
 }
@@ -904,6 +969,9 @@ func (m *Manager) RemoveNode(nodeID string) error {
 	if !raftNode.IsLeader() {
 		return ErrNotCoordinator
 	}
+	// No node is made a voter between here and the end of the removal.
+	m.votersMu.Lock()
+	defer m.votersMu.Unlock()
 
 	voters, err := raftNode.Voters()
 	if err != nil {

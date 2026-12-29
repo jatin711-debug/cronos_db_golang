@@ -30,6 +30,7 @@ func TestDispatcher_HoldsBackEntriesThatAreNotReplicated(t *testing.T) {
 	if err := d.DispatchBatch(testEvents(0, 3)); err != nil {
 		t.Fatal(err)
 	}
+	settle(t, d)
 	if got := len(stream.lastMsg.Batch); got != 2 {
 		t.Fatalf("%d events were delivered with offsets 0 and 1 replicated, want 2", got)
 	}
@@ -46,8 +47,10 @@ func TestDispatcher_HoldsBackEntriesThatAreNotReplicated(t *testing.T) {
 	if dispatched, blocked := d.RedriveGroup(sub.ConsumerGroup, testEvents(2, 3)); dispatched != 0 || !blocked {
 		t.Fatalf("redrive of entries that are not replicated: dispatched=%d blocked=%v, want 0 and true", dispatched, blocked)
 	}
+	settle(t, d)
 	replicated.Store(3)
 	if dispatched, blocked := d.RedriveGroup(sub.ConsumerGroup, testEvents(2, 3)); dispatched != 2 || blocked {
 		t.Fatalf("redrive once they are replicated: dispatched=%d blocked=%v, want 2 and false", dispatched, blocked)
 	}
+	settle(t, d)
 }

@@ -42,11 +42,17 @@ func (s *testEventServer) PublishBatch(ctx context.Context, req *types.PublishBa
 
 func startTestEventServer(t *testing.T, eventSrv types.EventServiceServer, partitionSrv types.PartitionServiceServer) string {
 	t.Helper()
+	return serveTestEvents(t, grpc.NewServer(), eventSrv, partitionSrv)
+}
+
+// serveTestEvents is startTestEventServer for a test that stops the server
+// itself.
+func serveTestEvents(t *testing.T, s *grpc.Server, eventSrv types.EventServiceServer, partitionSrv types.PartitionServiceServer) string {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	s := grpc.NewServer()
 	types.RegisterEventServiceServer(s, eventSrv)
 	types.RegisterPartitionServiceServer(s, partitionSrv)
 	go func() {

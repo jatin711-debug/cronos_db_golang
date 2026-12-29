@@ -65,10 +65,12 @@ func (l *metadataLog) apply(cmdType cluster.CommandType, payload any) (uint64, e
 	}
 	raw, _ := json.Marshal(payload)
 	data, _ := json.Marshal(cluster.Command{Type: cmdType, Payload: raw})
-	resp := l.fsm.Apply(&raft.Log{Data: data})
 	l.mu.Lock()
-	l.applied++
-	index := l.applied
+	index := l.applied + 1
+	l.mu.Unlock()
+	resp := l.fsm.Apply(&raft.Log{Index: index, Data: data})
+	l.mu.Lock()
+	l.applied = index
 	l.mu.Unlock()
 	if err, ok := resp.(error); ok {
 		return 0, err
@@ -96,6 +98,7 @@ func (f *fakeSchemaCluster) PeerTLS() *tls.Config  { return nil }
 func (f *fakeSchemaCluster) SchemaTopic(topic string) (cluster.TopicSchemas, bool) {
 	return f.log.fsm.SchemaTopic(topic)
 }
+func (f *fakeSchemaCluster) SchemaIndex() uint64 { return f.log.fsm.SchemaIndex() }
 func (f *fakeSchemaCluster) ProposeSchemaAppend(req cluster.SchemaAppend) (uint64, error) {
 	if !f.leader {
 		return 0, cluster.ErrNotCoordinator
@@ -393,5 +396,88 @@ func TestClusterSchemas_ImportsWhatANodeHeldOnItsOwn(t *testing.T) {
 	conflict, err := os.ReadFile(filepath.Join(followerDir, "schemas", "differs_v1.json.conflict"))
 	if err != nil || !strings.Contains(string(conflict), `\"note\"`) {
 		t.Fatalf("the node's own differing version was not kept aside: %s (err %v)", conflict, err)
+	}
+}
+
+// A follower that is told that its change was nothing new answers once it has
+// what it was told of, as it does after a change. Its caller would otherwise be
+// told of version 1 by a node that does not enforce it yet.
+func TestClusterSchemas_AnUnchangedAnswerWaitsForThisNodeToHoldIt(t *testing.T) {
+	leaderReg, _ := newTestRegistry(t)
+	followerReg, _ := newTestRegistry(t)
+	leaderLog, followerLog := newMetadataLog(leaderReg), newMetadataLog(followerReg)
+	leader := newClusterSchemas(&fakeSchemaCluster{log: leaderLog, leader: true, current: true}, leaderReg, "node-a", nil)
+	follower := newClusterSchemas(&fakeSchemaCluster{log: followerLog, current: true, coordinator: "node-a:7947"}, followerReg, "node-b",
+		func(ctx context.Context, _ string, _ *tls.Config, req *types.RaftSchemaRequest) (*types.RaftSchemaResponse, error) {
+			return leader.Propose(ctx, req)
+		})
+	ctx := context.Background()
+	if _, _, err := leader.RegisterSchema(ctx, "orders", schema.TypeJSON, ordersV1, schema.CompatFull); err != nil {
+		t.Fatal(err)
+	}
+	definition := &types.RaftSchemaVersion{Version: 1, SchemaType: "json", Definition: ordersV1}
+	other := &types.RaftSchemaVersion{Version: 1, SchemaType: "json", Definition: ordersV2}
+	for name, ask := range map[string]func() error{
+		"the same definition": func() error {
+			_, _, err := follower.RegisterSchema(ctx, "orders", schema.TypeJSON, ordersV1, "")
+			return err
+		},
+		"the same compatibility mode": func() error { return follower.SetSchemaCompatibility(ctx, "orders", schema.CompatFull) },
+		"an import of what the cluster has": func() error {
+			_, err := follower.commit(ctx, &types.RaftSchemaRequest{Operation: types.RaftSchemaOperation_RAFT_SCHEMA_OPERATION_IMPORT, Topic: "orders", Versions: []*types.RaftSchemaVersion{definition}})
+			return err
+		},
+		"an import that differs": func() error {
+			_, err := follower.commit(ctx, &types.RaftSchemaRequest{Operation: types.RaftSchemaOperation_RAFT_SCHEMA_OPERATION_IMPORT, Topic: "orders", Versions: []*types.RaftSchemaVersion{other}})
+			return err
+		},
+	} {
+		// The follower has not applied the leader's entry yet.
+		followerLog.mu.Lock()
+		followerLog.applied = 0
+		followerLog.mu.Unlock()
+		answered := make(chan error, 1)
+		go func() { answered <- ask() }()
+		select {
+		case err := <-answered:
+			t.Errorf("%s: answered before the node held the schema (err %v)", name, err)
+			continue
+		case <-time.After(100 * time.Millisecond):
+		}
+		followerLog.mu.Lock()
+		followerLog.applied = leaderLog.appliedIndex()
+		followerLog.mu.Unlock()
+		if err := <-answered; err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// A topic the leader refuses to import does not keep the node's other topics
+// out of the cluster.
+func TestClusterSchemas_ARefusedTopicDoesNotHoldUpTheOthers(t *testing.T) {
+	dir := t.TempDir()
+	writeSchemaFile(t, dir, "a-refused", 1, ordersV1)
+	writeSchemaFile(t, dir, "b-orders", 1, ordersV1)
+	followerReg, err := schema.NewRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaderReg, _ := newTestRegistry(t)
+	log := newMetadataLog(leaderReg, followerReg)
+	leader := newClusterSchemas(&fakeSchemaCluster{log: log, leader: true, current: true}, leaderReg, "node-a", nil)
+	follower := newClusterSchemas(&fakeSchemaCluster{log: log, current: true, coordinator: "node-a:7947"}, followerReg, "node-b",
+		func(ctx context.Context, _ string, _ *tls.Config, req *types.RaftSchemaRequest) (*types.RaftSchemaResponse, error) {
+			if req.GetTopic() == "a-refused" {
+				return nil, status.Error(codes.InvalidArgument, "no")
+			}
+			return leader.Propose(ctx, req)
+		})
+	done, reason := follower.importPass(context.Background())
+	if done || !strings.Contains(reason, "a-refused") {
+		t.Errorf("done %v, reason %q; want the refused topic to be named", done, reason)
+	}
+	if _, ok := log.fsm.SchemaTopic("b-orders"); !ok {
+		t.Error("the topic after the refused one was not imported")
 	}
 }

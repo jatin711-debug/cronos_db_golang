@@ -124,6 +124,7 @@ nav:
       - Configuration: CONFIGURATION.md
   - Release:
       - Release Requirements: PRODUCTION_RELEASE.md
+      - v1.0.0-rc.2 Release Notes (unreleased): RELEASE_V1.0.0-RC.2.md
       - v1.0.0-rc.1 Release Notes: RELEASE_V1.0.0-RC.1.md
       - v0.16.0 Release Notes: RELEASE_V0.16.0.md
       - v0.15.0 Release Notes: RELEASE_V0.15.0.md

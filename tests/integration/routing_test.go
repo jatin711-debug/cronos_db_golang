@@ -64,8 +64,8 @@ func TestMultiTopicRouting(t *testing.T) {
 	loop:
 		for {
 			select {
-			case <-deliveries[i]:
-				received++
+			case d := <-deliveries[i]:
+				received += eventsIn(d)
 				if received >= expectedCounts[i] {
 					break loop
 				}
@@ -74,7 +74,7 @@ func TestMultiTopicRouting(t *testing.T) {
 			}
 		}
 		if received != expectedCounts[i] {
-			t.Errorf("topic %d (%s): expected %d deliveries, got %d", i, topics[i], expectedCounts[i], received)
+			t.Errorf("topic %d (%s): expected %d events, got %d", i, topics[i], expectedCounts[i], received)
 		} else {
 			t.Logf("topic %d (%s): received %d/%d events", i, topics[i], received, expectedCounts[i])
 		}

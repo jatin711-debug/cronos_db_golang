@@ -33,6 +33,9 @@ type PebbleStore struct {
 	pendingMu sync.RWMutex
 	pending   map[string]int64 // messageID -> offset (not yet durable)
 	claimMu   sync.Mutex       // serializes check-and-buffer and flush
+	// writePending puts the buffered entries into Pebble. It is
+	// flushPendingMap; tests replace it, under claimMu, to fail a write.
+	writePending func(map[string]int64) error
 
 	quit      chan struct{}
 	wg        sync.WaitGroup
@@ -77,6 +80,8 @@ func NewPebbleStore(dataDir string, partitionID int32, ttlHours int32, mem *pebb
 		quit:        make(chan struct{}),
 	}
 
+	store.writePending = store.flushPendingMap
+
 	store.startFlushLoop()
 
 	return store, nil
@@ -104,13 +109,16 @@ func (p *PebbleStore) CheckAndStore(messageID string, offset int64) (bool, error
 	}
 	p.pendingMu.RUnlock()
 
-	// 2. Check PebbleDB.
-	_, closer, err := p.db.Get(key)
+	// 2. Check PebbleDB. A claim an earlier run left behind is nobody's: this
+	// one takes its place.
+	value, closer, err := p.db.Get(key)
 	if err == nil {
+		abandoned := p.isAbandonedClaim(value)
 		closer.Close()
-		return true, nil // Already exists
-	}
-	if err != pebble.ErrNotFound {
+		if !abandoned {
+			return true, nil // Already exists
+		}
+	} else if err != pebble.ErrNotFound {
 		return false, fmt.Errorf("check key: %w", err)
 	}
 
@@ -122,7 +130,8 @@ func (p *PebbleStore) CheckAndStore(messageID string, offset int64) (bool, error
 }
 
 // bufferWrite adds a message ID to the pending buffer and triggers a flush if
-// the buffer is full.
+// the buffer is full. If that fails the ID is not claimed: the publish that
+// claimed it is told so and goes no further, and its retry is not a duplicate.
 func (p *PebbleStore) bufferWrite(messageID string, offset int64) error {
 	p.pendingMu.Lock()
 	p.pending[messageID] = offset
@@ -130,7 +139,10 @@ func (p *PebbleStore) bufferWrite(messageID string, offset int64) error {
 	p.pendingMu.Unlock()
 
 	if full {
-		if err := p.flushPendingLocked(p.flushPendingMap); err != nil {
+		if err := p.flushPendingLocked(p.writePending); err != nil {
+			p.pendingMu.Lock()
+			delete(p.pending, messageID)
+			p.pendingMu.Unlock()
 			return fmt.Errorf("flush pending entry: %w", err)
 		}
 	}
@@ -146,7 +158,8 @@ func (p *PebbleStore) StoreOnly(messageID string, offset int64) error {
 }
 
 // StoreBatch stores multiple message IDs in a single buffered write.
-// indices specifies which elements from messageIDs/offsets to store.
+// indices specifies which elements from messageIDs/offsets to store. As with
+// bufferWrite, none of them is claimed when it fails.
 func (p *PebbleStore) StoreBatch(messageIDs []string, offsets []int64, indices []int) error {
 	p.claimMu.Lock()
 	defer p.claimMu.Unlock()
@@ -159,7 +172,12 @@ func (p *PebbleStore) StoreBatch(messageIDs []string, offsets []int64, indices [
 	p.pendingMu.Unlock()
 
 	if full {
-		if err := p.flushPendingLocked(p.flushPendingMap); err != nil {
+		if err := p.flushPendingLocked(p.writePending); err != nil {
+			p.pendingMu.Lock()
+			for _, idx := range indices {
+				delete(p.pending, messageIDs[idx])
+			}
+			p.pendingMu.Unlock()
 			return fmt.Errorf("flush pending batch: %w", err)
 		}
 	}
@@ -244,6 +262,39 @@ func (p *PebbleStore) isAbandonedClaim(value []byte) bool {
 	return err == nil && offset == ClaimedOffset && createdTS < p.openedAt
 }
 
+// dropAbandoned deletes those of keys that still hold an abandoned claim, and
+// returns how many. The keys come from a snapshot: an ID claimed or recorded
+// since then is kept.
+func (p *PebbleStore) dropAbandoned(keys [][]byte) (int, error) {
+	p.claimMu.Lock()
+	defer p.claimMu.Unlock()
+	batch := p.db.NewBatch()
+	defer batch.Close()
+	dropped := 0
+	for _, key := range keys {
+		value, closer, err := p.db.Get(key)
+		if err == pebble.ErrNotFound {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("get key: %w", err)
+		}
+		abandoned := p.isAbandonedClaim(value)
+		closer.Close()
+		if !abandoned {
+			continue
+		}
+		if err := batch.Delete(key, nil); err != nil {
+			return 0, fmt.Errorf("delete key: %w", err)
+		}
+		dropped++
+	}
+	if err := batch.Commit(pebble.NoSync); err != nil {
+		return 0, fmt.Errorf("commit deletes: %w", err)
+	}
+	return dropped, nil
+}
+
 // GetOffset returns the stored WAL offset for messageID, checking pending first.
 func (p *PebbleStore) GetOffset(messageID string) (int64, bool, error) {
 	p.pendingMu.RLock()
@@ -312,7 +363,7 @@ func (p *PebbleStore) startFlushLoop() {
 func (p *PebbleStore) flushPending() error {
 	p.claimMu.Lock()
 	defer p.claimMu.Unlock()
-	return p.flushPendingLocked(p.flushPendingMap)
+	return p.flushPendingLocked(p.writePending)
 }
 
 // flushPendingLocked requires claimMu. Writers cannot change the pending map

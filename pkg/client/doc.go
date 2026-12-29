@@ -44,11 +44,14 @@
 //     failure (a payload missing a property that the topic's JSON schema
 //     requires, for example), a duplicate message ID, or an oversized
 //     payload (the server's limit is 4 MiB), comes back from Send as
-//     ErrorKindValidation and is not retried.
+//     ErrorKindValidation and is not retried. A duplicate of a request that
+//     the same Send made before and got no answer to is no refusal: the event
+//     is stored, and Send succeeds with SendResult.Offset -1.
 //   - A classified server write or replication failure returns ErrorKindInternal.
 //     The event may already be in the log; retry with the same ID and payload.
 //     Older servers without error_code retain the legacy validation classification.
-//   - Exhausted leadership retries return ErrorKindLeaderChange; publish
+//   - Exhausted leadership retries return ErrorKindLeaderChange, and
+//     ErrorKindTimeout when no node answered in time; publish
 //     authentication and authorization failures return ErrorKindAuth.
 //   - A node that is at capacity, or whose rate limit or quota for the caller
 //     is used up (gRPC ResourceExhausted), comes back from Send as

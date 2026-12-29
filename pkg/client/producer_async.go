@@ -87,15 +87,18 @@ func (p *Producer) SendAsyncContext(ctx context.Context, msg Message, callback D
 	}
 }
 
-// Close flushes queued async work and stops workers. For a bounded drain,
-// use CloseWithContext instead.
+// Close flushes queued async work, waits for the callbacks of async sends to
+// return and stops workers. For a bounded drain, use CloseWithContext instead.
+// Called from inside such a callback it would wait for itself forever: call it
+// in a new goroutine there.
 func (p *Producer) Close() error {
 	return p.CloseWithContext(context.Background())
 }
 
 // CloseWithContext flushes queued async work and stops workers. If the context
 // expires before the queue drains, in-flight sends are canceled, remaining
-// queued futures are failed with ctx.Err(), and ctx.Err() is returned.
+// queued futures are failed with ctx.Err(), and ctx.Err() is returned. Called
+// from inside a callback of an async send it always waits until then.
 func (p *Producer) CloseWithContext(ctx context.Context) error {
 	if !p.closed.CompareAndSwap(false, true) {
 		return nil

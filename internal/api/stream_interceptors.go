@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net"
 	"time"
 
@@ -49,6 +50,30 @@ func VersionStreamInterceptor(vg *VersionGate) grpc.StreamServerInterceptor {
 		return handler(srv, ss)
 	}
 }
+
+// DrainStreamInterceptor ends streams once draining is done: the context the
+// handler sees is cancelled, and what the handler then returns is reported as
+// Unavailable, which clients take as a reason to go to another node.
+func DrainStreamInterceptor(draining context.Context) grpc.StreamServerInterceptor {
+	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		ctx, cancel := context.WithCancel(ss.Context())
+		defer cancel()
+		defer context.AfterFunc(draining, cancel)()
+		err := handler(srv, &drainableStream{ServerStream: ss, ctx: ctx})
+		if err != nil && draining.Err() != nil && ss.Context().Err() == nil {
+			return status.Error(codes.Unavailable, "this node is being stopped; retry against another node")
+		}
+		return err
+	}
+}
+
+// drainableStream is a stream whose context also ends when the server drains.
+type drainableStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *drainableStream) Context() context.Context { return s.ctx }
 
 // MetricsStreamInterceptor creates a gRPC stream server interceptor for prometheus metrics.
 func MetricsStreamInterceptor() grpc.StreamServerInterceptor {

@@ -6,7 +6,6 @@ package api
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/jatin711-debug/cronos_db_golang/internal/audit"
@@ -57,8 +56,6 @@ type DedupManager interface {
 type ConsumerManager interface {
 	// Subscribe creates a subscription for the given request.
 	Subscribe(request *types.SubscribeRequest) (*consumer.Subscription, error)
-	// Ack acknowledges a delivery and advances the committed offset.
-	Ack(request *types.AckRequest) error
 	// GetCommittedOffset returns the group's committed offset for a partition.
 	GetCommittedOffset(groupID string, partitionID int32) (int64, error)
 	// LeaveGroup removes a member from a consumer group.
@@ -84,15 +81,12 @@ type ClusterRouter interface {
 // GRPCStream adapts a gRPC bidi Subscribe stream to the delivery.Stream interface.
 type GRPCStream struct {
 	stream grpc.BidiStreamingServer[types.SubscribeRequest, types.Delivery]
-	// sendMu serializes Send: first deliveries and retries come from different
-	// goroutines, and a gRPC stream allows only one sender at a time.
-	sendMu sync.Mutex
 }
 
-// Send sends a delivery message to the subscriber over the gRPC stream.
+// Send sends a delivery message to the subscriber over the gRPC stream. It
+// waits while the subscriber is not reading. A gRPC stream allows one sender
+// at a time, and the dispatcher has one for each subscription.
 func (s *GRPCStream) Send(delivery *delivery.DeliveryMessage) error {
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
 	// Convert delivery.DeliveryMessage to types.Delivery
 	return s.stream.Send(&types.Delivery{
 		DeliveryId:   delivery.DeliveryID,

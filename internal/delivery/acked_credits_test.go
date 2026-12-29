@@ -35,6 +35,7 @@ func TestDispatcher_AckedCreditsComeBackBeforeTheCompletionIsRecorded(t *testing
 	if dispatched, blocked := d.RedriveGroup(sub.ConsumerGroup, events); dispatched != 2 || !blocked {
 		t.Fatalf("first window: dispatched=%d blocked=%v, want 2 and blocked", dispatched, blocked)
 	}
+	settle(t, d)
 	first := stream.lastMsg.DeliveryID
 	if got := credits(); got != 0 {
 		t.Fatalf("%d credits with a full window on its way, want 0", got)
@@ -53,6 +54,7 @@ func TestDispatcher_AckedCreditsComeBackBeforeTheCompletionIsRecorded(t *testing
 	if dispatched, blocked := d.RedriveGroup(sub.ConsumerGroup, events); dispatched != 2 || blocked {
 		t.Fatalf("second window: dispatched=%d blocked=%v, want 2 and not blocked", dispatched, blocked)
 	}
+	settle(t, d)
 	second := stream.lastMsg.DeliveryID
 	if second == first {
 		t.Fatal("no second delivery")

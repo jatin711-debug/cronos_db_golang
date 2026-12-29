@@ -70,7 +70,7 @@ The segment index `Sync()` every 100 entries was moved to the background flush l
 
 ### 5. CRC implementation unchanged
 
-A benchmark of `klauspost/crc32` versus the standard library showed no consistent win; Go's `hash/crc32` is already hardware-accelerated on amd64. The mmap growth policy (1 GiB pre-allocation, doubling on remap) was also left unchanged after verification.
+A benchmark of `klauspost/crc32` versus the standard library showed no consistent win; Go's `hash/crc32` is already hardware-accelerated on amd64. An unencrypted segment is preallocated to `--segment-size` and written through its mapping. When its last batch runs past that, the mapping grows by what the batch needs plus at most 4 MiB, and the file is cut to its size when the segment is closed; until 1.0 it doubled and stayed that long, so each closed 512 MiB segment took 1 GiB of disk.
 
 ### 6. Production hardening overhead is off the hot path
 

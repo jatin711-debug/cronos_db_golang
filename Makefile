@@ -66,7 +66,7 @@ STAGE_RUST_LIB_CMD = powershell -NoProfile -ExecutionPolicy Bypass -File scripts
 # picks up the SPA at compile time. internal/api/web_handler.go embeds
 # web/dist/* (the relative path from the Go file's package directory).
 STAGE_DASHBOARD_DIST_CMD = powershell -NoProfile -Command "if (Test-Path 'web/dashboard/dist') { if (Test-Path 'internal/api/web/dist') { Get-ChildItem 'internal/api/web/dist' -Exclude 'README.txt' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force }; New-Item -ItemType Directory -Force 'internal/api/web/dist' | Out-Null; Copy-Item -Recurse -Force 'web/dashboard/dist/*' 'internal/api/web/dist/' }"
-CLEAN_BUILD_CMD = powershell -NoProfile -Command "if (Test-Path '$(BUILD_DIR)') { Remove-Item -Recurse -Force '$(BUILD_DIR)' }; if (Test-Path 'internal/api/web/dist') { Get-ChildItem 'internal/api/web/dist' -Exclude 'README.txt' | Remove-Item -Recurse -Force }"
+CLEAN_BUILD_CMD = powershell -NoProfile -Command "if (Test-Path '$(BUILD_DIR)') { Remove-Item -Recurse -Force '$(BUILD_DIR)' }; if (Test-Path 'web/dashboard/dist') { Remove-Item -Recurse -Force 'web/dashboard/dist' }"
 CLEAN_DATA_CMD = powershell -NoProfile -Command "foreach ($$d in @('$(DATA_ROOT)/node1','$(DATA_ROOT)/node2','$(DATA_ROOT)/node3')) { if (Test-Path $$d) { Remove-Item -Recurse -Force $$d } }"
 
 # On Windows the cgo-linked cronos_dedup.dll must be on the DLL search path when
@@ -120,7 +120,7 @@ STAGE_RUST_LIB_CMD = mkdir -p "$(RUST_STAGE_DIR)" && mkdir -p "$(BUILD_DIR)" && 
 # picks up the SPA at compile time. internal/api/web_handler.go embeds
 # web/dist/* (the relative path from the Go file's package directory).
 STAGE_DASHBOARD_DIST_CMD = if [ -d web/dashboard/dist ]; then mkdir -p internal/api/web/dist && find internal/api/web/dist -mindepth 1 -not -name 'README.txt' -delete 2>/dev/null || true && cp -R web/dashboard/dist/. internal/api/web/dist/; fi
-CLEAN_BUILD_CMD = rm -rf "$(BUILD_DIR)" && find internal/api/web/dist -mindepth 1 -not -name 'README.txt' -delete 2>/dev/null || true
+CLEAN_BUILD_CMD = rm -rf "$(BUILD_DIR)" web/dashboard/dist
 CLEAN_DATA_CMD = rm -rf "$(DATA_ROOT)/node1" "$(DATA_ROOT)/node2" "$(DATA_ROOT)/node3"
 
 # Ensure the Rust shared library is discoverable by dynamic linker for run/test.
@@ -296,7 +296,7 @@ ci: verify-env
 	@$(MAKE) rust-dedup
 	@echo [ci] Step 2/4: build
 	@$(MAKE) ensure-build-dir
-	$(GO_RUNTIME_PREFIX) go build -o $(BUILD_DIR)/$(BINARY)$(EXE_EXT) ./cmd/api/main.go
+	$(GO_RUNTIME_PREFIX) go build -o $(BUILD_DIR)/$(BINARY)$(EXE_EXT) ./cmd/api
 	$(GO_RUNTIME_PREFIX) go build -tags clustertest -o $(BUILD_DIR)/cluster_loadtest$(EXE_EXT) cluster_loadtest.go
 	@echo [ci] Step 3/4: test
 	$(GO_RUNTIME_PREFIX) go test ./...
@@ -316,12 +316,12 @@ rust-dedup:
 # Build server binaries.
 build: dashboard rust-dedup ensure-build-dir
 	@$(STAGE_DASHBOARD_DIST_CMD)
-	$(GO_RUNTIME_PREFIX) go build -o $(BUILD_DIR)/$(BINARY)$(EXE_EXT) ./cmd/api/main.go
+	$(GO_RUNTIME_PREFIX) go build -o $(BUILD_DIR)/$(BINARY)$(EXE_EXT) ./cmd/api
 	$(GO_RUNTIME_PREFIX) go build -tags clustertest -o $(BUILD_DIR)/cluster_loadtest$(EXE_EXT) cluster_loadtest.go
 
 # Build only the cronos-api server binary (no dashboard, no loadtest).
 build-api: rust-dedup ensure-build-dir
-	$(GO_RUNTIME_PREFIX) go build -o $(BUILD_DIR)/$(BINARY)$(EXE_EXT) ./cmd/api/main.go
+	$(GO_RUNTIME_PREFIX) go build -o $(BUILD_DIR)/$(BINARY)$(EXE_EXT) ./cmd/api
 
 # Run all tests. Rust shared library is built/staged first.
 test: rust-dedup test-unit

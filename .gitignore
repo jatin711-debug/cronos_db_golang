@@ -4,6 +4,8 @@ target
 bin/
 build/
 *.dll
+*.so
+*.dylib
 *.dll.lib
 *.dll.exp
 .bench.*.txt

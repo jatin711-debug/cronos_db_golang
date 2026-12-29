@@ -4,7 +4,6 @@
 package replication
 
 import (
-	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -59,9 +58,13 @@ type Leader struct {
 	progressPage    func(types.ProgressCursor) ([]*types.ConsumerGroupProgress, types.ProgressCursor, bool, error)
 	// progressDelta returns what changed after a version, or ok=false when
 	// only the full copy will do. Nil sends the full copy every time.
-	progressDelta            func(since uint64) (groups []*types.ConsumerGroupProgress, version uint64, ok bool)
-	deadLetterVersion        func() uint64
-	deadLetterPage           func(types.DeadLetterCursor) ([]*types.DeadLetterRecord, types.DeadLetterCursor, bool, error)
+	progressDelta     func(since uint64) (groups []*types.ConsumerGroupProgress, version uint64, ok bool)
+	deadLetterVersion func() uint64
+	deadLetterPage    func(types.DeadLetterCursor) ([]*types.DeadLetterRecord, types.DeadLetterCursor, bool, error)
+	// groupDeletionVersion and deletedGroups say which consumer groups were
+	// deleted (see SetGroupDeletionSource). Guarded by mu.
+	groupDeletionVersion     func() uint64
+	deletedGroups            func() []*types.DeletedConsumerGroup
 	deadLetterCompactVersion uint64
 	// quorumObserver is told, on every maintenance tick, how far the log is
 	// replicated to a quorum. Nil when nothing needs to know.
@@ -155,6 +158,11 @@ type FollowerInfo struct {
 	deadLetterSent         uint64
 	deadLetterSentAt       time.Time
 	deadLetterCompactSent  uint64
+	// groupDeletionsSent is the version of the deleted consumer groups this
+	// follower was last told of, and groupDeletionsApplied whether it said that
+	// it removed them. Guarded by mu.
+	groupDeletionsSent    uint64
+	groupDeletionsApplied bool
 	// progressSentLogEnd is where this follower's log ended, as far as the
 	// leader knew, when that progress was sent. Guarded by mu.
 	progressSentLogEnd int64
@@ -344,6 +352,7 @@ func (l *Leader) connectFollower(id, address string) {
 	f.deadLetterActive = false
 	f.deadLetterSentAt = time.Time{}
 	f.deadLetterCompactSent = 0
+	f.groupDeletionsSent, f.groupDeletionsApplied = 0, false
 	f.mu.Unlock()
 
 	log.Printf("[LEADER] Connected to follower %s at %s (gRPC replication)", id, address)
@@ -369,6 +378,7 @@ func (l *Leader) RemoveFollower(id string) error {
 		return fmt.Errorf("follower %s not found", id)
 	}
 	delete(l.followers, id)
+	replicationLag.DeleteLabelValues(id, l.partitionLabel())
 	l.mu.Unlock()
 
 	follower.mu.Lock()
@@ -455,30 +465,6 @@ func (l *Leader) GetFollowerOffsets() map[string]int64 {
 		follower.mu.Unlock()
 	}
 	return offsets
-}
-
-// QueryPosition asks the replica at addr where its log for a partition ends.
-//
-// With fenceEpoch above zero the replica first stops accepting leaders of an
-// older epoch (see partition.PartitionManager.FenceLocalReplica).
-func QueryPosition(ctx context.Context, addr string, partitionID int32, fenceEpoch int64, tlsConfig *MTLSConfig) (*types.ReplicationPositionResponse, error) {
-	conn, err := dialReplica(addr, tlsConfig)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	return types.NewReplicationServiceClient(conn).Position(ctx, &types.ReplicationPositionRequest{PartitionId: partitionID, FenceEpoch: fenceEpoch})
-}
-
-// QueryLeaderReport asks the node at addr for the in-sync replicas and the
-// offsets of every partition it leads.
-func QueryLeaderReport(ctx context.Context, addr string, tlsConfig *MTLSConfig) (*types.ReplicationLeaderReportResponse, error) {
-	conn, err := dialReplica(addr, tlsConfig)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	return types.NewReplicationServiceClient(conn).LeaderReport(ctx, &types.ReplicationLeaderReportRequest{})
 }
 
 // dialReplica opens a connection to the replication service of the node at

@@ -45,10 +45,6 @@ func (m *MockConsumerManager) Subscribe(request *types.SubscribeRequest) (*consu
 	return nil, m.err
 }
 
-func (m *MockConsumerManager) Ack(request *types.AckRequest) error {
-	return m.err
-}
-
 func (m *MockConsumerManager) GetCommittedOffset(groupID string, partitionID int32) (int64, error) {
 	return 0, m.err
 }

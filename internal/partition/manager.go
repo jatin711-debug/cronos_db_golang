@@ -4,6 +4,7 @@
 package partition
 
 import (
+	"context"
 	"fmt"
 	"github.com/jatin711-debug/cronos_db_golang/internal/consumer"
 	"github.com/jatin711-debug/cronos_db_golang/internal/dedup"
@@ -55,9 +56,10 @@ type Partition struct {
 	// RF=1 / non-leader partitions (ReplLeader == nil) never acquire it, keeping
 	// the single-node fast path fully pipelined.
 	ReplicateMu sync.Mutex
-	// leader is true while this node leads the partition. Promotion and
-	// demotion change it with the manager lock held; a replication append and a
-	// position request read it without that lock, so it is atomic.
+	// leader is true while this node leads the partition. Promotion changes it
+	// while the partition is marked (see settling.go), demotion with the manager
+	// lock held; a replication append and a position request read it without
+	// either, so it is atomic.
 	leader atomic.Bool
 	// epoch is the highest leadership epoch this replica has accepted: the
 	// cluster-assigned term used for split-brain fencing. Replication appends,
@@ -79,23 +81,34 @@ type Partition struct {
 	CreatedTS time.Time
 	// UpdatedTS is when partition metadata (e.g. bounds) was last updated.
 	UpdatedTS time.Time
-	// deliveryQuit is closed to stop delivery, compaction, and snapshot loops.
+	// deliveryQuit is closed to stop the delivery and compaction loops.
 	deliveryQuit chan struct{}
 	started      bool
 	background   sync.WaitGroup
 	// deliveryQuitOnce ensures deliveryQuit is closed at most once.
 	deliveryQuitOnce sync.Once
 	// stopOnce makes stopPartition run once; stopErr is its result.
-	stopOnce   sync.Once
-	stopErr    error
-	stopping   bool // guarded by the manager lock, prevents new publishes and promotion
+	stopOnce sync.Once
+	stopErr  error
+	stopping bool // guarded by the manager lock, prevents new publishes and promotion
+	// copying ends when the partition is stopped, and with it a copy of the
+	// partition from its leader (SyncPartitionFromLeader). It is made for the
+	// first copy; both are guarded by the manager lock.
+	copying    context.Context
+	stopCopies context.CancelFunc
 	publishers sync.WaitGroup
 	// storesMu keeps the stores open during backup and retention. Readers use
 	// holdStores. closePartition takes it for writing before closing a store.
 	storesMu     sync.RWMutex
 	storesClosed bool
-	// replayErr holds the last WAL timer-replay error, if any.
+	// replayErr is an error that has failed the log as well. timersErr and
+	// dedupErr say how the last attempt to recover the timers and the message
+	// IDs from the log ended (see GetReplayError and recoverAgain).
 	replayErr atomic.Pointer[error]
+	timersErr atomic.Pointer[error]
+	dedupErr  atomic.Pointer[error]
+	// recovering says that recoverAgain is at work on this partition.
+	recovering atomic.Bool
 	// replicated is true for a partition of a cluster or with more than one
 	// replica. Its log is pruned from the start only, by its leader, and the
 	// other replicas follow (see retention.go). Immutable.
@@ -127,8 +140,11 @@ type Partition struct {
 	feed *changeFeed
 	// replQuorum is ReplLeader for readers that do not hold the manager lock.
 	replQuorum atomic.Pointer[replication.Leader]
-	// lifecycleMu gates eligibility through stream sends against durable mutations.
+	// lifecycleMu gates the look at an event before it is sent against durable
+	// mutations. It is not held while a stream is written to: replaySends and
+	// the dispatcher say which events are on their way.
 	lifecycleMu sync.RWMutex
+	replaySends replaySends
 	// lifecycleIdx is set once, when the partition opens in lifecycle mode or
 	// a follower switches to it (EnableReplicatedLifecycle), and never unset.
 	lifecycleIdx    atomic.Pointer[lifecycle.Index]
@@ -200,6 +216,13 @@ type PartitionManager struct {
 	// Both are guarded by mu.
 	pinned    map[int32]bool
 	releasing map[int32]bool
+	// closing is set once Close has begun. Guarded by mu.
+	closing bool
+	// settling marks partitions that are being opened, started or promoted
+	// (see settling.go). Guarded by mu. logWalks holds an entry for each of them
+	// that is reading its log.
+	settling map[int32]*settling
+	logWalks chan struct{}
 	// snapshotThreshold and snapshotRequest are set by SetSnapshotCatchUp.
 	// Guarded by mu.
 	snapshotThreshold int64
@@ -208,6 +231,9 @@ type PartitionManager struct {
 	// when there is none.
 	diskGuard       *DiskGuard
 	schedulerBudget *scheduler.MemoryBudget
+	// peers holds the connections over which other nodes are asked where
+	// their replicas stand.
+	peers *replication.Peers
 }
 
 // tenantAccountant is the minimal interface needed for delivery callbacks.
@@ -224,7 +250,10 @@ func NewPartitionManager(nodeID string, config *types.Config) *PartitionManager 
 	}
 	pm := &PartitionManager{
 		schedulerBudget: scheduler.NewMemoryBudget(budgetBytes),
+		peers:           replication.NewPeers(),
 		partitions:      make(map[int32]*Partition),
+		settling:        make(map[int32]*settling),
+		logWalks:        make(chan struct{}, maxLogWalks),
 		nodeID:          nodeID,
 		config:          config,
 		splitting:       make(map[int32]bool),
@@ -239,7 +268,7 @@ func NewPartitionManager(nodeID string, config *types.Config) *PartitionManager 
 // SetTenantAccountant configures the tenant accountant for delivery tracking.
 // It also applies the callback to all existing partition dispatchers.
 func (pm *PartitionManager) SetTenantAccountant(ta tenantAccountant) {
-	pm.mu.Lock()
+	pm.lockAllSettled()
 	defer pm.mu.Unlock()
 	pm.tenantAccountant = ta
 	for _, p := range pm.partitions {
@@ -425,7 +454,7 @@ func (pm *PartitionManager) IsSplitting(partitionID int32) bool {
 
 // SetPartitionBounds updates a partition's key range boundaries.
 func (pm *PartitionManager) SetPartitionBounds(partitionID int32, minKey, maxKey string) error {
-	pm.mu.Lock()
+	pm.lockSettled(partitionID)
 	defer pm.mu.Unlock()
 	p, exists := pm.partitions[partitionID]
 	if !exists {
@@ -439,7 +468,7 @@ func (pm *PartitionManager) SetPartitionBounds(partitionID int32, minKey, maxKey
 
 // GetPartitionBounds returns the boundaries for a partition.
 func (pm *PartitionManager) GetPartitionBounds(partitionID int32) (string, string, error) {
-	pm.mu.RLock()
+	pm.rLockSettled(partitionID)
 	defer pm.mu.RUnlock()
 	p, exists := pm.partitions[partitionID]
 	if !exists {

@@ -66,18 +66,18 @@ func TestLifecycleSnapshotDoesNotApplyStateFromAnInterruptedTransfer(t *testing.
 	if err := r.pm.SyncPartitionFromLeader(0, addr); err == nil {
 		t.Fatal("interrupted snapshot succeeded")
 	}
-	if !r.p.ConsumerGroup.IsCompleted("workers", 0, pending.Offset) || len(r.p.DLQ.GetByPartition(0)) != 0 || r.log()[0].MessageId != "old-0" {
+	if !r.p.ConsumerGroup.IsCompleted("workers", 0, pending.Offset) || len(r.p.DLQ.Get()) != 0 || r.log()[0].MessageId != "old-0" {
 		t.Fatal("partial transfer changed the live generation")
 	}
 	if err := r.pm.SyncPartitionFromLeader(0, addr); err != nil {
 		t.Fatal(err)
 	}
-	if !r.p.ConsumerGroup.IsCompleted("workers", 0, done.Offset) || r.p.ConsumerGroup.IsCompleted("workers", 0, pending.Offset) || len(r.p.DLQ.GetByPartition(0)) != 1 {
+	if !r.p.ConsumerGroup.IsCompleted("workers", 0, done.Offset) || r.p.ConsumerGroup.IsCompleted("workers", 0, pending.Offset) || len(r.p.DLQ.Get()) != 1 {
 		t.Fatal("installed generation mixed old completions or lost dead letters")
 	}
 	r.stop()
 	r = newNamedClusterReplica(t, dir, "replacement")
-	if !r.p.ConsumerGroup.IsCompleted("workers", 0, done.Offset) || r.p.ConsumerGroup.IsCompleted("workers", 0, pending.Offset) || len(r.p.DLQ.GetByPartition(0)) != 1 {
+	if !r.p.ConsumerGroup.IsCompleted("workers", 0, done.Offset) || r.p.ConsumerGroup.IsCompleted("workers", 0, pending.Offset) || len(r.p.DLQ.Get()) != 1 {
 		t.Fatal("snapshot state was not durable")
 	}
 }
@@ -99,7 +99,7 @@ func TestLifecycleSnapshotRecoversAfterWALPublicationBeforeStateImport(t *testin
 	}
 	r.stop()
 	r = newNamedClusterReplica(t, dir, "replacement")
-	if !r.p.ConsumerGroup.IsCompleted("workers", 0, done.Offset) || r.p.ConsumerGroup.IsCompleted("workers", 0, pending.Offset) || len(r.p.DLQ.GetByPartition(0)) != 1 {
+	if !r.p.ConsumerGroup.IsCompleted("workers", 0, done.Offset) || r.p.ConsumerGroup.IsCompleted("workers", 0, pending.Offset) || len(r.p.DLQ.Get()) != 1 {
 		t.Fatal("restart did not finish the published recovery generation")
 	}
 	if _, err := os.Stat(filepath.Join(r.p.DataDir, "segments", recoverystate.Filename)); !os.IsNotExist(err) {

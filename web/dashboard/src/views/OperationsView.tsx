@@ -78,13 +78,13 @@ function RetentionPanel({ partitions }: { partitions: number[] }) {
     if (retention.data?.success) {
       addToast({
         title: "Retention completed",
-        description: `Removed ${retention.data.events_removed} events.`,
+        description: `Deleted ${retention.data.segments_deleted} segments, ${retention.data.bytes_freed} bytes.`,
         variant: "success",
       });
     } else {
       addToast({
         title: "Retention completed with issues",
-        description: retention.data?.error || "No events removed.",
+        description: retention.data?.error || "No segments deleted.",
         variant: "error",
       });
     }

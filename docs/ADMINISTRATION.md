@@ -49,8 +49,8 @@ flag.
 ### Connecting to a node
 
 `--server` (default `localhost:9000`) names the node and port. The `admin`,
-`partition`, `consumer` and `debug` commands use the public client port
-(`--grpc-addr`, default `:9000`). `cluster voters` and `cluster remove-node`
+`partition`, `consumer`, `dead-letters` and `debug` commands use the public
+client port (`--grpc-addr`, default `:9000`). `cluster voters` and `cluster remove-node`
 use the internal cluster port (`--cluster-grpc-addr`, default `:7947`).
 Match the connection flags to how the server was started:
 
@@ -86,9 +86,10 @@ claim) may do. The file is a JSON object keyed by subject:
 ```
 
 - `"admin": true` allows every `admin` command, `cluster status`, the
-  dashboard, all consumer-group RPCs, and the compact, retention and split
-  RPCs of the partition service. It does not
-  allow publishing to or subscribing from any topic.
+  dashboard, all consumer-group RPCs, the `dead-letters` commands, and the
+  compact, retention and split RPCs of the partition service. It does not
+  allow publishing to or subscribing from any topic, but `dead-letters show`
+  gives the payloads of failed events of every topic.
 - `topics` allows `publish` and `subscribe` on each named topic; names must
   match exactly. A per-topic `"admin"` key is accepted, but no RPC checks it.
 - The read-only `partition list`, `partition info` and `partition wal`
@@ -139,7 +140,8 @@ cronos-admin --server=node1:7947 \
 `cluster voters` shows whether the node asked coordinates the cluster, its
 Raft term, and the Raft addresses of the nodes that count towards a majority.
 Use the same connection options with `cluster remove-node <node-id>` for a
-node that is permanently lost. A node that is still running is refused, and a
+node that is permanently lost, and before a node is started again with an
+empty disk under its old name. A node that is still running is refused, and a
 node cannot remove itself: ask another one. See
 [node replacement and removal](PRODUCTION_RELEASE.md#configuration-and-installation)
 before changing a production cluster's membership. A standalone node has no
@@ -218,7 +220,7 @@ certificate signed by the cluster's CA when the server runs with
 |---|---|---|---|
 | `admin topology` | Nodes, and each partition's leader, replicas, in-sync replicas and high watermark. Check placement and replica health | public | `admin` |
 | `admin partition-health <id>` | A partition's high watermark, segments, timers, ready events, cold-store entries and replay error on this node. Check one partition | public | `admin` |
-| `admin replication-lag [<id>]` | Leader high watermark and each follower's offset, lag and in-sync state. Check that followers keep up | public | `admin` |
+| `admin replication-lag [<id>]` | End of the leader's log and each follower's offset, lag and in-sync state. Check that followers keep up | public | `admin` |
 | `admin consumer-groups list` | Consumer groups on every partition of this node, with member count | public | `admin` |
 | `admin consumer-group-lag <group> <id>` | A group's committed offset, the partition's high watermark, and the lag between them. Check that consumers keep up | public | `admin` |
 | `admin schema-list` | Topics with a schema, their latest version and compatibility mode | public | `admin` |
@@ -228,13 +230,18 @@ certificate signed by the cluster's CA when the server runs with
 | `schema register` | Register (or `--dry-run` validate) a schema via the node HTTP admin API | HTTP admin | `admin` |
 | `admin tenant-usage [<tenant>]` | In-flight and storage usage of one tenant, or of all | public | `admin` |
 | `admin retention-run` | Applies age or size retention once. Free disk now, or apply a limit once, without changing `--retention-max-age-hours` or `--retention-max-size-gb` | public | `admin` |
-| `admin compaction-run [--partition-id <id>]` | Removes finished log segments without waiting for `--compaction-interval`; `0` or omitted means every partition on this node | public | `admin` |
+| `admin compaction-run [--partition-id <id>]` | Removes finished log segments without waiting for `--compaction-interval`, on one partition or, without the flag, on every partition of this node | public | `admin` |
 | `admin cluster-rebalance` | Changes nothing and fails with `Unimplemented`: manual rebalance is not supported, since leadership reconciles automatically after membership changes | public | `admin` |
 | `partition list` | Partitions with their topic and leader | public | valid token |
 | `partition info <id>` | A partition's leader, replicas, high watermark, last offset, segment count and disk usage, as JSON | public | valid token |
 | `partition wal <id>` | Last offset, segment file count and total size of this node's log for a partition | public | valid token |
 | `consumer list` | Consumer groups with their topic and partitions | public | `admin` |
 | `consumer lag <group>` | A group's topic, partitions and committed offset per partition | public | `admin` |
+| `consumer delete <group>` | Deletes a group and its progress on every partition of the cluster. Do this for a group that is not used any more: retention keeps the events it has not finished with | public | `admin` |
+| `dead-letters list -p <id>` | A partition's dead letters, oldest first: the deliveries that a group failed `--max-retries` times. Look here when a consumer reported events it could not process, or `cronos_dead_letters` rises | public | `admin` |
+| `dead-letters show -p <id> <dead-letter>` | One dead letter with its payload and metadata, as JSON; `--payload-only` writes just the payload | public | `admin` |
+| `dead-letters retry -p <id> [<dead-letter>...]` | Delivers dead letters to their groups again, once the consumer is fixed | public | `admin` |
+| `dead-letters delete -p <id> [<dead-letter>...]` | Deletes dead letters for good, on every replica | public | `admin` |
 | `debug publish <topic> <payload>` | Publishes one test event, due 5 seconds later, and prints its partition and offset. Check that a node accepts writes | public | `publish` on the topic |
 | `cluster voters` | Whether the node asked coordinates the cluster, its Raft term, and the Raft addresses of the voters | cluster | cluster certificate |
 | `cluster remove-node <node-id>` | Removes a stopped node that is gone for good from Raft and from every node's member list | cluster | cluster certificate |
@@ -245,8 +252,14 @@ certificate signed by the cluster's CA when the server runs with
 | `completion <shell>` | Prints a completion script for `bash`, `zsh`, `fish` or `powershell` | none | none |
 
 A command waits 5 seconds for an answer; `admin retention-run` and
-`admin compaction-run` wait 60, `cluster voters` 10 and `cluster remove-node`
-30.
+`admin compaction-run` wait 60, `cluster voters` 10, `cluster remove-node`,
+`consumer delete` and `dead-letters show` 30, `dead-letters list` 60, and
+`dead-letters retry` and `dead-letters delete` 300.
+
+A command that fails prints the reason to stderr and exits with status 1. That
+includes a request the node answers but does not carry out: retention or
+compaction of a partition it does not hold, or an event that `debug publish`
+could not publish.
 
 ### Arguments and results
 
@@ -254,7 +267,7 @@ A command waits 5 seconds for an answer; `admin retention-run` and
 |---|---|
 | `admin topology` | A partition whose leader does not answer within 2 seconds shows `isr=unknown`. A standalone node lists itself and no partitions |
 | `admin partition-health <id>` | Only partitions on this node; ID `0` is valid. `disk` always prints `0`; `partition info` shows disk usage |
-| `admin replication-lag [<id>]` | Omitted or `0`: every partition this node leads, with the follower lines merged and `hwm` summed. Only replicated partitions led here list followers; others print `hwm=0` |
+| `admin replication-lag [<id>]` | Omitted: every partition this node leads, with the follower lines merged and `hwm` summed. Only replicated partitions led here list followers; others print `hwm=0` |
 | `admin consumer-group-lag <group> <id>` | ID `0` is valid. `-1` means the partition is not on this node or the group has not committed there |
 | `admin schema-list`, `admin schema-get`, `schema register` | Schemas and compatibility modes are replicated across the cluster via the Raft metadata log (and mirrored under `<data-dir>/schemas` on every node). Register or change compatibility via `POST /api/admin/schemas` / `PUT /api/admin/schema/compatibility` (or `cronos-admin schema register`) on any node; followers forward to the Raft leader and wait for local apply before answering. Requires all Raft voters to support `schema-registry/1`; pre-existing node-local schemas are imported automatically after upgrade (conflicting local files are set aside as `*.conflict`). JSON Schemas enforce Draft-07 / Draft 2020-12 core keywords (`type`, `const`, `enum`, string/number/object/array constraints, combinators, local `$ref`); pre-v0.15.0 stored schemas that do not compile strictly fall back to `type`/`properties`/`required`/`items` with a startup warning (audit offline with `cronos-admin schema check-dir`) |
 | `admin tenant-usage [<tenant>]` | Omitted: the sum over all tenants, with `limits_configured=false`. A tenant is a JWT subject. Only subjects named in `--tenant-limits-file` have limits and usage counters; any other reports `limits_configured=false` and zero usage, as does every tenant on a node started without the file |
@@ -262,13 +275,18 @@ A command waits 5 seconds for an answer; `admin retention-run` and
 | `partition info <id>` | Fields that are zero are left out of the JSON. In a cluster, a partition this node does not hold shows only its topic, leader and replicas |
 | `partition wal <id>` | Only partitions on this node |
 | `consumer list`, `consumer lag` | Read the groups of partition 0 only; see [limitations](#limitations). `consumer lag` prints committed offsets, not lag; `-1` means nothing committed |
+| `consumer delete <group>` | Stop the group's consumers first; it is refused while one is connected. The node given with `--server` says which nodes lead the partitions, and the command asks each of them at its `--advertise-grpc-addr`. It prints the partitions, and fails if a node could not be reached or a replica has not confirmed within 5 seconds; repeat it then. A replica that has not heard of the deletion brings the group back if it is elected. A group created later under the same name starts afresh. Dead letters of the group are kept |
+| `dead-letters ...` | `-p`, `--partition-id` is required. The command asks the node that leads the partition, which the node given with `--server` names, at its `--advertise-grpc-addr`. A dead letter's ID is the same on every replica |
+| `dead-letters list` | `--group <group>` lists only that group's; `--limit` (100) is how many at most. `(retrying)` marks one that is being retried |
+| `dead-letters retry` | Give IDs, or `--all` with or without `--group <group>`. The command returns when they are queued. Connected consumers of the group get them one to a delivery as they have credits, each up to `--max-retries` times. A dead letter leaves the queue when it is acknowledged, and stays if it fails again. Without a consumer they wait for one; the command names such groups. What waits is forgotten, not lost, when the node stops or another one leads: retry it again then. A consumer that has just failed most of its deliveries gets nothing for 30 seconds, unless it subscribes again. At most 100,000 of a partition are retried at a time |
+| `dead-letters delete` | Give IDs, or `--all` with or without `--group <group>`. Those added while it runs are kept |
 | `debug publish <topic> <payload>` | Sends the payload as bytes with message ID `admin-<nanoseconds>`; the server picks the partition. `"admin": true` alone does not allow it |
 
 `admin retention-run` flags:
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--partition-id` | `0` | Partition to clean; `0` means every partition on this node |
+| `--partition-id` | every partition | Partition to clean, `0` included; leave the flag out for every partition on this node |
 | `--max-age-hours` | `0` | Remove segments older than this; `0` sets no age limit |
 | `--max-size-bytes` | `0` | Remove the oldest segments until the log fits; `0` sets no size limit. For every partition, this is a budget for the node's total log size |
 
@@ -280,7 +298,7 @@ and on a replicated partition only the leader removes segments.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--partition-id` | `0` | Partition to compact; `0` means every partition on this node |
+| `--partition-id` | every partition | Partition to compact, `0` included; leave the flag out for every partition on this node |
 
 It prints `segments_removed=N` with the number of removed segments. The
 RPC's `bytes_reclaimed` remains `0`; compare `partition wal <id>` before and
@@ -317,10 +335,6 @@ partition and ask its leader when ownership is spread across nodes.
 
 ### Limitations
 
-- `admin retention-run`, `admin compaction-run` and `admin replication-lag`
-  use `0` for every applicable partition. They cannot target only partition 0.
-  Use `PartitionService.Compact` or `PartitionService.RunRetention` below
-  when cleanup must be scoped to partition 0 alone.
 - `consumer list` and `consumer lag` read only partition 0's consumer groups.
   A group that subscribes only to other partitions is missing there, and
   `consumer lag` reports `consumer group not found`. Use
@@ -336,8 +350,8 @@ Use any gRPC client; the port serves gRPC reflection. The contracts are in
 | RPC | Use | Needs with auth |
 |---|---|---|
 | `PartitionService.GetSchedulerStatus` | Timers, ready events and timing-wheel settings of a partition | valid token |
-| `PartitionService.Compact` | Compaction of any partition, including 0, optionally only before `before_ts`; reports what it removed | `admin` |
-| `PartitionService.RunRetention` | Retention of one partition, including 0, also below `min_offset` | `admin` |
+| `PartitionService.Compact` | Compaction of one partition, optionally only before `before_ts`; also reports the bytes it freed | `admin` |
+| `PartitionService.RunRetention` | Retention of one partition, also below `min_offset` | `admin` |
 | `ConsumerGroupService.CreateConsumerGroup`, `RebalanceConsumerGroup` | Create a group; reassign a group's partitions to its members | `admin` |
 | `EventService.GetEventState`, `CancelEvent`, `RescheduleEvent` | Inspect, cancel or move one scheduled event; use the [Go SDK lifecycle methods](CLIENT_GUIDE.md#cancel-or-reschedule-an-event) or see the [lifecycle contract](RETENTION_AND_EVENT_LIFECYCLE.md) | `publish` on the topic |
 | `EventService.Replay` | Read a topic's events from an offset or a time | `subscribe` on the topic |

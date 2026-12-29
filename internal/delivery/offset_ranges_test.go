@@ -109,6 +109,7 @@ func TestDispatcher_HeldBackEventsFarApartStaySeparate(t *testing.T) {
 	if err := d.DispatchBatch(events); err != nil {
 		t.Fatal(err)
 	}
+	settle(t, d)
 	if got := stream.lastMsg.Event.GetOffset(); got != 99 {
 		t.Fatalf("delivered offset %d, want 99", got)
 	}

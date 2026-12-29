@@ -6,6 +6,7 @@
 package dedup
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -262,6 +263,7 @@ func (m *Manager) PutBatch(messageIDs []string, offsets, createdTS []int64) erro
 
 // IsDuplicateBatch checks multiple messages for duplicates in a single pass.
 // Returns a slice of booleans where true means the message is a duplicate.
+// When it fails, the messages are not claimed.
 func (m *Manager) IsDuplicateBatch(messageIDs []string, offsets []int64) ([]bool, error) {
 	// Try batch interface if the store supports it
 	if batchStore, ok := m.store.(BatchDedupStore); ok {
@@ -270,12 +272,19 @@ func (m *Manager) IsDuplicateBatch(messageIDs []string, offsets []int64) ([]bool
 
 	// Fallback to per-item check
 	results := make([]bool, len(messageIDs))
+	var claimed []string
 	for i, id := range messageIDs {
 		exists, err := m.store.CheckAndStore(id, offsets[i])
 		if err != nil {
+			if releaseErr := m.RollbackBatch(claimed); releaseErr != nil {
+				err = errors.Join(err, fmt.Errorf("release %d claims of the failed batch: %w", len(claimed), releaseErr))
+			}
 			return nil, err
 		}
 		results[i] = exists
+		if !exists {
+			claimed = append(claimed, id)
+		}
 	}
 	return results, nil
 }

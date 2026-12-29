@@ -46,7 +46,7 @@ func (p *Partition) EnableReplicatedTermStart() error { return p.enableTermStart
 
 // ensureTermStart appends once per local leadership term, before exposing that
 // term to publishers. Followers fsync this record too; catch-up sends it even
-// on an idle partition. The caller holds ReplicateMu and the manager lock.
+// on an idle partition. Only a promotion calls it.
 func (p *Partition) ensureTermStart(epoch int64) error {
 	if !p.TermStartEnabled() || p.ReplLeader == nil {
 		return nil

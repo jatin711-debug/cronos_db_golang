@@ -42,7 +42,7 @@ func (l *Leader) shipPagedConsumerProgress() {
 		feedOffset, feedKnown = feedSource()
 	}
 	for _, f := range followers {
-		if !l.shipDeadLetters(f) {
+		if !l.shipDeadLetters(f) || !l.shipGroupDeletions(f) {
 			continue
 		}
 		f.mu.Lock()
@@ -130,6 +130,9 @@ func (l *Leader) shipProgressRound(f *FollowerInfo, client types.ReplicationServ
 		groups, next, done, err := source(cursor)
 		if err == nil && !l.followerHasDeadLetters(f) {
 			err = fmt.Errorf("new dead letters await replication")
+		}
+		if err == nil && !l.followerHasGroupDeletions(f) {
+			err = fmt.Errorf("the deletion of a consumer group awaits replication")
 		}
 		// Where the follower's log ends as this page goes: it only grows, so
 		// the follower takes at least the completions below it.
@@ -238,6 +241,8 @@ func (l *Leader) shipProgressDelta(f *FollowerInfo, client types.ReplicationServ
 		mergeCarry(groups, carry)
 		if !l.followerHasDeadLetters(f) {
 			err = fmt.Errorf("new dead letters await replication")
+		} else if !l.followerHasGroupDeletions(f) {
+			err = fmt.Errorf("the deletion of a consumer group awaits replication")
 		}
 	}
 	if ok && err == nil {

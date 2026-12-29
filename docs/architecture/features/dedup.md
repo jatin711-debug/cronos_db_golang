@@ -34,14 +34,15 @@ Deduplication prevents duplicate message processing while keeping publish latenc
   rebuilds it from Pebble once its false-positive rate over checks of absent
   IDs exceeds 5%. Until the rebuild has read Pebble, every check goes to
   Pebble, and a claim made meanwhile adds its ID to the filter itself; claims
-  pause only while the filter is emptied and a snapshot is taken. Before 1.0
+  pause only while the filter is emptied and a snapshot is taken. The same
+  rebuild fills the filter at partition start. Before 1.0
   maintenance emptied the filter and left it empty, so a retry of an accepted
   ID was taken for new, and its rate was taken over "maybe" answers alone,
   which ordinary traffic puts near 100%. A filter that stays full after a
   rebuild needs a larger `--bloom-capacity`.
 - The Rust bloom filter is used only in cgo builds. Any build without cgo, on any system, uses the pure-Go bloom filter (`rust_bloom_nocgo.go` returns nil and callers fall back to `GoBloomFilter`); the release binaries are built this way. The Docker image is built with cgo and ships `libcronos_dedup.so`, so it uses the Rust filter.
-- Publish path **claims** IDs before WAL append and **`RollbackBatch`** on definite pre-append failure so retries are not spurious duplicates.
-- **Crash recovery:** on partition start, `recoverDedupFromWAL` re-seeds claims from the WAL tail, because the dedup Pebble store writes with `DisableWAL` + `NoSync` and can lose recent claims in a crash. Recovery walks the retained log in bounded byte pages from a validated `(offset, term, message ID)` checkpoint, skipping events older than the dedup TTL. The checkpoint is saved only after pending IDs and Pebble tables are flushed. Without a valid checkpoint every retained entry is examined; a recovery error blocks startup or promotion.
+- Publish path **claims** IDs before WAL append and **`RollbackBatch`** on definite pre-append failure so retries are not spurious duplicates. A check that itself fails, for one ID or partway through a batch, leaves no claim behind.
+- **Crash recovery:** on partition start, `recoverDedupFromWAL` re-seeds claims from the WAL tail, because the dedup Pebble store writes with `DisableWAL` + `NoSync` and can lose recent claims in a crash. Recovery walks the retained log in bounded byte pages from a validated `(offset, term, message ID)` checkpoint, skipping events older than the dedup TTL. The checkpoint is saved only after pending IDs and Pebble tables are flushed. Without a valid checkpoint, which includes one whose event retention has removed, every retained entry is examined; a recovery error blocks startup or promotion.
 - TTL pruning bounds store growth (default 7 days).
 - Deduplication concerns publish retries, not end-to-end processing exactly
   once. Internal term-start records never claim their empty message IDs.

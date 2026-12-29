@@ -5,7 +5,8 @@ import (
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 )
 
-// ValidateAck binds an ACK to a currently tracked delivery and its principal.
+// ValidateAck binds an ACK to a delivery that is on its way, or waits to be sent
+// again, and to its principal.
 // Returned records are copied as a slice so dispatch bookkeeping cannot reuse it.
 func (d *Dispatcher) ValidateAck(id, subject string, next int64, success bool) (string, string, []*types.Event, error) {
 	subID, err := parseSubIDFromDeliveryID(id)
@@ -16,6 +17,11 @@ func (d *Dispatcher) ValidateAck(id, subject string, next int64, success bool) (
 	shard.mu.RLock()
 	defer shard.mu.RUnlock()
 	active := shard.activeDeliveries[id]
+	if active == nil {
+		// It has timed out and waits to be sent again. The consumer has
+		// handled it all the same.
+		active = d.waitingRetry(id)
+	}
 	if active == nil || active.Subscription.Subject != subject {
 		return "", "", nil, fmt.Errorf("unknown delivery or invalid delivery owner")
 	}

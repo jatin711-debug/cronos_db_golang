@@ -17,8 +17,8 @@ import (
 
 // ReloadableConfig wraps a Config with RWMutex-protected access for hot reload.
 // Only specific fields can be updated without restart (credits, ack timeout,
-// retries, load shedding, circuit breaker threshold, tracing sample ratio,
-// stats interval). Critical fields (data-dir, partition-count, cluster seeds)
+// retries, load shedding, circuit breaker threshold, tracing sample ratio).
+// Critical fields (data-dir, partition-count, cluster seeds)
 // require a process restart.
 type ReloadableConfig struct {
 	mu     sync.RWMutex
@@ -49,12 +49,10 @@ func (rc *ReloadableConfig) Reload() bool {
 		}
 	}
 	if v := os.Getenv("CRONOS_ACK_TIMEOUT"); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil {
-			newTimeout := time.Duration(parsed) * time.Second
-			if newTimeout != rc.config.DefaultAckTimeout {
-				rc.config.DefaultAckTimeout = newTimeout
-				changed = true
-			}
+		// The form --ack-timeout takes at the start.
+		if newTimeout, err := time.ParseDuration(v); err == nil && newTimeout > 0 && newTimeout != rc.config.DefaultAckTimeout {
+			rc.config.DefaultAckTimeout = newTimeout
+			changed = true
 		}
 	}
 	if v := os.Getenv("CRONOS_MAX_RETRIES"); v != "" {
@@ -81,16 +79,6 @@ func (rc *ReloadableConfig) Reload() bool {
 			changed = true
 		}
 	}
-	if v := os.Getenv("CRONOS_STATS_PRINT_INTERVAL_MS"); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil {
-			newInterval := time.Duration(parsed) * time.Millisecond
-			if newInterval != rc.config.StatsPrintInterval {
-				rc.config.StatsPrintInterval = newInterval
-				changed = true
-			}
-		}
-	}
-
 	if changed {
 		slog.Info("Config reloaded from environment", "changed_fields", diffConfig(&old, rc.config))
 	}

@@ -25,6 +25,7 @@ func TestDispatcher_BatchIsSentInOffsetOrder(t *testing.T) {
 	if err := d.DispatchBatch(events); err != nil {
 		t.Fatal(err)
 	}
+	settle(t, d)
 	var msg *DeliveryMessage
 	for deadline := time.Now().Add(2 * time.Second); msg == nil && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 		stream.sendMu.Lock()

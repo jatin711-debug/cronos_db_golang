@@ -304,7 +304,7 @@ Cold Tier (PebbleDB): Events beyond 60 minutes
 
 ```
 Hydrator loop (adaptive interval 5s-5min):
-  Scan cold store for events with schedule_ts < now + hot_window
+  Scan cold store for events with schedule_ts < now + hot_window + interval
   Read full event from WAL using offset
   Add to timing wheel
   Remove from cold store
@@ -500,7 +500,7 @@ DLQ: Append-only binary segments in their own format (magic "CRNDLQ1", 64 MB per
 ```
 
 **Why binary segments?**
-- No base64 or JSON overhead (the saving has not been measured)
+- An append writes one record, not the whole file (the entry in a record is still JSON, with the event's payload in base64)
 - CRC32 integrity
 - Easy to rotate and archive
 

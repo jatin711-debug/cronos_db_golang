@@ -5,14 +5,23 @@ either unused space or erased data. Record checksums alone cannot distinguish
 the two if all records beyond that point are gone. A sparse index is also not
 an authoritative boundary: it can be absent, incomplete or stale.
 
+A segment's file is cut to its size when the segment is closed. That saves the
+space and is no evidence either: versions before 1.0 left the unused space in
+place, and a crash can come before the cut. When a log is opened, a closed
+segment that still has such space is cut only if the next segment records its
+end, as described below.
+
 ## Boundary evidence
 
 For a newly rotated segment, the header of its successor records the closed
 segment's first and last offsets and logical byte end. The successor header's
 existing CRC covers these fields. The predecessor is flushed and synced before
-the successor header is created and synced; its directory entry is synced on
-platforms that support directory fsync. A failure while publishing the header
-fences the WAL if publication is uncertain. Version 2 uses the same header
+the successor is created. The successor is written as `<offset>.log.tmp`, with
+its header and preallocated space, synced, and only then renamed to
+`<offset>.log`; the directory is synced on platforms that support directory
+fsync. A failure before the rename leaves the log as it was, and the next
+append tries again. A failure after it fences the WAL, because publication is
+uncertain. Version 2 uses the same header
 size and places the boundary in bytes previously reserved by version 1.
 The layout is `BND1` at bytes 32–35, followed by three big-endian 64-bit
 values at bytes 36–59: predecessor first offset, last offset, and logical byte
@@ -41,12 +50,25 @@ retention. Production full backups use coordinated checkpoint cuts.
 
 ## Interrupted operations
 
-A successor's original boundary stays in place until that successor is deleted
-during follower truncation. A crash after its predecessor was shortened but
-before the successor was deleted may therefore cause startup to fail closed;
-rebuild that replica from its leader. Repair writes and syncs the discarded
+Follower truncation deletes the segments that go from the newest to the
+oldest, syncs the directory, and only then shortens the segment the cut lies
+in. A crash on the way leaves a log that ends later than was asked, without a
+hole, and its leader cuts it again. Before 1.0 the order was the other way
+around: a crash could leave a shortened segment before a successor that records
+its old boundary, which fails startup, or a log that opened with entries missing
+from its middle. Rebuild a replica left like that from its leader. Repair writes and syncs the discarded
 tail before updating the successor's header. A torn header update fails the
 header CRC and requires recovery from a healthy replica or backup.
+
+A `.log.tmp` file is what a crash during the creation of a segment leaves.
+Opening the log removes it. Versions before 1.0 gave the file its final name
+before its header was on disk, and such a crash could leave a last segment that
+is empty or all zeros; startup and `check-log` then failed on its header. It is
+now taken for a segment that was never finished if the whole file is empty or
+zero, no index entry points into it, and the segment before it is intact and
+ends at the offset before the one in the file's name. Startup removes it with a
+warning; `check-log` reports it as an interrupted write. A last segment without
+a header that lacks any of these still fails closed.
 
 ## Clean-start requirement and limits
 
@@ -58,8 +80,10 @@ mixed-version clusters are unsupported. Keep existing directories separately if
 their data might be needed. Do not restore a version-1 backup into a version-2
 cluster.
 
-The currently active segment has no closed boundary; a zeroed active tail can
-still resemble an interrupted write. Removing a successor (including by
+The currently active segment has no closed boundary; a zeroed active tail, or a
+zeroed sector anywhere in the active segment without a known valid indexed record
+after it, can still resemble an interrupted write, and an active segment zeroed as a whole,
+its header included, one that was being created. Removing a successor (including by
 retention) also removes the evidence it contains, and deletion of whole files,
 simultaneous loss of data and its evidence, maliciously recomputed checksums,
 and continuous detection while a node is running are outside this mechanism.

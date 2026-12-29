@@ -157,7 +157,7 @@ func (c *Client) lifecycleCall(ctx context.Context, op string, ref EventReferenc
 			case <-time.After(time.Duration(round) * 100 * time.Millisecond):
 			}
 		}
-		route, err := c.RouteForPartition(ref.PartitionID)
+		route, err := c.RouteForPartitionContext(ctx, ref.PartitionID)
 		if err != nil {
 			lastErr = err
 			continue
@@ -196,7 +196,7 @@ func (c *Client) lifecycleCall(ctx context.Context, op string, ref EventReferenc
 }
 
 func (c *Client) lifecycleCallAt(ctx context.Context, op, addr string, call func(context.Context, types.EventServiceClient) (*types.EventStateResponse, error)) (*types.EventStateResponse, error) {
-	cl, err := c.eventClientForAddress(addr)
+	cl, err := c.eventClientForAddress(ctx, addr)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}

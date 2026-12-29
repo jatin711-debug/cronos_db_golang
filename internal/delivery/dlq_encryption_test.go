@@ -47,7 +47,7 @@ func TestDeadLetterQueue_EncryptsEntriesAtRest(t *testing.T) {
 		return &types.Event{MessageId: id, Topic: "payments", Payload: []byte(secret), Offset: 7}
 	}
 
-	dlq, err := NewEncryptedDeadLetterQueue(dir, 0, dlqCipher(t, 1))
+	dlq, err := NewEncryptedDeadLetterQueue(dir, dlqCipher(t, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestDeadLetterQueue_EncryptsEntriesAtRest(t *testing.T) {
 	}
 
 	// The same key reads everything back, removals included.
-	reopened, err := NewEncryptedDeadLetterQueue(dir, 0, dlqCipher(t, 1))
+	reopened, err := NewEncryptedDeadLetterQueue(dir, dlqCipher(t, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,10 +83,10 @@ func TestDeadLetterQueue_EncryptsEntriesAtRest(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := NewEncryptedDeadLetterQueue(dir, 0, dlqCipher(t, 2)); err == nil || !strings.Contains(err.Error(), "key") {
+	if _, err := NewEncryptedDeadLetterQueue(dir, dlqCipher(t, 2)); err == nil || !strings.Contains(err.Error(), "key") {
 		t.Fatalf("the queue opened with the wrong key: %v", err)
 	}
-	if _, err := NewDeadLetterQueue(dir, 0); err == nil || !strings.Contains(err.Error(), "key") {
+	if _, err := NewDeadLetterQueue(dir); err == nil || !strings.Contains(err.Error(), "key") {
 		t.Fatalf("the queue opened without a key although its entries are encrypted: %v", err)
 	}
 }
@@ -94,7 +94,7 @@ func TestDeadLetterQueue_EncryptsEntriesAtRest(t *testing.T) {
 // Entries written before encryption was switched on are still read once it is.
 func TestDeadLetterQueue_ReadsEntriesWrittenBeforeEncryption(t *testing.T) {
 	dir := t.TempDir()
-	plain, err := NewDeadLetterQueue(dir, 0)
+	plain, err := NewDeadLetterQueue(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestDeadLetterQueue_ReadsEntriesWrittenBeforeEncryption(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	encrypted, err := NewEncryptedDeadLetterQueue(dir, 0, dlqCipher(t, 1))
+	encrypted, err := NewEncryptedDeadLetterQueue(dir, dlqCipher(t, 1))
 	if err != nil {
 		t.Fatalf("open with encryption switched on: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestDeadLetterQueue_ReadsEntriesWrittenBeforeEncryption(t *testing.T) {
 // are kept and the file is not rewritten.
 func TestDeadLetterQueue_ReportsDamageAndKeepsTheRest(t *testing.T) {
 	dir := t.TempDir()
-	dlq, err := NewDeadLetterQueue(dir, 0)
+	dlq, err := NewDeadLetterQueue(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestDeadLetterQueue_ReportsDamageAndKeepsTheRest(t *testing.T) {
 		t.Fatal("setup: the second record was not found on disk")
 	}
 
-	reopened, err := NewDeadLetterQueue(dir, 0)
+	reopened, err := NewDeadLetterQueue(dir)
 	if err != nil {
 		t.Fatalf("a queue with one damaged record did not open: %v", err)
 	}

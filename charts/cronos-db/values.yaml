@@ -186,6 +186,9 @@ alerts:
   # for 10 minutes, before --max-disk-usage (0.95) makes the node refuse
   # publishes.
   diskUsedWarnRatio: 0.85
+  # Warn when a follower stays more than this many events behind the leader of
+  # a partition for 5 minutes. A follower that is down counts too.
+  replicationLagEvents: 10000
   # Warn when an event scheduled in the future keeps this many bytes of closed
   # log segments on a node for 30 minutes: the log is removed from its start
   # only, so everything written after that event waits for it to be delivered.

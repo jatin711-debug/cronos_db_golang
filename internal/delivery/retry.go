@@ -1,7 +1,6 @@
 package delivery
 
 import (
-	"errors"
 	"github.com/jatin711-debug/cronos_db_golang/internal/metrics"
 	"log"
 	"time"
@@ -12,6 +11,8 @@ func (d *Dispatcher) timeoutLoop() {
 
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	stallCheck := min(time.Second, d.config.sendTimeout()/4)
+	nextStallCheck := time.Now().Add(stallCheck)
 
 	for {
 		select {
@@ -19,6 +20,11 @@ func (d *Dispatcher) timeoutLoop() {
 			now := time.Now()
 			d.scanExpiredDeliveries(now)
 			d.processRetries(now)
+			d.redeliverDeadLetters()
+			if !now.Before(nextStallCheck) {
+				d.endStalled()
+				nextStallCheck = now.Add(stallCheck)
+			}
 		case <-d.quit:
 			return
 		}
@@ -43,6 +49,14 @@ func (d *Dispatcher) scanExpiredDeliveries(now time.Time) {
 				// ack normally prevents this, but stay defensive.)
 				continue
 			}
+			out := active.Subscription.out
+			if deadline := out.deadline(active, d.config.DefaultAckTimeout); deadline.After(now) {
+				// The consumer has got through some of what is before it.
+				active.AckDeadline = deadline
+				shard.expiry.add(deliveryID, deadline.UnixNano())
+				continue
+			}
+			out.noteTimedOut(active)
 			delete(shard.activeDeliveries, deliveryID)
 			if err := d.decInFlight(1); err != nil {
 				log.Printf("[DISPATCHER] in-flight underflow: %v", err)
@@ -95,6 +109,36 @@ func (d *Dispatcher) pushRetryIfSubscribed(active *ActiveDelivery, backoff time.
 	return true
 }
 
+// waitingRetry returns the delivery with that ID if it has timed out, or was
+// refused, and waits to be sent again.
+func (d *Dispatcher) waitingRetry(deliveryID string) *ActiveDelivery {
+	d.retryMu.Lock()
+	defer d.retryMu.Unlock()
+	return d.retryHeap.Find(deliveryID)
+}
+
+// takeRetry is waitingRetry for a delivery that is not to be sent again.
+func (d *Dispatcher) takeRetry(deliveryID string) *ActiveDelivery {
+	d.retryMu.Lock()
+	defer d.retryMu.Unlock()
+	return d.retryHeap.Take(deliveryID)
+}
+
+// handled reports whether the group has finished the events of a delivery whose
+// last attempt has ended: its ack is recorded before HandleAck is called, and
+// the attempt can end in between.
+func (d *Dispatcher) handled(active *ActiveDelivery) bool {
+	if d.IsCompleted == nil || active.Subscription == nil || active.Delivery.redelivered() {
+		return false // a dead letter is complete for its group from the start
+	}
+	for _, event := range deliveryEvents(active.Delivery) {
+		if !d.IsCompleted(active.Subscription.ConsumerGroup, event.GetOffset()) {
+			return false
+		}
+	}
+	return true
+}
+
 // processRetries dispatches any retry entries whose backoff has elapsed.
 func (d *Dispatcher) processRetries(now time.Time) {
 	d.retryMu.Lock()
@@ -114,6 +158,10 @@ func (d *Dispatcher) processRetries(now time.Time) {
 			d.giveBack(active)
 			continue
 		}
+		if d.handled(active) {
+			d.finish(active)
+			continue
+		}
 
 		// Check circuit breaker before retrying
 		if active.Subscription.circuitBreaker != nil && !active.Subscription.circuitBreaker.CanTry() {
@@ -124,85 +172,40 @@ func (d *Dispatcher) processRetries(now time.Time) {
 			continue
 		}
 
-		// Attempt redelivery without sleep
-		retryDelivery := deliveryMessagePool.Get().(*DeliveryMessage)
-		retryDelivery.Event = active.Delivery.Event
-		retryDelivery.DeliveryID = active.Delivery.DeliveryID
-		retryDelivery.Attempt = active.Attempt + 1
-		retryDelivery.AckTimeout = active.Delivery.AckTimeout
-		retryDelivery.Batch = active.Delivery.Batch
-
+		if !active.Subscription.out.reserve(active.size) {
+			// Its stream is behind already. This is no attempt.
+			if !d.pushRetryIfSubscribed(active, time.Second) {
+				d.giveBack(active)
+			}
+			continue
+		}
 		if !d.tryReserveInFlight(1) {
 			// Re-queue with short backoff to try later
-			putDeliveryMessage(retryDelivery)
+			active.Subscription.out.release(active.size)
 			if !d.pushRetryIfSubscribed(active, time.Second) {
 				d.giveBack(active)
 			}
 			continue
 		}
 
-		// Track before writing to the stream so an immediate ACK from a fast
+		// Track before queueing the send so an immediate ACK from a fast
 		// consumer always finds the delivery registered, and preserve the
 		// existing CreditsConsumed so ReleaseAckedCredits is not double-counted.
-		if !d.trackDeliveryIfSubscribed(retryDelivery, active.Subscription, active.CreditsConsumed) {
+		retried := d.trackDeliveryIfSubscribed(&DeliveryMessage{
+			Event:      active.Delivery.Event,
+			DeliveryID: active.Delivery.DeliveryID,
+			Attempt:    active.Attempt + 1,
+			AckTimeout: active.Delivery.AckTimeout,
+			Batch:      active.Delivery.Batch,
+			deadLetter: active.Delivery.deadLetter,
+		}, active.Subscription, active.CreditsConsumed, active.size)
+		if retried == nil {
 			if err := d.decInFlight(1); err != nil {
 				log.Printf("[DISPATCHER] in-flight underflow: %v", err)
 			}
-			putDeliveryMessage(retryDelivery)
 			d.giveBack(active)
 			continue
 		}
-
-		if err := d.sendRetry(active.Subscription, retryDelivery); err != nil {
-			shard := d.getShard(active.Subscription.ID)
-			shard.mu.Lock()
-			trackedActive, tracked := shard.activeDeliveries[retryDelivery.DeliveryID]
-			if tracked {
-				delete(shard.activeDeliveries, retryDelivery.DeliveryID)
-				shard.expiry.remove(retryDelivery.DeliveryID)
-			}
-			shard.mu.Unlock()
-			if !tracked {
-				continue
-			}
-			if err := d.decInFlight(1); err != nil {
-				log.Printf("[DISPATCHER] in-flight underflow: %v", err)
-			}
-			if active.Subscription.circuitBreaker != nil && !errors.Is(err, errEventIneligible) {
-				active.Subscription.circuitBreaker.RecordFailure(
-					d.config.CircuitBreakerFailureThreshold,
-					d.config.CircuitBreakerMinAttempts,
-					d.config.CircuitBreakerOpenDurationMs,
-				)
-			}
-			// The stream failed, not the event: another subscriber of the
-			// group takes it, or this one when it returns. Call giveBack before
-			// returning retryDelivery to the pool (which zeroes its fields).
-			d.giveBack(trackedActive)
-			putDeliveryMessage(retryDelivery)
-			continue
-		}
-
-		if active.Subscription.circuitBreaker != nil {
-			active.Subscription.circuitBreaker.RecordSuccess()
-		}
-		countDelivered(retryDelivery, true)
+		d.queueSend(retried)
 	}
-}
-
-var errEventIneligible = errors.New("event is no longer eligible for delivery")
-
-func (d *Dispatcher) sendRetry(sub *Subscription, message *DeliveryMessage) error {
-	if d.LockEvents != nil {
-		unlock := d.LockEvents()
-		defer unlock()
-	}
-	if d.EventEligible != nil {
-		for _, event := range deliveryEvents(message) {
-			if !d.EventEligible(event) {
-				return errEventIneligible
-			}
-		}
-	}
-	return sub.Stream.Send(message)
 }

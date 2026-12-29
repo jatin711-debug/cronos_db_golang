@@ -50,12 +50,7 @@ import (
 func (pm *PartitionManager) Backup(dest string) error {
 	// The manager lock is not held while files are copied: a writer waiting
 	// for it would block every publish behind the backup.
-	pm.mu.RLock()
-	partitions := make([]*Partition, 0, len(pm.partitions))
-	for _, p := range pm.partitions {
-		partitions = append(partitions, p)
-	}
-	pm.mu.RUnlock()
+	partitions := pm.settledPartitions()
 	sort.Slice(partitions, func(i, j int) bool { return partitions[i].ID < partitions[j].ID })
 	// A partition can be released, or stopped for shutdown, while this runs, and
 	// closing a store that is being copied panics. Hold the stores of each
@@ -146,9 +141,31 @@ func (pm *PartitionManager) Backup(dest string) error {
 	}
 	unlock()
 	locked = false
+	// A log that is cut keeps every file until the cut is let go, and
+	// retention waits for that, on a leader with the lock held that publishes
+	// take. So the files of every log are linked before the first is copied:
+	// the last partition's used to wait for the copies of all the others.
+	links := make([]linkedLog, len(cuts))
+	defer func() {
+		for _, linked := range links {
+			linked.remove()
+		}
+	}()
+	for i, p := range partitions {
+		links[i] = p.linkCut(cuts[i])
+	}
+	if backupCopying != nil {
+		backupCopying()
+	}
 	for i, cut := range cuts {
 		entry := &manifest.Partitions[i]
-		if _, entry.LastOffset, err = cut.CopyTo(dirs[i]); err == nil {
+		if linked := links[i]; linked.files != nil {
+			entry.LastOffset, err = cut.LastOffset(), storage.CopyLinked(linked.files, dirs[i])
+			linked.remove()
+		} else {
+			_, entry.LastOffset, err = cut.CopyTo(dirs[i])
+		}
+		if err == nil {
 			entry.Files, err = storage.ListBackupFiles(dirs[i])
 		}
 		if err != nil {
@@ -167,6 +184,39 @@ func (pm *PartitionManager) Backup(dest string) error {
 		return err
 	}
 	return storage.SyncDirectory(filepath.Join(dest, "partitions"))
+}
+
+// backupCopying, if set, is called once the logs are cut and before they are
+// copied. Tests set it.
+var backupCopying func()
+
+// linkedLog is a cut log whose files are linked, with the cut let go. It has no
+// files when they could not be: the cut is held then, until it is copied.
+type linkedLog struct {
+	dir   string
+	files []storage.CheckpointFile
+}
+
+func (l linkedLog) remove() {
+	if l.dir != "" {
+		_ = os.RemoveAll(l.dir)
+	}
+}
+
+func (p *Partition) linkCut(cut *storage.CheckpointCut) linkedLog {
+	parent := filepath.Join(p.DataDir, storage.ServedSnapshotDir)
+	if err := os.MkdirAll(parent, 0700); err != nil {
+		return linkedLog{}
+	}
+	dir, err := os.MkdirTemp(parent, "backup-")
+	if err != nil {
+		return linkedLog{}
+	}
+	linked := linkedLog{dir: dir}
+	if linked.files, _, err = cut.Link(dir); err != nil {
+		log.Printf("[BACKUP] Partition %d: its files cannot be linked; retention waits until they are copied: %v", p.ID, err)
+	}
+	return linked
 }
 
 // backupStores captures everything of this partition except its log into dir,

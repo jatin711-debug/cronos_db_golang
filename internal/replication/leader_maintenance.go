@@ -3,11 +3,15 @@ package replication
 import (
 	"context"
 	"fmt"
-	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
-	"github.com/jatin711-debug/cronos_db_golang/pkg/utils"
 	"log"
+	"strconv"
 	"sync/atomic"
 	"time"
+
+	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
+	"github.com/jatin711-debug/cronos_db_golang/pkg/utils"
+
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // Start begins the leader maintenance loop (reconnecting dead follower clients).
@@ -38,9 +42,15 @@ func (l *Leader) runProgress(send func()) {
 func (l *Leader) maintenanceLoop() {
 	ticker := time.NewTicker(l.flushInterval)
 	defer ticker.Stop()
+	defer replicationLag.DeletePartialMatch(prometheus.Labels{"partition": l.partitionLabel()})
+	var lagReported time.Time
 	for {
 		select {
 		case <-ticker.C:
+			if time.Since(lagReported) >= lagReportInterval {
+				lagReported = time.Now()
+				l.reportLag()
+			}
 			l.reconnectDeadFollowers()
 			l.probeNewFollowers()
 			l.catchUpIdleFollowers()
@@ -51,6 +61,40 @@ func (l *Leader) maintenanceLoop() {
 			return
 		}
 	}
+}
+
+// lagReportInterval is how often a leader reports how far its followers are
+// behind.
+const lagReportInterval = time.Second
+
+// reportLag sets the replication lag of every follower. It is not taken from
+// the followers' answers: one that has stopped answering is the one whose lag
+// grows, and it used to go on being reported as it was at the last answer.
+func (l *Leader) reportLag() {
+	if l.wal == nil {
+		return
+	}
+	end := l.LogEnd()
+	partition := l.partitionLabel()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	for id, f := range l.followers {
+		f.mu.Lock()
+		held := f.HighWatermark
+		f.mu.Unlock()
+		replicationLag.WithLabelValues(id, partition).Set(float64(max(end-held, 0)))
+	}
+}
+
+func (l *Leader) partitionLabel() string { return strconv.Itoa(int(l.partitionID)) }
+
+// LogEnd returns the offset of the last entry of the leader's own log, or -1
+// when it holds none.
+func (l *Leader) LogEnd() int64 {
+	if l.wal == nil {
+		return -1
+	}
+	return l.wal.GetLastOffset()
 }
 
 // reconnectDeadFollowers re-establishes gRPC clients for followers whose client

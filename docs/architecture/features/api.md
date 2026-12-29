@@ -55,7 +55,7 @@ The API layer is the system entrypoint for all client and internal RPC traffic. 
 | | `Compact`, `RunRetention` | Prune the WAL of one local partition; admin. |
 | | `SplitPartition` | Split a partition at an offset; admin, and **experimental**: `Unimplemented` unless `--dev --experimental-features`. See [partition.md](partition.md). |
 | `ConsumerGroupService` | `CreateConsumerGroup`, `GetConsumerGroup`, `ListConsumerGroups`, `RebalanceConsumerGroup` | Group metadata of this node; admin. See [consumer.md](consumer.md). |
-| `AdminService` | `GetClusterTopology`, `GetPartitionHealth`, `GetReplicationLag`, `ListConsumerGroups`, `GetConsumerGroupLag`, `RunRetention`, `RunCompaction`, `ListSchemas`, `GetSchema`, `GetTenantUsage` | Operator views and actions behind the dashboard; every one is admin. See [dashboard.md](dashboard.md). |
+| `AdminService` | `GetClusterTopology`, `GetPartitionHealth`, `GetReplicationLag`, `ListConsumerGroups`, `GetConsumerGroupLag`, `RunRetention`, `RunCompaction`, `ListSchemas`, `GetSchema`, `GetTenantUsage`, `DeleteConsumerGroup`, `ListDeadLetters`, `GetDeadLetter`, `RetryDeadLetters`, `DeleteDeadLetters` | Operator views and actions behind the dashboard; every one is admin. See [dashboard.md](dashboard.md). |
 | | `TriggerRebalance` | `Unimplemented`; admin check first. |
 | `TransactionService` | `BeginTransaction`, `PrepareTransaction`, `CommitTransaction`, `AbortTransaction` | **Experimental**; public listener, `--dev --experimental-features` only. See [tx.md](tx.md). |
 | `ReplicationService` | `Append`, `AppendLifecycle`, `AppendTermStart`, `Sync`, `Snapshot`, `Position`, `LeaderReport`, `SyncConsumerProgress` | Internal listener; no JWT, mTLS with `--replication-tls-enabled`. See [replication.md](replication.md). |

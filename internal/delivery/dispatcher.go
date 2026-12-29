@@ -124,7 +124,9 @@ type Dispatcher struct {
 	// the replicas the partition requires, so they can still be removed from
 	// the log; they are held back until it has moved past them.
 	DeliverableThrough func() int64
-	// Optional lifecycle gate. LockEvents covers filtering through stream.Send.
+	// Optional lifecycle gate. LockEvents is held while events are looked at
+	// (EventEligible), when they are dispatched and again when their send
+	// begins, and never while a stream is written to (see startSend).
 	LockEvents    func() func()
 	EventEligible func(*types.Event) bool
 	PublicEvent   func(*types.Event) *types.Event
@@ -138,8 +140,16 @@ type Dispatcher struct {
 	pendingMu sync.Mutex
 	pending   map[string]map[int64]struct{}
 
+	redeliver redeliveries
+
 	redriveMu      sync.RWMutex
 	redriveCursors map[*RedriveCursor]struct{}
+
+	// hooks is held for reading by dispatches and senders while they use the
+	// functions above, which reach into the partition's stores. Close takes it
+	// once, so that nobody does afterwards. It is taken before every other
+	// lock.
+	hooks sync.RWMutex
 }
 
 // DispatcherShard holds a subset of subscriptions and their in-flight deliveries.
@@ -149,7 +159,7 @@ type DispatcherShard struct {
 	activeDeliveries map[string]*ActiveDelivery
 	// expiry indexes activeDeliveries by ack deadline so the timeout loop pops
 	// only the entries that are actually due instead of scanning every active
-	// delivery. Guarded by mu, in lockstep with activeDeliveries.
+	// delivery. A delivery joins it when its stream has taken it. Guarded by mu.
 	expiry *deliveryExpiry
 }
 
@@ -177,6 +187,8 @@ type Subscription struct {
 
 	// circuitBreaker protects against repeatedly sending to failed consumers.
 	circuitBreaker *CircuitBreaker
+	// out sends the subscription's deliveries; set when it is registered.
+	out *sender
 }
 
 // Stream is the bidirectional transport used to deliver events and receive acks/credits.
@@ -198,10 +210,14 @@ type DeliveryMessage struct {
 	DeliveryID string
 	// Attempt is the 1-based delivery attempt number.
 	Attempt int32
-	// AckTimeout is the ack deadline in milliseconds from send time.
+	// AckTimeout is the ack deadline in milliseconds from send time: it runs
+	// from when the stream has taken the message.
 	AckTimeout int32
 	// Batch holds multiple events for batched delivery; nil for single-event sends.
 	Batch []*types.Event
+	// deadLetter is set if the message carries a dead letter that is delivered
+	// again.
+	deadLetter *redelivery
 }
 
 // Control is a control-plane message from a subscriber (ack and/or credit).
@@ -240,10 +256,18 @@ type ActiveDelivery struct {
 	Attempt int32
 	// CreatedTS is when this attempt was tracked (Unix ms).
 	CreatedTS int64
-	// AckDeadline is when the delivery times out if not acked.
+	// AckDeadline is when the delivery times out if not acked. It is zero
+	// until the stream has taken the message.
 	AckDeadline time.Time
+	// sentAt is when the stream had taken the message, zero until then.
+	sentAt time.Time
+	// place is the delivery's place among those sent to its subscription.
+	place atomic.Int64
 	// CreditsConsumed is how many credits were taken for this delivery (batch size or 1).
 	CreditsConsumed int32
+	// size is what the delivery takes of the room its subscription's sender
+	// has.
+	size int64
 }
 
 // Config holds dispatcher tuning parameters.
@@ -252,6 +276,9 @@ type Config struct {
 	MaxRetries int32
 	// DefaultAckTimeout is how long to wait for an ack before retrying.
 	DefaultAckTimeout time.Duration
+	// SendTimeout is how long a stream may take for one message before its
+	// subscription is ended (0 = the ack timeout, and at least 10 s).
+	SendTimeout time.Duration
 	// MaxDeliveryCredits is the default credit ceiling for new subscriptions.
 	MaxDeliveryCredits int32
 	// RetryBackoff is the base delay multiplied by attempt number between retries.
@@ -396,13 +423,21 @@ func (d *Dispatcher) Drain(timeout time.Duration) error {
 }
 
 // Close closes the dispatcher and cleans up all resources. Safe to call multiple times.
+//
+// It does not wait for sends in progress, which end with their streams, but
+// nothing uses the partition's stores for a delivery once it returns.
 func (d *Dispatcher) Close() {
 	d.closed.Store(true)
 	d.quitOnce.Do(func() { close(d.quit) })
 	d.wg.Wait()
+	d.hooks.Lock()
+	d.hooks.Unlock() //nolint:staticcheck // waits for those inside; the others see closed
 
 	for _, shard := range d.shards {
 		shard.mu.Lock()
+		for _, sub := range shard.subscriptions {
+			sub.out.close(ErrDispatcherClosed)
+		}
 		for deliveryID := range shard.activeDeliveries {
 			if err := d.decInFlight(1); err != nil {
 				log.Printf("[DISPATCHER] in-flight underflow: %v", err)

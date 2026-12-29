@@ -1,10 +1,10 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 )
 
 // LogDamage is a place in a log where the bytes are not valid records.
@@ -22,7 +22,8 @@ type LogDamage struct {
 	NextOffset int64
 	// EndOfLog is true when nothing follows: the log ends before these bytes,
 	// as it does after a write that a crash interrupted. A node that opens
-	// the log cuts them off by itself.
+	// the log cuts them off by itself. It is also set for a last segment file
+	// that was being created and is empty: the node removes that one.
 	EndOfLog bool
 	// Repaired is true when the damaged part was cut out.
 	Repaired bool
@@ -51,20 +52,13 @@ type LogCheck struct {
 // repaired by removing its partition directory, after which the leader fills
 // it again.
 func CheckLog(dataDir string, cipher *SegmentCipher, repair bool) (*LogCheck, error) {
-	entries, err := os.ReadDir(filepath.Join(dataDir, "segments"))
-	if os.IsNotExist(err) {
+	names, _, err := listSegmentFiles(filepath.Join(dataDir, "segments"))
+	if errors.Is(err, os.ErrNotExist) {
 		return &LogCheck{FirstOffset: -1, LastOffset: -1}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read segments: %w", err)
+		return nil, err
 	}
-	var names []string
-	for _, entry := range entries {
-		if !entry.IsDir() && filepath.Ext(entry.Name()) == ".log" {
-			names = append(names, entry.Name())
-		}
-	}
-	sort.Strings(names)
 
 	segments := make([]*Segment, 0, len(names))
 	defer func() {
@@ -74,7 +68,18 @@ func CheckLog(dataDir string, cipher *SegmentCipher, repair bool) (*LogCheck, er
 	}()
 	check := &LogCheck{Segments: len(names), FirstOffset: -1, LastOffset: -1}
 	end := -1 // index of the last segment that holds records
-	for _, name := range names {
+	unfinished := ""
+	for i, name := range names {
+		if i == len(names)-1 {
+			is, err := unfinishedSegment(dataDir, name, segments)
+			if err != nil {
+				return nil, err
+			}
+			if is {
+				unfinished = name
+				break
+			}
+		}
 		segment, err := OpenSegment(dataDir, name, cipher)
 		if err != nil {
 			return nil, fmt.Errorf("open segment %s: %w", name, err)
@@ -134,6 +139,14 @@ func CheckLog(dataDir string, cipher *SegmentCipher, repair bool) (*LogCheck, er
 			}
 		}
 		check.Damage = append(check.Damage, damage)
+	}
+	if unfinished != "" {
+		// Nothing is given up with it, and there is nothing to repair.
+		firstOffset, err := parseSegmentOffset(unfinished)
+		if err != nil {
+			return check, err
+		}
+		check.Damage = append(check.Damage, LogDamage{Segment: unfinished, Found: unfinishedSegmentFound, AfterOffset: firstOffset - 1, NextOffset: -1, EndOfLog: true})
 	}
 	return check, nil
 }

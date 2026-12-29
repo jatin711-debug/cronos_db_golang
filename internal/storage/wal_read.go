@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
+
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 )
 
@@ -86,7 +88,13 @@ func (w *WAL) ReadEventsWithin(startOffset, endOffset, maxBytes int64) ([]*types
 	return result, nil
 }
 
-// ReadEvent reads a single event by absolute partition offset.
+// ErrEventNotInLog is returned by ReadEvent for an offset that no segment of
+// the log covers: it was pruned, given up in a repair, or never written. A
+// record that a segment should hold and that cannot be read is another error.
+var ErrEventNotInLog = errors.New("not found in the log")
+
+// ReadEvent reads a single event by absolute partition offset. The error is
+// ErrEventNotInLog when the log does not hold that offset.
 func (w *WAL) ReadEvent(offset int64) (*types.Event, error) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -104,7 +112,7 @@ func (w *WAL) ReadEvent(offset int64) (*types.Event, error) {
 			return event, nil
 		}
 	}
-	return nil, fmt.Errorf("event at offset %d not found", offset)
+	return nil, fmt.Errorf("event at offset %d %w", offset, ErrEventNotInLog)
 }
 
 // ReadEventsByTime reads events whose schedule timestamp falls in the inclusive

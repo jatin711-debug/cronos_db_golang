@@ -1,4 +1,5 @@
 """Render deployment variants and assert production startup requirements."""
+import re
 import subprocess
 from pathlib import Path
 
@@ -38,6 +39,12 @@ def check(ephemeral=False, separate_backup=False):
     assert "--cluster-bootstrap" in app["args"][0]
     assert "--cluster-seeds" not in app["args"][0]
     assert pod["terminationGracePeriodSeconds"] > 60
+    rules = next(d for d in docs if d and d["kind"] == "PrometheusRule")
+    alerts = {r["alert"]: r["expr"] for g in rules["spec"]["groups"] for r in g["rules"]}
+    # Every replica exports the metrics of a log, only the leader those of its
+    # followers. Matching the two by partition alone finds several series for
+    # each, which Prometheus refuses to evaluate, so the alert never fired.
+    assert alerts["CronosDBReplicationLagHigh"].endswith(" > 10000"), alerts["CronosDBReplicationLagHigh"]
     assert app["startupProbe"]["httpGet"]["path"] == "/health"
     # The HTTP port carries the admin API: in production it is served over
     # TLS, and the probes have to speak it.
@@ -116,6 +123,48 @@ def check_tenant_limits():
     assert any(v["name"] == "auth" and v["secret"]["secretName"] == "cronos-db-auth" for v in pod["volumes"])
 
 
+def render(*settings):
+    args = ["helm", "template", "cronos", str(CHART), "--namespace", "cronos-ci",
+            "-f", str(CHART / "values-production.yaml")]
+    for setting in settings:
+        args += ["--set", setting]
+    return [d for d in yaml.safe_load_all(subprocess.check_output(args, text=True)) if d]
+
+
+def check_config_rollout():
+    """A changed setting restarts the pods, which read the ConfigMap at start.
+
+    Scaling changes the seeds and the expected nodes in the ConfigMap, which
+    running pods have no use for, so it restarts nothing.
+    """
+    def pod_annotations(*settings):
+        sts = next(d for d in render(*settings) if d["kind"] == "StatefulSet")
+        return sts["spec"]["template"]["metadata"].get("annotations", {})
+
+    checksum = pod_annotations()["checksum/config"]
+    assert pod_annotations("config.dedupTTLHours=3")["checksum/config"] != checksum
+    assert pod_annotations("replicaCount=7")["checksum/config"] == checksum
+    assert pod_annotations("podAnnotations.team=storage") == {"checksum/config": checksum, "team": "storage"}
+
+
+def check_alert_jobs():
+    """The alerts select the pods whatever the release and the chart are called.
+
+    Prometheus names the job of a ServiceMonitor after the Service.
+    """
+    for override in [None, "nameOverride=events", "fullnameOverride=events"]:
+        docs = render("alerts.enabled=true", *([override] if override else []))
+        service = next(d["metadata"]["name"] for d in docs if d["kind"] == "Service" and
+                       any(p["name"] == "http" for p in d["spec"]["ports"]))
+        rules = next(d for d in docs if d["kind"] == "PrometheusRule")["spec"]["groups"][0]["rules"]
+        for rule in rules:
+            jobs = re.findall(r'job=~"([^"]*)"', rule["expr"])
+            assert jobs, f"{rule['alert']} selects no job"
+            for job in jobs:
+                for name in [service, "cronos-db"]:
+                    assert re.fullmatch(job, name), f"{rule['alert']} does not select the job {name}"
+
+
 if __name__ == "__main__":
     subprocess.run(["helm", "lint", str(CHART), "-f", str(CHART / "values-production.yaml")], check=True)
     check()
@@ -125,4 +174,6 @@ if __name__ == "__main__":
     check_extra_env()
     check_disruption()
     check_tenant_limits()
-    print("Production chart assertions passed (persistent/ephemeral data, separate backup volumes, disruption budget and pod spread).")
+    check_config_rollout()
+    check_alert_jobs()
+    print("Production chart assertions passed (persistent/ephemeral data, separate backup volumes, disruption budget and pod spread, restart on configuration changes, alert selectors).")

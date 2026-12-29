@@ -11,7 +11,7 @@ import (
 // even after the queue has closed its own handle.
 func TestDLQCompactionLockedOldFile(t *testing.T) {
 	dir := t.TempDir()
-	q := openCompactionQueue(t, dir, 20)
+	q := openCompactionQueue(t, dir)
 	addCompactionEntry(t, q, "removed")
 	old := q.writer.activeFile.Name()
 	if err := q.writer.rotate(); err != nil {
@@ -36,14 +36,14 @@ func TestDLQCompactionLockedOldFile(t *testing.T) {
 	if err := q.Compact(); err == nil {
 		t.Fatal("compaction reported success after a failed unlink")
 	}
-	if len(q.seen) != 0 || len(q.removed) != 0 || !q.NeedsCompaction() {
-		t.Fatalf("journal was committed but cleanup should still be pending: seen=%d removed=%d", len(q.seen), len(q.removed))
+	if len(q.live) != 0 || len(q.removed) != 0 || !q.NeedsCompaction() {
+		t.Fatalf("journal was committed but cleanup should still be pending: live=%d removed=%d", len(q.live), len(q.removed))
 	}
 	addCompactionEntry(t, q, "after")
 	if err := q.Close(); err != nil {
 		t.Fatal(err)
 	}
-	q = openCompactionQueue(t, dir, 20)
+	q = openCompactionQueue(t, dir)
 	if got := q.Get(); len(got) != 1 || got[0].DeliveryID != "after" {
 		t.Fatalf("wrong records after restart: %+v", got)
 	}

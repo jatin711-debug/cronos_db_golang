@@ -160,7 +160,8 @@ func TestManager_MarkStale(t *testing.T) {
 
 	mgr := NewManager(pool, Config{TTL: 15 * time.Second})
 	mgr.MarkStale()
-	if !mgr.stale.Load() {
+	mgr.lastUpdated = time.Now()
+	if !mgr.IsStaleOrExpired() {
 		t.Error("manager should be stale after MarkStale")
 	}
 }
