@@ -1,12 +1,12 @@
-# CronosDB v1.0.0-rc.2 (Unreleased)
+# CronosDB v1.0.0-rc.2 (Pre-release)
 
 Fixes found in a review of the whole code base after
 [v1.0.0-rc.1](RELEASE_V1.0.0-RC.1.md), and the operator commands that were
 missing for consumer groups and dead letters. There are no new requirements for
 a rolling upgrade, and rolling back to v0.16.0 works as before.
 
-This is not released yet. The version is a proposal; nothing has been tagged,
-and the chart and the default images still name v0.16.0.
+This is a pre-release, to try out before 1.0. The Helm chart and the `:latest`
+image stay on v0.16.0.
 
 ## What changes for you
 
@@ -54,6 +54,9 @@ Read these before upgrading. Everything else needs no action.
 
 - **`cronos-admin` exits with status 1 when a node refuses the command.**
   `retention-run`, `compaction-run` and `debug publish` exited with 0.
+- **`members` in `admin consumer-groups list` is the number of subscriptions
+  open on the node that answers,** one for each partition that a consumer reads.
+  It used to count members of nodes that had been killed as well.
 - **Registering a schema with the text of the latest one and another type is a
   change of type.** It is refused unless compatibility is `NONE`. It used to
   answer with the old version, and events went on being checked as the old type.
@@ -138,6 +141,15 @@ run it again.
 - `Dial` and publishes waited for a node that was down although others answered,
   and did not end with the caller's context.
 
+**Dashboard**
+
+- A node without a cluster showed no partitions, so that several views had
+  nothing to select.
+- A partition's first offset and disk usage were always 0, and a consumer group
+  was listed with only some of its partitions.
+- The first visit loads about 91 KB instead of 675 KB, and the next ones no
+  assets.
+
 **Starting after a crash**
 
 - A crash while a segment was created, a hole in the part of an encrypted log
@@ -172,23 +184,22 @@ run it again.
 
 ## Verification
 
-On Linux amd64 with Go 1.27.5, on the branch these notes came with:
+On the source of this release (`3f2fcf5`; the commits after it change only
+documentation and an acceptance test), on Linux amd64:
 
-- Every Go package with the race detector and the Rust filter, and again without
-  cgo; `cargo test --locked`; `go vet` for Linux, Windows and macOS; builds for
-  the five release platforms; `govulncheck`, which found nothing.
-- The acceptance tests that run as processes on one machine, 26 in all: the fault
-  campaign, the rolling upgrade from v0.16.0 and the rollback to it, growing a
-  cluster, losing and replacing nodes, planned restarts, certificates replaced
-  while running, restoring a cluster from backups, the change feed through
-  failovers, overload, and dead letters retried after a failover.
-- The integration tests against a running server, the dashboard's tests and
-  build, the chart checks, and `promtool` on the alert rules.
+- CI (`production-checks`): every Go package with the race detector and the Rust
+  filter, and again without cgo; the integration tests; the fault campaign; the
+  chart in a Kubernetes cluster; the dashboard; `govulncheck`.
+- Nightly acceptance tests: the 26 that run as processes on one machine, three
+  times each; network partitions and restarts of memory-limited containers;
+  power loss on a simulated disk; the rolling upgrade from v1.0.0-rc.1 and the
+  rollback to it; and a soak of 25 minutes.
 
-Not run for these notes, and still to do before a release:
+The rolling upgrade from v0.16.0 and the rollback to it passed on an earlier
+commit of this release (`765f570`).
 
-- The tests that need the container image: `TestNetworkPartitions` and
-  `TestRestartInContainersWithABacklogLargerThanTheirMemory`. CI runs them for a
-  pull request.
-- `TestPowerLoss` and `TestSoak`, which the nightly workflow runs.
-- Any test on Windows or macOS, and a soak on several hosts.
+Not done yet, and required before v1.0.0:
+
+- A soak of 24 to 72 hours, and one with the nodes on separate hosts.
+- Power loss on real disks.
+- Backup, restore and upgrade drills with production-sized data.

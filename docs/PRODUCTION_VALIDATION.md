@@ -70,6 +70,24 @@ the two hours and the other two stayed flat, which only a longer run can tell
 apart from growth that levels off. The gate asks for 24 to 72 hours; this was
 two, in one data center, over SSH tunnels.
 
+## v1.0.0-rc.2 — 2026-12-29
+
+CI (`production-checks`, run 52533657367 on `3f2fcf5`) passed all 5 jobs.
+Nightly CI (`nightly-acceptance`, run 52533676466 on `3f2fcf5`) passed 4 of its
+5 active jobs (`power-loss`, `upgrade` from `v1.0.0-rc.1`, `containers`,
+`remote-soak`). In `processes`, one of the three runs of
+`TestDeadLettersAreRetriedAfterAFailover` failed. The test killed the leader
+0.6 seconds after the first event, before the followers had been sent its dead
+letters, and expected the next leader to list them. The next leader delivers
+such events again instead, so none is lost. The test now waits for the copies,
+and `TestFailedEventsAreNotLostWhenTheirLeaderDiesAtOnce` checks the other case.
+Run 52548226994 on `39f4c53`, which has these tests and the same server code,
+passed all 5 active jobs, with the 26 process tests passed three times each.
+
+The tag adds only documentation and that test to `3f2fcf5`. The rolling upgrade
+from `v0.16.0` and the rollback passed on `765f570`. Multi-host 24–72 hour soak
+and real-disk power-cut gates remain open before `v1.0.0`.
+
 ## v1.0.0-rc.1 — 2026-12-16
 
 CI (`production-checks`) on PR #68 (run 49855360888 on `df870b0`) passed all 6
