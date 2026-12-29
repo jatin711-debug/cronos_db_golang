@@ -1,6 +1,7 @@
 package partition
 
 import (
+	"fmt"
 	"log"
 	"sync/atomic"
 	"time"
@@ -120,4 +121,53 @@ func (pm *PartitionManager) clearSchedule(partition *Partition) error {
 	err := partition.resetSchedule()
 	pm.noteRecovery(partition, &partition.timersErr, err)
 	return err
+}
+
+// The second promotion in a row that could not read the log is followed by a
+// pause of promotionRetryFirst, and each further one by twice the last pause.
+const (
+	promotionRetryFirst = 10 * time.Second
+	promotionRetryMax   = 5 * time.Minute
+)
+
+// promotionPacing spaces out promotions that fail on the log.
+//
+// A promotion walks the whole log for its timers. The recovery that follows a
+// failed one does not: a replica that does not lead has nothing to schedule, so
+// it is fit to follow again although the log still cannot be read to its end.
+// The cluster asks for the promotion every few seconds as long as this node is
+// the committed leader, and with a record that cannot be read each of them
+// walked the log up to there, while this node took up and gave up no other
+// partition.
+type promotionPacing struct {
+	failures int
+	next     time.Time
+	last     error
+}
+
+// wait returns an error while it is too early for another attempt.
+func (p *promotionPacing) wait(now time.Time) error {
+	if left := p.next.Sub(now); left > 0 {
+		return fmt.Errorf("%d promotions in a row failed; the next attempt is in %v: %w", p.failures, left.Round(time.Second), p.last)
+	}
+	return nil
+}
+
+// note records how reading the log for a promotion ended. The first failure
+// costs no pause: most often one read has failed once.
+func (p *promotionPacing) note(now time.Time, err error) {
+	if err == nil {
+		*p = promotionPacing{}
+		return
+	}
+	p.failures++
+	p.last = err
+	if p.failures < 2 {
+		return
+	}
+	pause := promotionRetryMax
+	if doublings := p.failures - 2; doublings < 5 { // 10 s, doubled 5 times, is past the maximum
+		pause = promotionRetryFirst << doublings
+	}
+	p.next = now.Add(pause)
 }

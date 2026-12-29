@@ -81,9 +81,9 @@ type Membership struct {
 	// leaving is set once this node has told the others that it stops. It
 	// sends no heartbeats from then on.
 	leaving atomic.Bool
-	// leftAt is, per node that said it leaves, when that was by its own clock,
-	// in Unix milliseconds. Guarded by mu. See handleLeaving.
-	leftAt map[string]int64
+	// leftAt is when each node that is about to stop said so. Guarded by mu.
+	// See handleLeaving.
+	leftAt map[string]departure
 }
 
 // SetClusterFormed sets what this node answers when another asks whether a
@@ -191,7 +191,7 @@ func NewMembership(config *ClusterConfig) (*Membership, error) {
 		nodes:       make(map[string]*Node),
 		gossipConns: make(map[string]*gossipConn),
 		unreachable: make(map[string]bool),
-		leftAt:      make(map[string]int64),
+		leftAt:      make(map[string]departure),
 		state: &ClusterState{
 			ClusterID:  config.ClusterID,
 			Nodes:      make(map[string]*Node),

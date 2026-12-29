@@ -244,8 +244,26 @@ func TestProducer_BatchRetriedAfterALostAnswerIsPublished(t *testing.T) {
 			if len(result.Results) != 2 {
 				t.Fatalf("%d results, want 2", len(result.Results))
 			}
+			for _, r := range result.Results {
+				if r.Offset != -1 {
+					t.Errorf("result of %s names offset %d, which the server did not say", r.MessageID, r.Offset)
+				}
+			}
 		})
 	}
+
+	// The lost request stored neither, or both would be duplicates.
+	t.Run("one is a duplicate of another publish", func(t *testing.T) {
+		mixed := &types.PublishBatchResponse{Success: true, PublishedCount: 1, DuplicateCount: 1}
+		producer := scriptedProducer(t, &scriptedNode{answers: []any{errAnswerLost}}, &scriptedNode{answers: []any{mixed}})
+		result, err := producer.SendBatch(context.Background(), []Message{messageTo(0, "m-1"), messageTo(0, "m-2")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.PublishedCount != 1 || result.DuplicateCount != 1 || result.ErrorCount != 0 {
+			t.Fatalf("published=%d duplicates=%d errors=%d, want one of each of the first two", result.PublishedCount, result.DuplicateCount, result.ErrorCount)
+		}
+	})
 
 	t.Run("duplicates of another publish stay duplicates", func(t *testing.T) {
 		producer := scriptedProducer(t, &scriptedNode{answers: []any{duplicates}})

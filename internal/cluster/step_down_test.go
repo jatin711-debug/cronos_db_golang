@@ -114,6 +114,51 @@ func TestStepDown_DoesNotWaitForWhatCannotHappen(t *testing.T) {
 	})
 }
 
+// settlingPositions does not answer for this node's own log, as while the node
+// is taking the partition over.
+type settlingPositions struct {
+	*fakePositions
+	settled chan struct{}
+}
+
+func (p settlingPositions) ReplicaLogPosition(ctx context.Context, addr string, partitionID int32) (bool, int64, int64, int64, bool, error) {
+	if addr == "" {
+		<-p.settled
+	}
+	return p.fakePositions.ReplicaLogPosition(ctx, addr, partitionID)
+}
+
+// A node is stopped while it is taking a partition over. It says that it leaves
+// within the usual time, and does not refuse publishes for all of its partitions
+// until it has read that one's log.
+func TestStepDown_DoesNotWaitForAPartitionBeingTakenOver(t *testing.T) {
+	f := newLeadershipFixture(t, "node-1", "node-1", 3, 2, "node-1", "node-2", "node-3")
+	f.store.leader = false
+	settled := make(chan struct{})
+	defer close(settled)
+	f.manager.positions = settlingPositions{f.positions, settled}
+	left := make(chan struct{})
+	f.manager.membership = &announcingMembership{f.membership, func() { close(left) }}
+
+	ctx, cancel := context.WithTimeout(context.Background(), stepDownCatchUp+time.Second)
+	defer cancel()
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		f.manager.StepDown(ctx)
+	}()
+	select {
+	case <-left:
+	case <-time.After(stepDownCatchUp + 5*time.Second):
+		t.Fatal("the node does not say that it leaves while it is taking a partition over")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StepDown went on after its time was up")
+	}
+}
+
 // The Raft leader replaces the leaders among a node's partitions as soon as
 // the node says that it leaves, not when its heartbeats have stayed away.
 func TestStepDown_LeaderThatLeftIsReplacedAtOnce(t *testing.T) {
@@ -174,6 +219,19 @@ func TestMembership_NodeThatLeavesIsNotWaitedFor(t *testing.T) {
 	if _, err := b.GetNode("node-a"); err != nil {
 		t.Fatalf("the node is no member any more, but it was only stopped: %v", err)
 	}
+
+	// The clock of the node's machine is set back while it is stopped. No
+	// heartbeat from before can be under way any more, so this is a new one.
+	b.mu.Lock()
+	left := b.leftAt["node-a"]
+	left.heard = left.heard.Add(-lateHeartbeatWait)
+	b.leftAt["node-a"] = left
+	b.mu.Unlock()
+	late(sentBefore - time.Hour.Milliseconds())
+	if !alive(b, "node-a") {
+		t.Fatal("a node whose clock was set back is not taken back")
+	}
+	b.handleLeaving(&GossipMessage{Type: messageLeaving, NodeID: "node-a", Timestamp: time.Now().UnixMilli()})
 
 	a.Stop()
 	restarted := quickMember(t, "node-a", addrA, []string{addrB})

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,7 +27,8 @@ connected. Retention no longer waits for a group that is deleted, and a group
 created later under the same name starts afresh.
 
 The command asks each node that leads a partition. It fails, and can be
-repeated, when one of them cannot be reached or a replica has not confirmed.`,
+repeated, when one of them cannot be reached or does not lead its partition at
+the moment, or when a replica has not confirmed.`,
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -41,6 +44,15 @@ repeated, when one of them cannot be reached or a replica has not confirmed.`,
 				problems = append(problems, fmt.Sprintf("partition %d has no leader at the moment", id))
 			}
 			found := false
+			deleted := func(resp *types.DeleteConsumerGroupResponse) {
+				for _, p := range resp.GetPartitions() {
+					found = true
+					fmt.Fprintf(cmd.OutOrStdout(), "partition %d: deleted\n", p.GetPartitionId())
+					if missing := p.GetUnconfirmedReplicas(); len(missing) > 0 {
+						problems = append(problems, fmt.Sprintf("partition %d: not confirmed by %s", p.GetPartitionId(), strings.Join(missing, ", ")))
+					}
+				}
+			}
 			for _, node := range nodes {
 				admin, err := l.admin(node)
 				if err != nil {
@@ -48,19 +60,31 @@ repeated, when one of them cannot be reached or a replica has not confirmed.`,
 					continue
 				}
 				resp, err := admin.DeleteConsumerGroup(ctx, &types.DeleteConsumerGroupRequest{GroupId: args[0]})
-				if status.Code(err) == codes.NotFound {
-					continue
-				}
-				if err != nil {
+				if err != nil && status.Code(err) != codes.NotFound {
 					problems = append(problems, fmt.Sprintf("node %s: %s", node, status.Convert(err).Message()))
 					continue
 				}
-				found = true
+				deleted(resp)
+
+				// The node was asked for all partitions it leads, so that it
+				// refuses all or none while consumers are connected. It leaves
+				// out those that do not have the group, but also those that it
+				// does not lead (yet, or any more): asked for one by one, it
+				// says which.
+				done := make(map[int32]bool)
 				for _, p := range resp.GetPartitions() {
-					fmt.Fprintf(cmd.OutOrStdout(), "partition %d: deleted\n", p.GetPartitionId())
-					if missing := p.GetUnconfirmedReplicas(); len(missing) > 0 {
-						problems = append(problems, fmt.Sprintf("partition %d: not confirmed by %s", p.GetPartitionId(), strings.Join(missing, ", ")))
+					done[p.GetPartitionId()] = true
+				}
+				for _, id := range slices.Sorted(maps.Keys(l.of)) {
+					if l.of[id] != node || done[id] {
+						continue
 					}
+					resp, err := admin.DeleteConsumerGroup(ctx, &types.DeleteConsumerGroupRequest{GroupId: args[0], PartitionId: &id})
+					if err != nil && status.Code(err) != codes.NotFound {
+						problems = append(problems, fmt.Sprintf("node %s, partition %d: %s", node, id, status.Convert(err).Message()))
+						continue
+					}
+					deleted(resp)
 				}
 			}
 			if len(problems) > 0 {

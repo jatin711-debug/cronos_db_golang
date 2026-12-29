@@ -109,6 +109,9 @@ type Partition struct {
 	dedupErr  atomic.Pointer[error]
 	// recovering says that recoverAgain is at work on this partition.
 	recovering atomic.Bool
+	// promotions paces the attempts to make this replica the leader. Guarded by
+	// ReplicateMu.
+	promotions promotionPacing
 	// replicated is true for a partition of a cluster or with more than one
 	// replica. Its log is pruned from the start only, by its leader, and the
 	// other replicas follow (see retention.go). Immutable.

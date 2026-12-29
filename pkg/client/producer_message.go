@@ -89,13 +89,14 @@ type BatchSendResult struct {
 	// answered, whether or not the event was accepted, so it is not a list of
 	// successes: check ErrorCount and DuplicateCount. Offset is set only when
 	// every message of its group was accepted, or, with ReturnReferences, from
-	// the event's reference. Messages that failed client-side validation or
-	// routing have no entry.
+	// the event's reference. It is -1 for a group that an earlier request of
+	// the same SendBatch had stored, as in SendResult. Messages that failed
+	// client-side validation or routing have no entry.
 	Results []*SendResult
 	// PublishedCount is how many events the server accepted as new publishes.
-	// It includes those that the server called duplicates after an earlier
-	// request of the same SendBatch had got no answer: that request had stored
-	// them.
+	// It includes a partition's events when the server called all of them
+	// duplicates after an earlier request of the same SendBatch had got no
+	// answer: that request had stored them.
 	PublishedCount int32
 	// DuplicateCount is how many events were detected as duplicates.
 	DuplicateCount int32

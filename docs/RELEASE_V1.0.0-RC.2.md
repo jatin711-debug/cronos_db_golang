@@ -63,7 +63,8 @@ Read these before upgrading. Everything else needs no action.
 - **A publish that nobody answered is `ErrorKindTimeout`,** no longer
   `ErrorKindLeaderChange`. Code that retries on the latter should retry on both.
 - **A publish can succeed with `SendResult.Offset` -1.** The event is stored,
-  but the answer that said where was lost. Its `Reference()` is incomplete.
+  but the answer that said where was lost. Its `Reference()` is incomplete. The
+  same goes for the results of `SendBatch`.
 - **`AutoAck = false` on `DefaultConsumerConfig` works.** `AckMode` overrode it,
   so such consumers acknowledged automatically.
 - **`Dial` returns when the first bootstrap address answers.** It connects to

@@ -180,7 +180,7 @@ func (p *Producer) send(ctx context.Context, msg Message, sent *sentRequests) (*
 			if ctx.Err() != nil {
 				break
 			}
-			outcome := p.publishTo(ctx, pub, addr, false)
+			outcome := p.publishTo(ctx, pub, addr)
 			if outcome.final() {
 				return outcome.result, outcome.err
 			}
@@ -223,14 +223,23 @@ func (p *Producer) publishHedged(ctx context.Context, pub *publication, candidat
 	var failure publishOutcome
 	outcome, err := hedging.Do(ctx, p.cfg.Hedging, func(hctx context.Context) (publishOutcome, error) {
 		hedge := !first.Swap(false)
-		addr := candidates[0]
+		addr, request := candidates[0], pub
 		if hedge {
 			var ok bool
 			if addr, ok = targets.next(hctx); !ok {
 				return publishOutcome{}, errNoHedgeTarget
 			}
+			hedged := *pub
+			hedged.hedge = true
+			request = &hedged
 		}
-		outcome := p.publishTo(hctx, pub, addr, hedge)
+		outcome := p.publishTo(hctx, request, addr)
+		if hedge && outcome.verdict == publishRefused && !targets.speaksForPartition(addr) {
+			// A node checks its own rate limits and its copy of the topic's
+			// schema before it looks at who leads the partition. The node that
+			// was asked first can still store the event, or has already.
+			outcome.verdict = publishRetry
+		}
 		if outcome.final() {
 			// Nothing another node could say would change it.
 			return outcome, nil
@@ -288,6 +297,25 @@ func newHedgeTargets(client *Client, partitionID int32, candidates []string) *he
 // elsewhere or by nobody, and what the other nodes said before is out of date.
 func (h *hedgeTargets) firstFailed() { close(h.failed) }
 
+// speaksForPartition reports whether a refusal by a node that a hedged request
+// went to settles the publish: the metadata names it as the leader by now, or
+// the first request has failed, so that its answer is the only one there is.
+func (h *hedgeTargets) speaksForPartition(addr string) bool {
+	if leader, ok := h.client.metadata.ResolveLeaderAddress(h.partitionID); ok && leader == addr {
+		return true
+	}
+	return h.firstHasFailed()
+}
+
+func (h *hedgeTargets) firstHasFailed() bool {
+	select {
+	case <-h.failed:
+		return true
+	default:
+		return false
+	}
+}
+
 // next returns the node to send the next hedged request to. When every node has
 // said lately that it does not lead, it waits until that is old enough to ask
 // again. It returns false when no node is left or ctx ends first.
@@ -318,12 +346,7 @@ func (h *hedgeTargets) pick() (string, time.Duration) {
 		h.asked[leader] = true
 		return leader, 0
 	}
-	failed := false
-	select {
-	case <-h.failed:
-		failed = true
-	default:
-	}
+	failed := h.firstHasFailed()
 	wait := time.Duration(0)
 	for _, addr := range h.candidates {
 		if h.asked[addr] {
@@ -356,6 +379,9 @@ type publication struct {
 	leaderID       string
 	allowDuplicate bool
 	sent           *sentRequests
+	// hedge is set for a request that goes to a node besides the one that
+	// should lead the partition.
+	hedge bool
 }
 
 // result is what Send returns for a stored event.
@@ -374,22 +400,32 @@ func (pub *publication) result(addr string) *SendResult {
 // sentRequests is what one Send or SendBatch knows about the requests it has
 // made for the same events. One that got no answer may have stored them, and
 // the server then calls the next one a duplicate.
+//
+// A hedged request that is still open does not count as one that may have. It
+// most likely waits for a follower to say that it does not lead, and while it
+// counted, a leader that was only slow could not refuse a duplicate of somebody
+// else's event: the publish passed for stored, and its payload was nowhere.
 type sentRequests struct {
 	mu         sync.Mutex
-	open       int  // requests that wait for their answer
+	open       int  // requests, other than hedged ones, that wait for their answer
 	unanswered bool // a request ended without an answer, or with an unclear one
 }
 
-func (s *sentRequests) begin() {
+func (s *sentRequests) begin(hedge bool) {
+	if hedge {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.open++
 }
 
-func (s *sentRequests) end(answered bool) {
+func (s *sentRequests) end(hedge, answered bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.open--
+	if !hedge {
+		s.open--
+	}
 	s.unanswered = s.unanswered || !answered
 }
 
@@ -423,15 +459,14 @@ func (o publishOutcome) final() bool {
 	return o.verdict == publishStored || o.verdict == publishRefused
 }
 
-// publishTo publishes an event to one node and says what came of it. hedge is
-// true for a request that goes to a node besides the one that should lead the
-// partition. Such a node saying that it does not lead is what the metadata has
-// said, so it is no reason to load it again.
-func (p *Producer) publishTo(ctx context.Context, pub *publication, addr string, hedge bool) publishOutcome {
+// publishTo publishes an event to one node and says what came of it. That a node
+// a hedged request went to does not lead is what the metadata has said, so it is
+// no reason to load it again.
+func (p *Producer) publishTo(ctx context.Context, pub *publication, addr string) publishOutcome {
 	elsewhere := func() {
 		p.client.noteRefused(pub.partitionID, addr)
 		p.client.noteDeclined(pub.partitionID, addr)
-		if !hedge {
+		if !pub.hedge {
 			p.client.MarkMetadataStale()
 		}
 	}
@@ -460,7 +495,7 @@ func (p *Producer) publishTo(ctx context.Context, pub *publication, addr string,
 			return publishOutcome{err: err}
 		}
 		p.client.noteRefused(pub.partitionID, addr)
-		if errs.IsTimeout(err) && !hedge {
+		if errs.IsTimeout(err) && !pub.hedge {
 			// A leader that does not answer is about to lose the
 			// partition, if it has not yet.
 			p.client.MarkMetadataStale()
@@ -475,7 +510,7 @@ func (p *Producer) publishTo(ctx context.Context, pub *publication, addr string,
 	}
 	if resp.GetSuccess() {
 		p.client.noteServed(pub.partitionID, addr)
-		if leader, _ := p.client.metadata.ResolveLeaderAddress(pub.partitionID); hedge && leader != addr {
+		if leader, _ := p.client.metadata.ResolveLeaderAddress(pub.partitionID); pub.hedge && leader != addr {
 			// Faster than the node that should lead could say that it no
 			// longer does.
 			p.client.MarkMetadataStale()
@@ -574,7 +609,7 @@ func (p *Producer) tryPublish(ctx context.Context, addr string, pub *publication
 	reqCtx, cancel := p.client.requestContext(ctx)
 	defer cancel()
 	var node peer.Peer
-	pub.sent.begin()
+	pub.sent.begin(pub.hedge)
 	start := time.Now()
 	resp, err := client.Publish(reqCtx, &types.PublishRequest{
 		Event:          pub.event,
@@ -586,13 +621,13 @@ func (p *Producer) tryPublish(ctx context.Context, addr string, pub *publication
 		err = reqCtx.Err()
 	}
 	if err != nil {
-		pub.sent.end(answeredOrNotSent(err, node))
+		pub.sent.end(pub.hedge, answeredOrNotSent(err, node))
 	} else {
 		// A leader that steps down while it replicates an event says so in a
 		// response, with the event in its log.
 		steppedDown := !resp.GetSuccess() && isLeaderRelatedMessage(resp.GetError()) &&
 			(resp.GetErrorCode() == int32(codes.Internal) || resp.GetErrorCode() == int32(codes.Unavailable))
-		pub.sent.end(!steppedDown)
+		pub.sent.end(pub.hedge, !steppedDown)
 	}
 	p.client.observeRequest("event.publish", addr, start, err)
 	return resp, err
@@ -767,8 +802,14 @@ func (p *Producer) SendBatch(ctx context.Context, msgs []Message) (*BatchSendRes
 			continue
 		}
 
-		if sent.mayHaveStored() && resp.GetErrorCount() == 0 {
-			result.PublishedCount += resp.GetPublishedCount() + resp.GetDuplicateCount()
+		// The events of a partition are stored together. If an earlier request
+		// of this call stored them, all of them are duplicates now; if one was
+		// taken as new, none was stored before, and a duplicate among them is
+		// somebody else's.
+		storedBefore := sent.mayHaveStored() && resp.GetErrorCount() == 0 &&
+			resp.GetPublishedCount() == 0 && resp.GetDuplicateCount() > 0
+		if storedBefore {
+			result.PublishedCount += resp.GetDuplicateCount()
 		} else {
 			result.PublishedCount += resp.GetPublishedCount()
 			result.DuplicateCount += resp.GetDuplicateCount()
@@ -819,6 +860,8 @@ func (p *Producer) SendBatch(ctx context.Context, msgs []Message) (*BatchSendRes
 			}
 			if allPublished {
 				sr.Offset = baseOffset + int64(i)
+			} else if storedBefore {
+				sr.Offset = -1 // the server did not say where
 			}
 			if ref, ok := popRef(msg.Topic, msg.MessageID); ok {
 				sr.Offset, sr.Term = ref.GetOffset(), ref.GetTerm()
@@ -900,7 +943,7 @@ func (p *Producer) publishBatchCandidate(ctx context.Context, cb *circuitbreaker
 	}
 	reqCtx, cancel := p.client.requestContext(ctx)
 	var node peer.Peer
-	sent.begin()
+	sent.begin(false)
 	start := time.Now()
 	resp, err := client.PublishBatch(reqCtx, &types.PublishBatchRequest{
 		Events:           events,
@@ -911,12 +954,12 @@ func (p *Producer) publishBatchCandidate(ctx context.Context, cb *circuitbreaker
 		err = reqCtx.Err()
 	}
 	if err != nil {
-		sent.end(answeredOrNotSent(err, node))
+		sent.end(false, answeredOrNotSent(err, node))
 	} else {
 		// A node that does not lead the partition refuses the batch with the
 		// text of a gRPC status. The other refusals in the words of a leader
 		// change come from one that stepped down with the events in its log.
-		sent.end(!refusedAsAWhole(resp) || strings.HasPrefix(resp.GetError(), "rpc error:"))
+		sent.end(false, !refusedAsAWhole(resp) || strings.HasPrefix(resp.GetError(), "rpc error:"))
 	}
 	cancel()
 	p.releaseInFlight()

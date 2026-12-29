@@ -136,3 +136,61 @@ func TestPartitionWithAFailedLogIsNotRecoveredAgain(t *testing.T) {
 		t.Fatal("still trying to recover")
 	}
 }
+
+// A log that cannot be read to its end fails every promotion. They are tried less
+// and less often, although the replica is fit to follow in between, and at once
+// again after one that succeeds.
+func TestPromotionsThatKeepFailingAreSpacedOut(t *testing.T) {
+	pm, p := partitionWithFlakyRecovery(t, replicatedTestConfig(t), 0)
+	if err := pm.StartPartition(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Wal.AppendEvent(&types.Event{MessageId: "id-2", Topic: "orders", CreatedTs: time.Now().UnixMilli(), ScheduleTs: time.Now().Add(time.Hour).UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	flaky := flakyRecoveryStore{dedup.NewMemoryStore(), &atomic.Int32{}}
+	p.DedupStore = dedup.NewManager(flaky)
+	for attempt := range 2 {
+		flaky.failures.Store(1)
+		if err := pm.PromoteToLeader(0, 5); err == nil {
+			t.Fatalf("promotion %d succeeded although its recovery failed", attempt+1)
+		}
+		if left := flaky.failures.Load(); left != 0 {
+			t.Fatalf("promotion %d did not read the log", attempt+1)
+		}
+		wantOpens(t, pm, 10*time.Second)
+	}
+	flaky.failures.Store(1)
+	if err := pm.PromoteToLeader(0, 5); err == nil {
+		t.Fatal("promoted right after two failures")
+	}
+	if left := flaky.failures.Load(); left != 1 {
+		t.Fatal("read the log again right after two failures")
+	}
+	flaky.failures.Store(0)
+	p.ReplicateMu.Lock()
+	p.promotions.next = time.Now()
+	p.ReplicateMu.Unlock()
+	if err := pm.PromoteToLeader(0, 5); err != nil {
+		t.Fatalf("promotion after the pause: %v", err)
+	}
+	if p.promotions != (promotionPacing{}) {
+		t.Fatalf("a success leaves %+v", p.promotions)
+	}
+}
+
+func TestPromotionPacing(t *testing.T) {
+	var pacing promotionPacing
+	failed, now := errors.New("unreadable"), time.Now()
+	for i, want := range []time.Duration{0, 10 * time.Second, 20 * time.Second, 40 * time.Second, 80 * time.Second, 160 * time.Second, 5 * time.Minute, 5 * time.Minute} {
+		pacing.note(now, failed)
+		if want > 0 {
+			if err := pacing.wait(now.Add(want - time.Millisecond)); !errors.Is(err, failed) {
+				t.Errorf("after %d failures: %v before the pause of %v is over", i+1, err, want)
+			}
+		}
+		if err := pacing.wait(now.Add(want)); err != nil {
+			t.Errorf("after %d failures: %v after a pause of %v", i+1, err, want)
+		}
+	}
+}

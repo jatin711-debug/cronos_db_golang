@@ -21,6 +21,9 @@ type leadingNode struct {
 	reply      *types.DeleteConsumerGroupResponse
 	err        error
 	asked      int
+	// of is what the node says when it is asked for one partition. Without an
+	// entry it leads the partition, which does not have the group.
+	of map[int32]any // *types.DeleteConsumerGroupResponse or error
 }
 
 func (n *leadingNode) GetClusterTopology(context.Context, *types.GetClusterTopologyRequest, ...grpc.CallOption) (*types.ClusterTopology, error) {
@@ -37,7 +40,17 @@ func (n partitionList) ListPartitions(context.Context, *types.ListPartitionsRequ
 	return &types.ListPartitionsResponse{Partitions: n.partitions, NodeAddresses: n.addresses}, nil
 }
 
-func (n *leadingNode) DeleteConsumerGroup(context.Context, *types.DeleteConsumerGroupRequest, ...grpc.CallOption) (*types.DeleteConsumerGroupResponse, error) {
+func (n *leadingNode) DeleteConsumerGroup(_ context.Context, req *types.DeleteConsumerGroupRequest, _ ...grpc.CallOption) (*types.DeleteConsumerGroupResponse, error) {
+	if req.PartitionId != nil {
+		switch answer := n.of[req.GetPartitionId()].(type) {
+		case *types.DeleteConsumerGroupResponse:
+			return answer, nil
+		case error:
+			return nil, answer
+		default:
+			return nil, status.Error(codes.NotFound, "not on this partition")
+		}
+	}
 	n.asked++
 	return n.reply, n.err
 }
@@ -48,6 +61,7 @@ func deletedOn(partition int32, unconfirmed ...string) *types.DeleteConsumerGrou
 
 func TestConsumerDeleteAsksEveryLeader(t *testing.T) {
 	notFound := status.Error(codes.NotFound, "none here")
+	notLeading := status.Error(codes.FailedPrecondition, "this node does not lead it")
 	for name, tc := range map[string]struct {
 		first, second leadingNode
 		addresses     map[string]string
@@ -58,7 +72,12 @@ func TestConsumerDeleteAsksEveryLeader(t *testing.T) {
 		"none has it":         {first: leadingNode{err: notFound}, second: leadingNode{err: notFound}, fails: "no such consumer group"},
 		"consumers connected": {first: leadingNode{reply: deletedOn(0)}, second: leadingNode{err: status.Error(codes.FailedPrecondition, "consumers connected")}, fails: "node b: consumers connected"},
 		"not confirmed":       {first: leadingNode{reply: deletedOn(0, "c")}, second: leadingNode{reply: deletedOn(1)}, fails: "partition 0: not confirmed by c"},
-		"unknown address":     {first: leadingNode{reply: deletedOn(0)}, second: leadingNode{}, addresses: map[string]string{}, fails: "node b has no address"},
+		// The cluster has made b the leader of partition 1, and b is not there yet.
+		"not leading yet, group elsewhere": {first: leadingNode{reply: deletedOn(0)}, second: leadingNode{err: notFound, of: map[int32]any{1: notLeading}}, fails: "node b, partition 1: this node does not lead it"},
+		"not leading yet, group nowhere":   {first: leadingNode{err: notFound}, second: leadingNode{err: notFound, of: map[int32]any{1: notLeading}}, fails: "node b, partition 1: this node does not lead it"},
+		"one of two not leading yet":       {first: leadingNode{reply: deletedOn(0), of: map[int32]any{2: notLeading}}, second: leadingNode{reply: deletedOn(1)}, fails: "node a, partition 2: this node does not lead it"},
+		"leading when asked again":         {first: leadingNode{err: notFound}, second: leadingNode{err: notFound, of: map[int32]any{1: deletedOn(1)}}},
+		"unknown address":                  {first: leadingNode{reply: deletedOn(0)}, second: leadingNode{}, addresses: map[string]string{}, fails: "node b has no address"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			first, second := tc.first, tc.second

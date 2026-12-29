@@ -112,6 +112,10 @@ func dial() error {
 	return nil
 }
 
+// maxResponseBytes is how large an answer the commands take. It is as much as a
+// node sends (GRPCConfig.MaxSendMsgSize).
+const maxResponseBytes = 16 << 20
+
 // connect opens a connection to a node with the credentials the command was
 // given.
 func connect(address string) (*grpc.ClientConn, error) {
@@ -144,7 +148,12 @@ func connect(address string) (*grpc.ClientConn, error) {
 		creds = insecure.NewCredentials()
 	}
 
-	opts := []grpc.DialOption{grpc.WithTransportCredentials(creds)}
+	opts := []grpc.DialOption{
+		grpc.WithTransportCredentials(creds),
+		// As much as a node sends. gRPC takes 4 MiB unless told otherwise, and a
+		// dead letter with its payload can be larger.
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxResponseBytes)),
+	}
 	if jwtToken != "" {
 		opts = append(opts,
 			grpc.WithUnaryInterceptor(bearerUnaryInterceptor(jwtToken)),

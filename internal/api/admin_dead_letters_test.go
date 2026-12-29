@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/jatin711-debug/cronos_db_golang/internal/delivery"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
@@ -125,5 +126,43 @@ func TestDeadLetterRequestsThatAreRefused(t *testing.T) {
 	}
 	if a.p.DLQ.Count() != 1 {
 		t.Error("a refused request removed the dead letter")
+	}
+}
+
+// A node stops leading while it deletes dead letters. The next leader keeps those
+// whose removal it has not heard of, so it is no success.
+func TestDeletingDeadLettersWhileTheLeadershipMoves(t *testing.T) {
+	a := newPrunableReplica(t, "node-a")
+	if err := a.pm.PromoteToLeader(0, 1); err != nil {
+		t.Fatal(err)
+	}
+	a.deadLetter("billing", 1, 2)
+
+	// The deletion waits for a reader of the queue, after it has seen that this
+	// node leads.
+	reading, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		_, _, _ = a.p.DLQ.List(types.DeadLetterCursor{}, 1, func(*delivery.DLQEntry) bool {
+			close(reading)
+			<-release
+			return true
+		})
+	}()
+	<-reading
+	result := make(chan error, 1)
+	go func() {
+		_, err := adminOf(a).DeleteDeadLetters(context.Background(), &types.DeleteDeadLettersRequest{Select: &types.SelectDeadLetters{All: true}})
+		result <- err
+	}()
+	time.Sleep(200 * time.Millisecond)
+	demoted := make(chan error, 1)
+	go func() { demoted <- a.pm.DemoteFromLeader(0) }()
+	eventually(t, "the node to stop leading", func() bool { return !a.p.IsLeader() })
+	close(release)
+	if err := <-result; status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("got %v, want FailedPrecondition", err)
+	}
+	if err := <-demoted; err != nil {
+		t.Error(err)
 	}
 }
