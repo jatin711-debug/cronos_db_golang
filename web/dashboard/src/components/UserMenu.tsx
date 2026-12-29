@@ -22,7 +22,7 @@ export function UserMenu() {
         title={token ? "Admin user" : "Not signed in"}
       >
         <User className="h-3.5 w-3.5" />
-        <span className="hidden sm:inline">{token ? "Admin" : "Sign in"}</span>
+        <span className="hidden whitespace-nowrap sm:inline">{token ? "Admin" : "Sign in"}</span>
       </button>
       {open && (
         <div className="absolute right-0 top-8 z-50 w-48 rounded-lg border border-[var(--color-border)] bg-[var(--color-popover)] p-1 shadow-md">

@@ -1,14 +1,14 @@
 import { useEffect, useState } from "react";
-import { useClusterTopology, useRunRetention, useRunCompaction } from "@/lib/api";
+import { useRunRetention, useRunCompaction } from "@/lib/api";
+import { usePartitionIds } from "@/lib/partitions";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Loading } from "@/components/Loading";
+import { QueryView } from "@/components/QueryView";
 import { ErrorAlert } from "@/components/ErrorAlert";
 import { useToast } from "@/components/ToastProvider";
 
 export function OperationsView() {
-  const topology = useClusterTopology();
-  const partitionIds = topology.data?.partitions.map((p) => p.partition_id ?? 0) ?? [];
+  const partitions = usePartitionIds();
 
   return (
     <div className="space-y-6">
@@ -18,18 +18,19 @@ export function OperationsView() {
           <CardDescription>Run administrative actions against the cluster.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-8">
-          {topology.loading && <Loading message="Loading partitions..." />}
-          {topology.error && <ErrorAlert message={topology.error} onRetry={topology.refetch} isAuth={topology.error.startsWith("401")} />}
-          {topology.data && partitionIds.length === 0 && (
-            <p className="text-sm text-muted-foreground">No partitions available on this node.</p>
-          )}
-          {topology.data && partitionIds.length > 0 && (
-            <>
-              <RetentionPanel partitions={partitionIds} />
-              <CompactionPanel partitions={partitionIds} />
-              <RebalancePanel />
-            </>
-          )}
+          <QueryView query={partitions} loading="Loading partitions...">
+            {(ids) =>
+              ids.length === 0 ? (
+                <p className="text-sm text-muted-foreground">No partitions available on this node.</p>
+              ) : (
+                <>
+                  <RetentionPanel partitions={ids} />
+                  <CompactionPanel partitions={ids} />
+                  <RebalancePanel />
+                </>
+              )
+            }
+          </QueryView>
         </CardContent>
       </Card>
     </div>
@@ -115,7 +116,7 @@ function RetentionPanel({ partitions }: { partitions: number[] }) {
           {retention.loading ? "Running..." : "Run Retention"}
         </Button>
       </div>
-      {retention.error && <ErrorAlert message={retention.error} onRetry={retention.reset} isAuth={retention.error.startsWith("401")} />}
+      {retention.error && <ErrorAlert message={retention.error} onRetry={retention.reset} />}
     </div>
   );
 }
@@ -158,7 +159,7 @@ function CompactionPanel({ partitions }: { partitions: number[] }) {
           {compaction.loading ? "Running..." : "Run Compaction"}
         </Button>
       </div>
-      {compaction.error && <ErrorAlert message={compaction.error} onRetry={compaction.reset} isAuth={compaction.error.startsWith("401")} />}
+      {compaction.error && <ErrorAlert message={compaction.error} onRetry={compaction.reset} />}
     </div>
   );
 }

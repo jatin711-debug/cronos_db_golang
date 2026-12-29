@@ -4,7 +4,7 @@ import { Link } from "react-router-dom";
 export function ErrorAlert({
   message,
   onRetry,
-  isAuth,
+  isAuth = message.startsWith("401 "),
 }: {
   message: string;
   onRetry?: () => void;

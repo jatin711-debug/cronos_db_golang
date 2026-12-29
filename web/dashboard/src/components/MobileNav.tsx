@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { Menu, X } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { NAV } from "@/App";
+import { NAV } from "@/lib/nav";
 
 export function MobileNav() {
   const [open, setOpen] = useState(false);

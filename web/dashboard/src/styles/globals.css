@@ -1,5 +1,8 @@
 @import "tailwindcss";
-@import "tw-animate-css";
+
+/* The theme is the class on <html>, not the system's setting: without this,
+   dark: utilities follow the system even when the user chose otherwise. */
+@custom-variant dark (&:where(.dark, .dark *));
 
 /* shadcn/ui design tokens (Tailwind v4 @theme block).
    Mirrors the canonical shadcn "new-york" / "neutral" style at the v4
@@ -31,7 +34,11 @@
 /* Dark mode overrides. When the <html> element has the .dark class, all
    theme variables flip to the shadcn dark palette. Components continue to
    use var(--color-*) so they adapt automatically. */
+.light {
+  color-scheme: light;
+}
 .dark {
+  color-scheme: dark;
   --color-background: hsl(0 0% 3.9%);
   --color-foreground: hsl(0 0% 98%);
   --color-card: hsl(0 0% 3.9%);
@@ -64,5 +71,13 @@
     color: var(--color-foreground);
     font-family:
       ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+}
+
+/* Until the script has put a theme on <html>, the empty page follows the
+   system, so that it does not flash white on a dark one. */
+@media (prefers-color-scheme: dark) {
+  html:not(.light, .dark) body {
+    background-color: hsl(0 0% 3.9%);
   }
 }

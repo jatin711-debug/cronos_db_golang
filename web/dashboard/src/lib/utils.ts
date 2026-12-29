@@ -1,10 +1,19 @@
 import { clsx, type ClassValue } from "clsx";
-import { twMerge } from "tailwind-merge";
 
-// cn is the canonical shadcn class-merging helper:
-//   1. clsx resolves conditional class strings.
-//   2. tailwind-merge dedupes overlapping Tailwind utilities
-//      (e.g. `px-2 px-4` collapses to `px-4`).
+// cn joins conditional class names. It does not resolve conflicts between
+// Tailwind utilities: a className given to a component adds to the
+// component's own classes and must not contradict them.
 export function cn(...inputs: ClassValue[]): string {
-  return twMerge(clsx(inputs));
+  return clsx(inputs);
+}
+
+export function formatBytes(bytes: number): string {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return `${unit === 0 ? value : value.toFixed(1)} ${units[unit]}`;
 }

@@ -65,7 +65,7 @@ a restart or a failover. Delivery is at least once.
 | `ListConsumerGroups` | Every group on that state, with the same metadata. |
 | `RebalanceConsumerGroup` | Reassigns the group's partitions among its members and returns the assignment (`GroupManager.TriggerRebalance`); failures are `success=false`. |
 
-`AdminService` has its own views for the dashboard (admin as well; see [dashboard.md](dashboard.md)). `AdminService.ListConsumerGroups` lists `(group, topic)` pairs de-duplicated over every local partition, with partitions and member count. `AdminService.GetConsumerGroupLag` takes a group and an explicit partition and returns the committed offset, the partition's high watermark and `lag` (never negative); all three are `-1` when the partition is not local or the group has not committed there.
+`AdminService` has its own views for the dashboard (admin as well; see [dashboard.md](dashboard.md)). `AdminService.ListConsumerGroups` lists `(group, topic)` pairs de-duplicated over every local partition, with their partitions and the number of open subscriptions (`member_count`). `AdminService.GetConsumerGroupLag` takes a group and an explicit partition and returns the committed offset, the partition's high watermark and `lag` (never negative); all three are `-1` when the partition is not local or the group has not committed there.
 
 ## Debug Pointers
 

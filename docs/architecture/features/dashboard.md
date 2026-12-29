@@ -20,7 +20,7 @@ business logic path.
   home, cluster, partitions, replication, consumers, schemas, tenants,
   operations, login.
 - [web/dashboard/src/lib/api.ts](../../../web/dashboard/src/lib/api.ts) —
-  live `fetch()` client + React hooks; JWT stored in `localStorage`.
+  live `fetch()` client + React polling hooks; JWT stored in `localStorage`.
 - [web/dashboard/src/components/](../../../web/dashboard/src/components/) —
   theme, toasts, mobile nav, error boundary, shadcn-style UI primitives.
 - [web/dashboard/vite.config.ts](../../../web/dashboard/vite.config.ts) —
@@ -28,6 +28,8 @@ business logic path.
 - [internal/api/web_handler.go](../../../internal/api/web_handler.go) —
   embeds SPA via `//go:embed web/dist/*`; serves `/ui/` with SPA fallback to
   `index.html`; exposes JWT-gated `/api/admin/*` JSON proxy.
+- [internal/api/web_assets.go](../../../internal/api/web_assets.go) — compresses
+  the embedded files once and serves them with caching headers.
 - [internal/api/web/dist/](../../../internal/api/web/dist/) — the embedded build:
   checked-in assets that `make dashboard` / `make build` replace (the
   `README.txt` there is a placeholder that is kept).
@@ -46,7 +48,7 @@ Browser (SPA)
    │  GET /api/admin/topology   (Authorization: Bearer <jwt> when auth on)
    ▼
 Go binary (cronos-api)  HTTP :8080
-   │  /ui/     → embedded dist (spaFileServer)
+   │  /ui/     → embedded dist (webAssetServer)
    │  /api/admin/* → authMiddleware → AdminServiceHandler.<RPC>
    │                 → json.Marshal(proto response)
    ▼
@@ -59,10 +61,10 @@ Every RPC below is an `AdminService` RPC on the public gRPC port as well, and ne
 
 | HTTP path | Admin RPC / action |
 |-----------|--------------------|
-| `/api/admin/topology` | `GetClusterTopology`: nodes, partition assignments and epochs, with in-sync replicas and offsets asked of each partition's leader. |
-| `/api/admin/partition-health?partition_id=N` | `GetPartitionHealth`: for a partition loaded on the node that answers, high watermark, segment count, active timers, ready events, cold-store entries and the last replay error. `partition_id` is required, and 0 is partition 0. `disk_usage_bytes` and the first-offset and segment timestamps are not filled in. |
+| `/api/admin/topology` | `GetClusterTopology`: nodes, partition assignments and epochs, with in-sync replicas and offsets asked of each partition's leader. A standalone node lists its own partitions, with itself as leader and only replica. |
+| `/api/admin/partition-health?partition_id=N` | `GetPartitionHealth`: for a partition loaded on the node that answers, high watermark, first offset, segment count, the bytes its log segments hold (`disk_usage_bytes`, without indexes and other stores), active timers, ready events, cold-store entries and the last replay error. `partition_id` is required, and 0 is partition 0. |
 | `/api/admin/replication-lag[?partition_id=N]` | `GetReplicationLag`: end of the leader's log and each follower's offset, lag in events and in-sync flag, for partitions **this node leads**; a partition it does not lead, or an RF=1 partition, has no followers listed. Without `partition_id` it aggregates every partition the node leads (its `leader_high_watermark` is then a sum). `lag_seconds` is always 0. |
-| `/api/admin/consumer-groups` | `ListConsumerGroups`: groups known to this node (see [consumer.md](consumer.md)). |
+| `/api/admin/consumer-groups` | `ListConsumerGroups`: groups known to this node, each with its partitions on this node and, as `member_count`, the subscriptions open on them, one per partition that a consumer reads (see [consumer.md](consumer.md)). |
 | `/api/admin/consumer-group-lag?group_id=G&partition_id=N` | `GetConsumerGroupLag`: committed offset, high watermark and lag; `-1` values when the partition is not local or nothing was committed. |
 | `/api/admin/schemas` | `ListSchemas`: topic, latest version and compatibility mode. See [schema.md](schema.md). |
 | `/api/admin/schema?topic=T[&version=V]` | `GetSchema`: one version (0 or absent is the latest); `404` when missing. |
@@ -88,7 +90,18 @@ labelled "Led by this node".
 - **`//go:embed` keeps the binary self-contained.** `make build` stages
   `web/dashboard/dist` → `internal/api/web/dist` before compile.
 - **SPA client-route fallback.** Unmatched `/ui/*` paths return `index.html`
-  so React Router deep links work.
+  so React Router deep links work. Below `/ui/assets/` they are a `404`.
+- **Assets are compressed and cached.** Files go out gzipped to browsers that
+  take it. Those under `assets/` have a hash of their content in the name and
+  are cached for a year; `index.html` is revalidated with its `ETag`, so an
+  upgrade shows at the next load.
+- **Polling is gentle.** A view asks again one interval after the last answer
+  arrived, never twice at once, and not while its tab is hidden. Views that only
+  need the list of partitions ask for the topology once a minute, because it
+  makes a cluster node ask every other node. When a refresh fails, the last
+  answer stays on screen with the error above it; after a `401` or `403` it is
+  dropped.
+- **No chart library.** The two bars the views draw are plain elements.
 - **Auth mirrors gRPC.** Bearer JWT, same secret/keys/policy; admin requires
   `Subject.Admin=true`. In `--dev` (auth off) middleware is a pass-through.
 - **gRPC status → HTTP.** NotFound→404, PermissionDenied→403, etc.

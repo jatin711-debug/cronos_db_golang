@@ -51,6 +51,19 @@ func (d *Dispatcher) SubscribeWithInit(sub *Subscription, initialize func() erro
 	return nil
 }
 
+// OpenSubscriptions returns how many subscriptions each group has open now.
+func (d *Dispatcher) OpenSubscriptions() map[string]int {
+	d.partitionsMu.RLock()
+	defer d.partitionsMu.RUnlock()
+	open := make(map[string]int)
+	for _, subs := range d.partitionSubs {
+		for _, sub := range subs {
+			open[sub.ConsumerGroup]++
+		}
+	}
+	return open
+}
+
 // WithoutConsumers calls fn unless a consumer of group is connected, which it
 // reports instead. None can subscribe until fn returns.
 func (d *Dispatcher) WithoutConsumers(group string, fn func() error) (connected bool, err error) {
