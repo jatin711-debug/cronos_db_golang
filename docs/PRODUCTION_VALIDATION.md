@@ -81,6 +81,8 @@ Nightly CI (`nightly-acceptance`, run 52533676466 on `3f2fcf5`) passed 4 of its
 letters, and expected the next leader to list them. The next leader delivers
 such events again instead, so none is lost. The test now waits for the copies,
 and `TestFailedEventsAreNotLostWhenTheirLeaderDiesAtOnce` checks the other case.
+Run 52548226994 on `39f4c53`, which has these tests and the same server code,
+passed all 5 active jobs, with the 26 process tests passed three times each.
 
 The tag adds only documentation and that test to `3f2fcf5`. The rolling upgrade
 from `v0.16.0` and the rollback passed on `765f570`. Multi-host 24–72 hour soak
