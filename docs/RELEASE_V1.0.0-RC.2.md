@@ -185,12 +185,12 @@ run it again.
 ## Verification
 
 On the source of this release (`3f2fcf5`; the commits after it change only
-documentation), on Linux amd64:
+documentation and an acceptance test), on Linux amd64:
 
 - CI (`production-checks`): every Go package with the race detector and the Rust
   filter, and again without cgo; the integration tests; the fault campaign; the
   chart in a Kubernetes cluster; the dashboard; `govulncheck`.
-- Nightly acceptance tests: the 25 that run as processes on one machine, three
+- Nightly acceptance tests: the 26 that run as processes on one machine, three
   times each; network partitions and restarts of memory-limited containers;
   power loss on a simulated disk; the rolling upgrade from v1.0.0-rc.1 and the
   rollback to it; and a soak of 25 minutes.

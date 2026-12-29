@@ -72,12 +72,19 @@ two, in one data center, over SSH tunnels.
 
 ## v1.0.0-rc.2 — 2026-12-29
 
-CI (`production-checks`, run 52533657367 on `3f2fcf5`) passed all 5 jobs, and
-nightly CI (`nightly-acceptance`, run 52533676466 on `3f2fcf5`) passed all 5
-active jobs (`power-loss`, `upgrade` from `v1.0.0-rc.1`, `containers`,
-`processes`, `remote-soak`). The tag adds only documentation to that commit. The
-rolling upgrade from `v0.16.0` and the rollback passed on `765f570`. Multi-host
-24–72 hour soak and real-disk power-cut gates remain open before `v1.0.0`.
+CI (`production-checks`, run 52533657367 on `3f2fcf5`) passed all 5 jobs.
+Nightly CI (`nightly-acceptance`, run 52533676466 on `3f2fcf5`) passed 4 of its
+5 active jobs (`power-loss`, `upgrade` from `v1.0.0-rc.1`, `containers`,
+`remote-soak`). In `processes`, one of the three runs of
+`TestDeadLettersAreRetriedAfterAFailover` failed. The test killed the leader
+0.6 seconds after the first event, before the followers had been sent its dead
+letters, and expected the next leader to list them. The next leader delivers
+such events again instead, so none is lost. The test now waits for the copies,
+and `TestFailedEventsAreNotLostWhenTheirLeaderDiesAtOnce` checks the other case.
+
+The tag adds only documentation and that test to `3f2fcf5`. The rolling upgrade
+from `v0.16.0` and the rollback passed on `765f570`. Multi-host 24–72 hour soak
+and real-disk power-cut gates remain open before `v1.0.0`.
 
 ## v1.0.0-rc.1 — 2026-12-16
 
