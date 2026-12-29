@@ -40,7 +40,7 @@ func (p *Partition) DeleteConsumerGroup(ctx context.Context, group string) (unco
 		return nil, fmt.Errorf("partition %d is closing", p.ID)
 	}
 	defer p.ReleaseStores()
-	if !p.IsLeader() {
+	if !p.Decides() {
 		return nil, ErrNotPartitionLeader
 	}
 	remove := func() error {

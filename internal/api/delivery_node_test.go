@@ -38,9 +38,7 @@ func newDeliveryNode(t *testing.T, change func(*types.Config)) *deliveryNode {
 	if err := n.pm.StartPartition(0); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.pm.PromoteToLeader(0, 1); err != nil {
-		t.Fatal(err)
-	}
+	// It is not promoted: a standalone server does not do that either.
 	n.p, _ = n.pm.GetInternalPartition(0)
 	scfg := DefaultConfig()
 	scfg.Address = "127.0.0.1:0"

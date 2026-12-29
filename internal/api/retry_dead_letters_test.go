@@ -134,7 +134,10 @@ func TestRetriedDeadLetterWaitsForAConsumer(t *testing.T) {
 
 // What was asked of a node ends with its leadership: the next leader delivers.
 func TestRetriesEndWithTheLeadership(t *testing.T) {
-	n := newDeliveryNode(t, nil)
+	n := newDeliveryNode(t, func(cfg *types.Config) { cfg.ClusterEnabled = true })
+	if err := n.pm.PromoteToLeader(0, 1); err != nil {
+		t.Fatal(err)
+	}
 	c := n.consume("billing", "worker")
 	c.fail("a")
 	c.cancel()
