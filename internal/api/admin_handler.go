@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -160,9 +162,8 @@ func (h *AdminServiceHandler) checkAdmin(ctx context.Context) error {
 // nothing else knows them. A partition whose leader does not answer is
 // returned with LeaderReported false and no in-sync replicas.
 //
-// In standalone mode (cluster == nil), returns a minimal topology with
-// IsClusterMode=false and only the local node. Operators can still reach
-// the handler in single-node deployments.
+// In standalone mode (cluster == nil), returns IsClusterMode=false, the local
+// node, and its partitions with the node as leader and only replica.
 //
 // Authorization: requires Subject.Admin = true (see CheckAdminPermission).
 func (h *AdminServiceHandler) GetClusterTopology(
@@ -176,13 +177,14 @@ func (h *AdminServiceHandler) GetClusterTopology(
 	now := time.Now().UnixMilli()
 
 	if h.cluster == nil {
+		parts := h.standalonePartitions()
 		return &types.ClusterTopology{
 			LocalNodeId:      h.localNodeID,
 			IsClusterMode:    false,
 			TotalNodes:       1,
 			AliveNodes:       1,
-			TotalPartitions:  0,
-			LeaderPartitions: 0,
+			TotalPartitions:  int32(len(parts)),
+			LeaderPartitions: int32(len(parts)),
 			Nodes: []*types.AdminNode{{
 				NodeId:  h.localNodeID,
 				Address: "",
@@ -190,7 +192,7 @@ func (h *AdminServiceHandler) GetClusterTopology(
 				IsAlive: true,
 				State:   "alive",
 			}},
-			Partitions:       nil,
+			Partitions:       parts,
 			CapturedAtUnixMs: now,
 		}, nil
 	}
@@ -299,6 +301,35 @@ func (h *AdminServiceHandler) collectLeaderReports(ctx context.Context, nodes []
 	return reports
 }
 
+// standalonePartitions lists the partitions of a node that runs without a
+// cluster. No cluster state names a leader for them: the node itself answers
+// for each, as their only replica.
+func (h *AdminServiceHandler) standalonePartitions() []*types.AdminPartition {
+	if h.pm == nil {
+		return nil
+	}
+	var parts []*types.AdminPartition
+	for _, p := range h.pm.ListPartitions() {
+		if p == nil || p.Wal == nil {
+			continue
+		}
+		end := p.Wal.GetHighWatermark()
+		parts = append(parts, &types.AdminPartition{
+			PartitionId:         p.ID,
+			LeaderId:            h.localNodeID,
+			Replicas:            []string{h.localNodeID},
+			Isr:                 []string{h.localNodeID},
+			Epoch:               p.Epoch(),
+			LeaderHighWatermark: end,
+			FollowerOffsets:     map[string]int64{h.localNodeID: end},
+			InSyncCount:         1,
+			LeaderReported:      true,
+		})
+	}
+	sort.Slice(parts, func(i, j int) bool { return parts[i].PartitionId < parts[j].PartitionId })
+	return parts
+}
+
 // topologyPartitions describes the partitions of the cluster view, sorted by
 // ID. A partition's in-sync replicas and offsets are taken from the report of
 // the node that leads it; any other node's report on it is out of date.
@@ -370,7 +401,12 @@ func (h *AdminServiceHandler) GetPartitionHealth(
 		HighWatermark: p.Wal.GetHighWatermark(),
 	}
 
-	resp.SegmentCount = int32(len(p.Wal.GetSegments()))
+	resp.FirstOffset = p.Wal.GetFirstOffset()
+	segments := p.Wal.GetSegments()
+	resp.SegmentCount = int32(len(segments))
+	for _, segment := range segments {
+		resp.DiskUsageBytes += segment.GetSize()
+	}
 
 	stats := p.Scheduler.GetStats()
 	resp.ActiveTimers = stats.ActiveTimers
@@ -509,8 +545,8 @@ func buildLagResponse(pid int32, l interface {
 // path, which is out of scope for step 2.
 //
 // Source APIs: partition.PartitionManager.ListPartitions ->
-// consumer.GroupManager.ListGroups. ConsumerGroup.Members provides
-// member_count.
+// consumer.GroupManager.ListGroups. delivery.Dispatcher.OpenSubscriptions
+// provides member_count.
 func (h *AdminServiceHandler) ListConsumerGroups(
 	ctx context.Context,
 	_ *types.AdminListConsumerGroupsRequest,
@@ -519,33 +555,49 @@ func (h *AdminServiceHandler) ListConsumerGroups(
 		return nil, err
 	}
 
-	// Dedupe by (group_id, topic) since the same group can be registered
-	// across multiple partitions.
-	seen := make(map[string]*types.AdminConsumerGroupSummary)
+	// Every partition keeps its own record of a group, which names only that
+	// partition. The members in it are not counted: those of consumers that
+	// were connected when the node was killed stay in it. The dispatcher knows
+	// which subscriptions are open.
+	type groupKey struct{ id, topic string }
+	type groupUnion struct {
+		partitions map[int32]struct{}
+		open       int
+	}
+	seen := make(map[groupKey]*groupUnion)
 	for _, p := range h.pm.ListPartitions() {
 		if p.ConsumerGroup == nil {
 			continue
+		}
+		var open map[string]int
+		if p.Dispatcher != nil {
+			open = p.Dispatcher.OpenSubscriptions()
 		}
 		for _, g := range p.ConsumerGroup.ListGroups() {
 			if g == nil {
 				continue
 			}
-			key := g.GroupID + "/" + g.Topic
-			if _, ok := seen[key]; ok {
-				continue
+			key := groupKey{id: g.GroupID, topic: g.Topic}
+			union := seen[key]
+			if union == nil {
+				union = &groupUnion{partitions: make(map[int32]struct{})}
+				seen[key] = union
 			}
-			seen[key] = &types.AdminConsumerGroupSummary{
-				GroupId:     g.GroupID,
-				Topic:       g.Topic,
-				Partitions:  g.Partitions,
-				MemberCount: int32(len(g.Members)),
+			for _, pid := range g.Partitions {
+				union.partitions[pid] = struct{}{}
 			}
+			union.open += open[g.GroupID]
 		}
 	}
 
 	groups := make([]*types.AdminConsumerGroupSummary, 0, len(seen))
-	for _, g := range seen {
-		groups = append(groups, g)
+	for key, union := range seen {
+		groups = append(groups, &types.AdminConsumerGroupSummary{
+			GroupId:     key.id,
+			Topic:       key.topic,
+			Partitions:  slices.Sorted(maps.Keys(union.partitions)),
+			MemberCount: int32(union.open),
+		})
 	}
 	sort.Slice(groups, func(i, j int) bool {
 		if groups[i].Topic != groups[j].Topic {

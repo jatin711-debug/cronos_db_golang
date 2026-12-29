@@ -1,14 +1,16 @@
 import { useState } from "react";
-import { useClusterTopology, usePartitionHealth } from "@/lib/api";
+import { usePartitionHealth } from "@/lib/api";
+import { usePartitionIds } from "@/lib/partitions";
+import { formatBytes } from "@/lib/utils";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Loading } from "@/components/Loading";
-import { ErrorAlert } from "@/components/ErrorAlert";
+import { PartitionPicker } from "@/components/PartitionPicker";
+import { QueryView } from "@/components/QueryView";
+import { Stat } from "@/components/Stat";
+import { UpdatedAgo } from "@/components/UpdatedAgo";
 
 export function PartitionHealthView() {
-  const topology = useClusterTopology();
-  const [selectedId, setSelectedId] = useState<number | null>(null);
-
-  const partitionIds = topology.data?.partitions.map((p) => p.partition_id ?? 0) ?? [];
+  const partitions = usePartitionIds();
+  const [selectedId, setSelectedId] = useState<number | undefined>(undefined);
 
   return (
     <div className="space-y-6">
@@ -18,74 +20,49 @@ export function PartitionHealthView() {
           <CardDescription>Select a partition to inspect its local health snapshot.</CardDescription>
         </CardHeader>
         <CardContent>
-          {topology.loading && <Loading message="Loading partitions..." />}
-          {topology.error && <ErrorAlert message={topology.error} onRetry={topology.refetch} isAuth={topology.error.startsWith("401")} />}
-          {topology.data && partitionIds.length === 0 && (
-            <p className="text-sm text-muted-foreground">No partitions available on this node.</p>
-          )}
-          {topology.data && partitionIds.length > 0 && (
-            <div className="flex flex-wrap gap-2">
-              {partitionIds.map((id) => (
-                <button
-                  key={id}
-                  onClick={() => setSelectedId(id)}
-                  className={`rounded-md border px-3 py-1.5 text-sm transition-colors ${
-                    selectedId === id
-                      ? "border-(--color-primary) bg-(--color-primary) text-(--color-primary-foreground)"
-                      : "border-(--color-border) hover:bg-(--color-accent)"
-                  }`}
-                >
-                  Partition {id}
-                </button>
-              ))}
-            </div>
-          )}
+          <QueryView query={partitions} loading="Loading partitions...">
+            {(ids) => <PartitionPicker partitions={ids} selected={selectedId} onSelect={setSelectedId} />}
+          </QueryView>
         </CardContent>
       </Card>
 
-      {selectedId !== null && <HealthDetail partitionId={selectedId} />}
+      {selectedId !== undefined && <HealthDetail partitionId={selectedId} />}
     </div>
   );
 }
 
 function HealthDetail({ partitionId }: { partitionId: number }) {
-  const { data, loading, error, refetch } = usePartitionHealth(partitionId);
-
-  if (loading) return <Loading message="Loading partition health..." />;
-  if (error) return <ErrorAlert message={error} onRetry={refetch} isAuth={error.startsWith("401")} />;
-  if (!data) return <ErrorAlert message="No health data returned." onRetry={refetch} />;
+  const health = usePartitionHealth(partitionId);
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Partition {data.partition_id} Health</CardTitle>
-      </CardHeader>
-      <CardContent>
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
-          <Stat label="High Watermark" value={data.high_watermark} />
-          <Stat label="First Offset" value={data.first_offset} />
-          <Stat label="Segments" value={data.segment_count} />
-          <Stat label="Disk Usage" value={data.disk_usage_bytes} />
-          <Stat label="Active Timers" value={data.active_timers} />
-          <Stat label="Ready Events" value={data.ready_events} />
-          <Stat label="Cold Store Entries" value={data.cold_store_entries} />
-        </div>
-        {data.last_error && (
-          <p className="mt-4 text-sm text-destructive">Last error: {data.last_error}</p>
-        )}
-        {data.replay_error && (
-          <p className="mt-2 text-sm text-destructive">Replay error: {data.replay_error}</p>
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
-function Stat({ label, value }: { label: string; value: number }) {
-  return (
-    <div>
-      <div className="text-2xl font-semibold">{value}</div>
-      <div className="text-xs text-muted-foreground">{label}</div>
-    </div>
+    <QueryView query={health} loading="Loading partition health...">
+      {(data) => (
+        <Card>
+          <CardHeader>
+            <CardTitle>Partition {partitionId} Health</CardTitle>
+            <CardDescription>
+              <UpdatedAgo at={health.updatedAt} label="Updated" />
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
+              <Stat label="High Watermark" value={data.high_watermark} />
+              <Stat label="First Offset" value={data.first_offset} />
+              <Stat label="Segments" value={data.segment_count} />
+              <Stat label="Log Size" value={formatBytes(data.disk_usage_bytes)} />
+              <Stat label="Active Timers" value={data.active_timers} />
+              <Stat label="Ready Events" value={data.ready_events} />
+              <Stat label="Cold Store Entries" value={data.cold_store_entries} />
+            </div>
+            {(data.replay_error || data.last_error) && (
+              <p className="mt-4 text-sm text-destructive">
+                {data.replay_error ? "Replay failed: " : "Last error: "}
+                {data.last_error || "the server gave no reason"}
+              </p>
+            )}
+          </CardContent>
+        </Card>
+      )}
+    </QueryView>
   );
 }

@@ -1,18 +1,24 @@
-import { useClusterTopology } from "@/lib/api";
+import { useClusterTopology, type ClusterTopology } from "@/lib/api";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Loading } from "@/components/Loading";
-import { ErrorAlert } from "@/components/ErrorAlert";
+import { QueryView } from "@/components/QueryView";
+import { Stat } from "@/components/Stat";
+import { UpdatedAgo } from "@/components/UpdatedAgo";
 
 export function ClusterTopologyView() {
-  const { data, loading, error, refetch, updatedAt } = useClusterTopology();
-
-  if (loading) return <Loading message="Loading cluster topology..." />;
-  if (error) return <ErrorAlert message={error} onRetry={refetch} isAuth={error.startsWith("401")} />;
-  if (!data) return <ErrorAlert message="No topology available." onRetry={refetch} />;
-
+  const topology = useClusterTopology();
   return (
     <div className="space-y-6">
+      <QueryView query={topology} loading="Loading cluster topology...">
+        {(data) => <Topology data={data} updatedAt={topology.updatedAt} />}
+      </QueryView>
+    </div>
+  );
+}
+
+function Topology({ data, updatedAt }: { data: ClusterTopology; updatedAt: number | null }) {
+  return (
+    <>
       <Card>
         <CardHeader>
           <CardTitle>Cluster Topology</CardTitle>
@@ -20,12 +26,8 @@ export function ClusterTopologyView() {
             Snapshot from <span className="font-mono">{data.local_node_id}</span> at{" "}
             <span className="font-mono">
               {new Date(data.captured_at_unix_ms).toISOString()}
-            </span>
-            {updatedAt && (
-              <span className="ml-2 text-muted-foreground">
-                Refreshed {Math.round((Date.now() - updatedAt) / 1000)}s ago
-              </span>
-            )}
+            </span>{" "}
+            <UpdatedAgo at={updatedAt} label="Refreshed" />
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -115,15 +117,6 @@ export function ClusterTopologyView() {
           )}
         </CardContent>
       </Card>
-    </div>
-  );
-}
-
-function Stat({ label, value }: { label: string; value: number }) {
-  return (
-    <div>
-      <div className="text-2xl font-semibold">{value}</div>
-      <div className="text-xs text-muted-foreground">{label}</div>
-    </div>
+    </>
   );
 }

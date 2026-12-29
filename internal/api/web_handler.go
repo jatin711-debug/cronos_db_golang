@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/jatin711-debug/cronos_db_golang/internal/auth"
 	"github.com/jatin711-debug/cronos_db_golang/internal/schema"
@@ -20,6 +21,15 @@ import (
 
 //go:embed web/dist/*
 var dashboardFS embed.FS
+
+// dashboardAssets holds the embedded dashboard, compressed once per process.
+var dashboardAssets = sync.OnceValues(func() (map[string]*webAsset, error) {
+	dist, err := fs.Sub(dashboardFS, "web/dist")
+	if err != nil {
+		return nil, err
+	}
+	return loadWebAssets(dist)
+})
 
 // WebHandler serves the admin dashboard SPA at /ui/ and exposes a thin
 // JSON proxy at /api/admin/* that delegates to the existing
@@ -86,26 +96,16 @@ func (h *WebHandler) Register(mux *http.ServeMux) {
 	// mux's "/topology" patterns match "/api/admin/topology" requests).
 	mux.Handle("/api/admin/", securityHeadersMiddleware(h.authMiddleware(http.StripPrefix("/api/admin", apiMux))))
 
-	// SPA. We try to load the embedded dist; if it's empty (e.g. the
-	// developer ran `go build` without `make dashboard` first), we
-	// register a 404 handler that explains the situation rather than
-	// silently serving an empty page.
-	//
-	// The embed pattern is `web/dist/*`, so the FS key prefix is
-	// "web/dist/". We strip that prefix via fs.Sub to make the file
-	// server see the SPA's natural layout (index.html at the root).
-	sub, err := fs.Sub(dashboardFS, "web/dist")
-	if err != nil {
+	// SPA. Without a build in the embedded dist (only its README.txt), a 404
+	// says how to get one rather than an empty page.
+	assets, err := dashboardAssets()
+	if err != nil || assets["index.html"] == nil {
 		h.logger.Warn("dashboard dist not embedded; serving 404 from /ui/. Run `make dashboard` to build the SPA.", "err", err)
 		mux.Handle("/ui/", securityHeadersMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "dashboard not built; run `make dashboard`", http.StatusNotFound)
 		})))
 	} else {
-		// SPA file server: serve static assets when they exist, otherwise
-		// fall back to index.html so React Router can handle client-side
-		// routes like /ui/partitions on hard refresh.
-		spa := spaFileServer(sub)
-		mux.Handle("/ui/", securityHeadersMiddleware(http.StripPrefix("/ui/", spa)))
+		mux.Handle("/ui/", securityHeadersMiddleware(http.StripPrefix("/ui/", webAssetServer(assets))))
 	}
 	// Redirect /ui -> /ui/ and / -> /ui/ so a bare host root lands on
 	// the dashboard.
@@ -584,35 +584,6 @@ func (h *WebHandler) handleRebalance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.writeJSON(w, http.StatusOK, resp)
-}
-
-// spaFileServer serves files from the embedded SPA dist. If the requested
-// path does not match an existing file, it serves index.html so the React
-// Router SPA can render the route client-side.
-func spaFileServer(root fs.FS) http.Handler {
-	fileServer := http.FileServer(http.FS(root))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
-		// Clean the path to prevent directory traversal.
-		if path == "" || path == "/" {
-			path = "index.html"
-		}
-		// Try to open the requested file. If it exists and is not a
-		// directory, serve it directly. This preserves hashed asset files
-		// like /ui/assets/index-abc.js.
-		f, err := root.Open(path)
-		if err == nil {
-			defer f.Close()
-			stat, err := f.Stat()
-			if err == nil && !stat.IsDir() {
-				fileServer.ServeHTTP(w, r)
-				return
-			}
-		}
-		// Fall back to index.html for any non-file path.
-		r.URL.Path = "/"
-		fileServer.ServeHTTP(w, r)
-	})
 }
 
 // ---------------------------------------------------------------------------

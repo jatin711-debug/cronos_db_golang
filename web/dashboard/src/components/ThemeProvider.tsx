@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useContext, useLayoutEffect, useState } from "react";
 
 type Theme = "light" | "dark" | "system";
 
@@ -28,7 +28,8 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   });
   const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">(() => resolve(theme));
 
-  useEffect(() => {
+  // Before the first paint, which would otherwise be in the wrong theme.
+  useLayoutEffect(() => {
     const root = document.documentElement;
     const apply = (t: Theme) => {
       const resolved = resolve(t);

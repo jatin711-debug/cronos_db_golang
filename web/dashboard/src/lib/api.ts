@@ -9,7 +9,7 @@
 // stored in localStorage as 'cronos_admin_token' and sent as
 // Authorization: Bearer <token> on every request.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 const STORAGE_KEY = "cronos_admin_token";
 
@@ -22,6 +22,8 @@ export function getAdminToken(): string | null {
 }
 
 export function setAdminToken(token: string | null): void {
+  // What another user was shown must not outlive the change of user.
+  clearQueryCache();
   try {
     if (token === null || token === "") {
       localStorage.removeItem(STORAGE_KEY);
@@ -78,7 +80,7 @@ export function normalizeAdminResponse(path: string, value: Record<string, unkno
   const endpoint = path.split("?")[0].split("/").slice(3).join("/");
   const defaults: Record<string, Record<string, unknown>> = {
     topology: { local_node_id: "", is_cluster_mode: false, total_nodes: 0, alive_nodes: 0, total_partitions: 0, leader_partitions: 0, nodes: [], partitions: [], captured_at_unix_ms: 0 },
-    "partition-health": { partition_id: 0, high_watermark: 0, first_offset: 0, segment_count: 0, disk_usage_bytes: 0, active_timers: 0, ready_events: 0, cold_store_entries: 0, replay_error: "", last_error: "" },
+    "partition-health": { partition_id: 0, high_watermark: 0, first_offset: 0, segment_count: 0, disk_usage_bytes: 0, active_timers: 0, ready_events: 0, cold_store_entries: 0, replay_error: false, last_error: "" },
     "replication-lag": { partition_id: 0, leader_high_watermark: 0, followers: [] },
     "consumer-groups": { groups: [] },
     "consumer-group-lag": { group_id: "", partition_id: 0, committed_offset: 0, partition_high_watermark: 0, lag: 0 },
@@ -165,7 +167,7 @@ export interface PartitionHealthResponse {
   active_timers: number;
   ready_events: number;
   cold_store_entries: number;
-  replay_error: string;
+  replay_error: boolean;
   last_error: string;
 }
 
@@ -259,91 +261,126 @@ export interface QueryState<T> {
   updatedAt: number | null;
 }
 
-interface UseQueryOptions {
-  refetchInterval?: number;
+// The last answer per path. A view that opens again shows it at once and
+// refreshes it behind the scenes.
+const queryCache = new Map<string, { data: unknown; updatedAt: number }>();
+const QUERY_CACHE_LIMIT = 200;
+const QUERY_TIMEOUT_MS = 15_000;
+
+export function clearQueryCache(): void {
+  queryCache.clear();
 }
 
-function useQuery<T>(
-  fetcher: () => Promise<T>,
-  deps: unknown[] = [],
-  options: UseQueryOptions = {},
-): QueryState<T> {
-  const { refetchInterval } = options;
-  const [data, setData] = useState<T | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<string | null>(null);
-  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
-  const [tick, setTick] = useState(0);
+function remember(path: string, data: unknown): number {
+  const updatedAt = Date.now();
+  queryCache.delete(path);
+  queryCache.set(path, { data, updatedAt });
+  if (queryCache.size > QUERY_CACHE_LIMIT) {
+    queryCache.delete(queryCache.keys().next().value!);
+  }
+  return updatedAt;
+}
 
-  const refetch = useCallback(() => setTick((t) => t + 1), []);
+interface QueryResult<T> {
+  path: string;
+  data: T | null;
+  error: string | null;
+  updatedAt: number | null;
+}
+
+function initialResult<T>(path: string): QueryResult<T> {
+  const cached = queryCache.get(path);
+  return { path, data: (cached?.data as T) ?? null, error: null, updatedAt: cached?.updatedAt ?? null };
+}
+
+// useQuery polls a path. The next request starts one interval after the last
+// one ended, so a slow server is never asked twice at once, and nothing is
+// asked while the page is hidden. When a refresh fails, the last answer stays
+// next to the error, unless the server no longer lets this user see it.
+function useQuery<T>(path: string, refetchInterval: number): QueryState<T> {
+  const [stored, setStored] = useState<QueryResult<T>>(() => initialResult<T>(path));
+  // Until the effect below has run for a new path, the stored result is about
+  // another resource and must not be shown as this one's.
+  const result = stored.path === path ? stored : initialResult<T>(path);
+  const refresh = useRef<() => void>(() => {});
+  const refetch = useCallback(() => refresh.current(), []);
 
   useEffect(() => {
-    let cancelled = false;
-    // Only show a full loading state on the initial fetch. On background
-    // refetches keep the existing data visible so the page doesn't jump/reset
-    // scroll position every poll interval.
-    if (data === null) {
-      setLoading(true);
-    }
-    setError(null);
-    fetcher()
-      .then((value) => {
-        if (!cancelled) {
-          setData(value);
-          setUpdatedAt(Date.now());
-          setLoading(false);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err));
-          setLoading(false);
-        }
-      });
-    return () => {
-      cancelled = true;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let request: AbortController | null = null;
+    setStored((prev) => (prev.path === path ? prev : initialResult<T>(path)));
+
+    const load = async () => {
+      if (request) return;
+      clearTimeout(timer);
+      const current = new AbortController();
+      request = current;
+      const timeout = setTimeout(() => current.abort(), QUERY_TIMEOUT_MS);
+      try {
+        const data = await apiFetch<T>(path, { signal: current.signal });
+        if (!active) return;
+        setStored({ path, data, error: null, updatedAt: remember(path, data) });
+      } catch (err) {
+        if (!active) return;
+        const error = current.signal.aborted
+          ? "The server did not answer in time."
+          : err instanceof Error ? err.message : String(err);
+        const denied = /^40[13] /.test(error);
+        if (denied) queryCache.delete(path);
+        setStored((prev) => (denied || prev.path !== path
+          ? { path, data: null, error, updatedAt: null }
+          : { ...prev, error }));
+      } finally {
+        clearTimeout(timeout);
+        request = null;
+        if (active && !document.hidden) timer = setTimeout(load, refetchInterval);
+      }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tick, ...deps]);
+    const onVisibility = () => {
+      clearTimeout(timer);
+      if (!document.hidden) void load();
+    };
 
-  useEffect(() => {
-    if (!refetchInterval || refetchInterval <= 0) return;
-    const id = setInterval(() => setTick((t) => t + 1), refetchInterval);
-    return () => clearInterval(id);
-  }, [refetchInterval, ...deps]);
+    refresh.current = () => void load();
+    void load();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      request?.abort();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [path, refetchInterval]);
 
-  return { data, loading, error, refetch, updatedAt };
+  return {
+    data: result.data,
+    loading: result.data === null && result.error === null,
+    error: result.error,
+    refetch,
+    updatedAt: result.updatedAt,
+  };
 }
 
 // ---------------------------------------------------------------------------
 // Query hooks
 // ---------------------------------------------------------------------------
 
-export function useClusterTopology(): QueryState<ClusterTopology> {
-  return useQuery(() => apiFetch<ClusterTopology>("/api/admin/topology"), [], {
-    refetchInterval: 5000,
-  });
+export function useClusterTopology(refetchInterval = 5000): QueryState<ClusterTopology> {
+  return useQuery("/api/admin/topology", refetchInterval);
 }
 
 export function usePartitionHealth(partitionId: number): QueryState<PartitionHealthResponse> {
-  return useQuery(
-    () => apiFetch<PartitionHealthResponse>(`/api/admin/partition-health?partition_id=${partitionId}`),
-    [partitionId],
-    { refetchInterval: 10000 },
-  );
+  return useQuery(`/api/admin/partition-health?partition_id=${partitionId}`, 10_000);
 }
 
 export function useReplicationLag(partitionId?: number): QueryState<ReplicationLagResponse> {
   const qs = partitionId === undefined ? "" : `?partition_id=${partitionId}`;
-  return useQuery(() => apiFetch<ReplicationLagResponse>(`/api/admin/replication-lag${qs}`), [partitionId], {
-    refetchInterval: 10000,
-  });
+  return useQuery(`/api/admin/replication-lag${qs}`, 10_000);
 }
 
 export function useConsumerGroups(): QueryState<AdminListConsumerGroupsResponse> {
-  return useQuery(() => apiFetch<AdminListConsumerGroupsResponse>("/api/admin/consumer-groups"), [], {
-    refetchInterval: 10000,
-  });
+  return useQuery("/api/admin/consumer-groups", 10_000);
 }
 
 export function useConsumerGroupLag(
@@ -351,31 +388,23 @@ export function useConsumerGroupLag(
   partitionId: number,
 ): QueryState<AdminConsumerGroupLagResponse> {
   return useQuery(
-    () =>
-      apiFetch<AdminConsumerGroupLagResponse>(
-        `/api/admin/consumer-group-lag?group_id=${encodeURIComponent(groupId)}&partition_id=${partitionId}`,
-      ),
-    [groupId, partitionId],
-    { refetchInterval: 10000 },
+    `/api/admin/consumer-group-lag?group_id=${encodeURIComponent(groupId)}&partition_id=${partitionId}`,
+    10_000,
   );
 }
 
 export function useListSchemas(): QueryState<ListSchemasResponse> {
-  return useQuery(() => apiFetch<ListSchemasResponse>("/api/admin/schemas"), [], { refetchInterval: 30000 });
+  return useQuery("/api/admin/schemas", 30_000);
 }
 
 export function useGetSchema(topic: string, version?: number): QueryState<GetSchemaResponse> {
-  const qs = version === undefined ? `?topic=${encodeURIComponent(topic)}` : `?topic=${encodeURIComponent(topic)}&version=${version}`;
-  return useQuery(() => apiFetch<GetSchemaResponse>(`/api/admin/schema${qs}`), [topic, version], {
-    refetchInterval: 30000,
-  });
+  const suffix = version === undefined ? "" : `&version=${version}`;
+  return useQuery(`/api/admin/schema?topic=${encodeURIComponent(topic)}${suffix}`, 30_000);
 }
 
 export function useTenantUsage(tenantId?: string): QueryState<TenantUsageResponse> {
   const qs = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : "";
-  return useQuery(() => apiFetch<TenantUsageResponse>(`/api/admin/tenant-usage${qs}`), [tenantId], {
-    refetchInterval: 30000,
-  });
+  return useQuery(`/api/admin/tenant-usage${qs}`, 30_000);
 }
 
 // ---------------------------------------------------------------------------

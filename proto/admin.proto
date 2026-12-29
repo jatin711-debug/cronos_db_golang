@@ -125,6 +125,8 @@ message AdminConsumerGroupSummary {
   string group_id = 1;
   string topic = 2;
   repeated int32 partitions = 3;
+  // Subscriptions that are open on the partitions of the node that answers. A
+  // consumer has one per partition that it reads.
   int32 member_count = 4;
 }
 

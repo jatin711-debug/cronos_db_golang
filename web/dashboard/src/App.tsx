@@ -1,43 +1,30 @@
-import { lazy, Suspense } from "react";
 import { Link, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { cn } from "@/lib/utils";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { UserMenu } from "@/components/UserMenu";
 import { MobileNav } from "@/components/MobileNav";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
-
-const DashboardHome = lazy(() => import("@/views/DashboardHome").then((m) => ({ default: m.DashboardHome })));
-const ClusterTopologyView = lazy(() => import("@/views/ClusterTopologyView").then((m) => ({ default: m.ClusterTopologyView })));
-const PartitionHealthView = lazy(() => import("@/views/PartitionHealthView").then((m) => ({ default: m.PartitionHealthView })));
-const ReplicationLagView = lazy(() => import("@/views/ReplicationLagView").then((m) => ({ default: m.ReplicationLagView })));
-const ConsumerGroupsView = lazy(() => import("@/views/ConsumerGroupsView").then((m) => ({ default: m.ConsumerGroupsView })));
-const OperationsView = lazy(() => import("@/views/OperationsView").then((m) => ({ default: m.OperationsView })));
-const SchemasView = lazy(() => import("@/views/SchemasView").then((m) => ({ default: m.SchemasView })));
-const TenantUsageView = lazy(() => import("@/views/TenantUsageView").then((m) => ({ default: m.TenantUsageView })));
-const LoginView = lazy(() => import("@/views/LoginView").then((m) => ({ default: m.LoginView })));
-
-export const NAV = [
-  { path: "/dashboard", label: "Dashboard" },
-  { path: "/cluster", label: "Cluster" },
-  { path: "/partitions", label: "Partitions" },
-  { path: "/replication", label: "Replication" },
-  { path: "/consumers", label: "Consumers" },
-  { path: "/schemas", label: "Schemas" },
-  { path: "/tenants", label: "Tenants" },
-  { path: "/operations", label: "Operations" },
-];
+import { NAV } from "@/lib/nav";
+// The views are small: one file with all of them loads faster than a request
+// for each, and a tab that is open during an upgrade still finds every view.
+import { DashboardHome } from "@/views/DashboardHome";
+import { ClusterTopologyView } from "@/views/ClusterTopologyView";
+import { PartitionHealthView } from "@/views/PartitionHealthView";
+import { ReplicationLagView } from "@/views/ReplicationLagView";
+import { ConsumerGroupsView } from "@/views/ConsumerGroupsView";
+import { OperationsView } from "@/views/OperationsView";
+import { SchemasView } from "@/views/SchemasView";
+import { TenantUsageView } from "@/views/TenantUsageView";
+import { LoginView } from "@/views/LoginView";
 
 function Layout({ children }: { children: React.ReactNode }) {
   const location = useLocation();
   return (
     <div className="min-h-screen bg-(--color-background) text-(--color-foreground)">
       <header className="border-b border-(--color-border)">
-        <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
-          <div className="flex items-center gap-3">
-            <span className="text-xl font-semibold">⏰ CronosDB Admin</span>
-            <span className="text-xs text-muted-foreground">v0.2</span>
-          </div>
-          <nav className="hidden items-center gap-1 lg:flex">
+        <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-4">
+          <span className="text-xl font-semibold whitespace-nowrap">⏰ CronosDB Admin</span>
+          <nav className="hidden items-center lg:flex">
             {NAV.map((item) => {
               const active = location.pathname === item.path;
               return (
@@ -45,7 +32,7 @@ function Layout({ children }: { children: React.ReactNode }) {
                   key={item.path}
                   to={item.path}
                   className={cn(
-                    "rounded-md px-3 py-1.5 text-sm transition-colors",
+                    "rounded-md px-2 py-1.5 text-sm transition-colors",
                     active
                       ? "bg-(--color-primary) text-(--color-primary-foreground)"
                       : "text-muted-foreground hover:bg-(--color-accent)",
@@ -63,15 +50,10 @@ function Layout({ children }: { children: React.ReactNode }) {
           </div>
         </div>
       </header>
-      <main className="mx-auto max-w-6xl px-6 py-8">{children}</main>
-    </div>
-  );
-}
-
-function RouteSkeleton() {
-  return (
-    <div className="flex h-64 items-center justify-center text-sm text-muted-foreground">
-      Loading view…
+      <main className="mx-auto max-w-7xl px-6 py-8">
+        {/* Keyed, so that leaving a view that failed also leaves its error. */}
+        <ErrorBoundary key={location.pathname}>{children}</ErrorBoundary>
+      </main>
     </div>
   );
 }
@@ -84,22 +66,18 @@ export default function App() {
         path="/*"
         element={
           <Layout>
-            <ErrorBoundary>
-              <Suspense fallback={<RouteSkeleton />}>
-                <Routes>
-                  <Route path="/dashboard" element={<DashboardHome />} />
-                  <Route path="/cluster" element={<ClusterTopologyView />} />
-                  <Route path="/partitions" element={<PartitionHealthView />} />
-                  <Route path="/replication" element={<ReplicationLagView />} />
-                  <Route path="/consumers" element={<ConsumerGroupsView />} />
-                  <Route path="/schemas" element={<SchemasView />} />
-                  <Route path="/tenants" element={<TenantUsageView />} />
-                  <Route path="/operations" element={<OperationsView />} />
-                  <Route path="/" element={<Navigate to="/dashboard" replace />} />
-                  <Route path="*" element={<Navigate to="/dashboard" replace />} />
-                </Routes>
-              </Suspense>
-            </ErrorBoundary>
+            <Routes>
+              <Route path="/dashboard" element={<DashboardHome />} />
+              <Route path="/cluster" element={<ClusterTopologyView />} />
+              <Route path="/partitions" element={<PartitionHealthView />} />
+              <Route path="/replication" element={<ReplicationLagView />} />
+              <Route path="/consumers" element={<ConsumerGroupsView />} />
+              <Route path="/schemas" element={<SchemasView />} />
+              <Route path="/tenants" element={<TenantUsageView />} />
+              <Route path="/operations" element={<OperationsView />} />
+              <Route path="/" element={<Navigate to="/dashboard" replace />} />
+              <Route path="*" element={<Navigate to="/dashboard" replace />} />
+            </Routes>
           </Layout>
         }
       />
