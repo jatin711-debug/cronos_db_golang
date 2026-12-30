@@ -2,6 +2,7 @@ package partition
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -52,11 +53,19 @@ func (p *Partition) HoldUnaccepted(events []*types.Event, claimed bool) {
 	if !claimed || p.DedupStore == nil {
 		return
 	}
-	ids := make([]string, len(events))
-	stored := make([]int64, len(events))
-	createdTS := make([]int64, len(events))
-	for i, event := range events {
-		ids[i], stored[i], createdTS[i] = dedup.EventKey(event), dedup.AppendedAt(event.Offset), event.CreatedTs
+	ids := make([]string, 0, len(events))
+	stored := make([]int64, 0, len(events))
+	createdTS := make([]int64, 0, len(events))
+	for _, event := range events {
+		key := dedup.EventKey(event)
+		known, found, err := p.DedupStore.GetOffset(key)
+		if outcome, _ := dedup.DecodeOffset(known); err == nil && found && outcome == dedup.Accepted {
+			// Another replica has sent the ID meanwhile, as that of an event that
+			// was accepted long ago (see recordSentIDs). This one can still be cut
+			// from the log, and must not take the record along.
+			continue
+		}
+		ids, stored, createdTS = append(ids, key), append(stored, dedup.AppendedAt(event.Offset)), append(createdTS, event.CreatedTs)
 	}
 	if err := p.DedupStore.PutBatch(ids, stored, createdTS); err != nil {
 		// The IDs stay claimed, so retries are refused until these records are
@@ -65,6 +74,26 @@ func (p *Partition) HoldUnaccepted(events []*types.Event, claimed bool) {
 		log.Printf("[Partition %d] Recording %d unaccepted events at offsets %d-%d failed: %v",
 			p.ID, len(events), events[0].Offset, events[len(events)-1].Offset, err)
 	}
+}
+
+// recordAppended records the message ID of an entry of the log as appended, unless
+// it is recorded as that of an accepted publish. stored says that this changed
+// the record.
+func (p *Partition) recordAppended(event *types.Event) (accepted, stored bool, err error) {
+	key, value := dedup.EventKey(event), dedup.AppendedAt(event.Offset)
+	p.heldMu.Lock() // see recordSentIDs
+	defer p.heldMu.Unlock()
+	known, found, err := p.DedupStore.GetOffset(key)
+	if err != nil {
+		return false, false, err
+	}
+	if outcome, _ := dedup.DecodeOffset(known); found && outcome == dedup.Accepted {
+		return true, false, nil
+	}
+	if found && known == value {
+		return false, false, nil
+	}
+	return false, true, p.DedupStore.Put(key, value, event.GetCreatedTs())
 }
 
 // insertHeldLocked adds a range, keeping held ordered by offset and joining it
@@ -262,8 +291,17 @@ func (p *Partition) CutLog(offset int64) (int, error) {
 	if err := p.forgetBeyondLog(offset, "the leader's log replaces what this replica held there"); err != nil {
 		return 0, err
 	}
+	if !p.committedStays { // or else no entry that goes was committed
+		p.dedupProgress.saveMu.Lock()
+		defer p.dedupProgress.saveMu.Unlock()
+	}
 	p.dedupProgress.mu.Lock()
 	defer p.dedupProgress.mu.Unlock()
+	if !p.committedStays {
+		if err := errors.Join(p.loadDedupState(), p.lowerDurableIDs(offset)); err != nil {
+			return 0, err
+		}
+	}
 	removed, err := p.Wal.TruncateToOffset(offset)
 	p.dedupLogCut(offset)
 	if p.ConsumerGroup != nil {

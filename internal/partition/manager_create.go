@@ -219,6 +219,7 @@ func (pm *PartitionManager) createPartition(work *settling, partitionID int32, t
 		relocationBytes:   pm.config.WALRelocationBytes,
 		diskAdmission:     pm.DiskAdmission,
 		replicated:        pm.config.ClusterEnabled || pm.config.ReplicationFactor > 1,
+		committedStays:    pm.config.MinInSyncReplicas > 1,
 		expectedFollowers: max(0, pm.config.ReplicationFactor-1),
 		pruneWaitsAt:      -1,
 		ID:                partitionID,

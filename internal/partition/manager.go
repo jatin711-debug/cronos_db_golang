@@ -136,6 +136,10 @@ type Partition struct {
 	// replica. Its log is pruned from the start only, by its leader, and the
 	// other replicas follow (see retention.go). Immutable.
 	replicated bool
+	// committedStays says that a committed entry is in the log of every later
+	// leader. With min-insync-replicas 1 a leader commits what only it has, and
+	// the next one can use the offset for another event. Immutable.
+	committedStays bool
 	// expectedFollowers includes replicas not yet connected after promotion.
 	// Dropping removal records must wait for them too. Immutable.
 	expectedFollowers int

@@ -258,6 +258,101 @@ func TestMessageIDs_ATailThatNobodyAcceptedBelowTheLeadersLog(t *testing.T) {
 	}
 }
 
+// With min-insync-replicas 1 a leader accepts events that only it has. c does, and
+// a takes its place without them, uses their offsets for others, finishes these and
+// removes them. That c has recorded IDs for the offsets does not mean that it has
+// those of a's events.
+func TestMessageIDs_OffsetsThatTheFormerLeaderUsedForOtherEvents(t *testing.T) {
+	setUp := func(t *testing.T, alone int) (r *idReplicas, a, b, c *replicaLog, dir string) {
+		r = &idReplicas{t: t, minISR: 1}
+		dir = t.TempDir()
+		a, b, c = r.open("a", t.TempDir()), r.open("b", t.TempDir()), r.open("c", dir)
+		h := r.lead(c, 1, "a", "b")
+		r.publish(h, bigOrders("old", 3), a, b) // offsets 1-3
+		if err := c.pm.RetainFollowers(0, nil); err != nil {
+			t.Fatal(err)
+		}
+		r.publish(h, bigOrders("alone", alone)) // from 4 on
+		eventually(t, "the leader has recorded its IDs", func() bool { return c.pm.LocalReplicaPosition(0).IDsNext == int64(4+alone) })
+		return r, a, b, c, dir
+	}
+	crash := func(t *testing.T, r *idReplicas, dir string) *replicaLog {
+		now := t.TempDir()
+		if err := os.CopyFS(now, os.DirFS(dir)); err != nil {
+			t.Fatal(err)
+		}
+		return r.open("c", now)
+	}
+
+	// Its log ends before the start of a's log, right there, and after it.
+	for _, alone := range []int{3, 8, 10} {
+		for _, restarted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d events, restarted %v", alone, restarted), func(t *testing.T) {
+				t.Parallel()
+				r, a, b, c, dir := setUp(t, alone)
+				if restarted {
+					c.pm.Close() // which makes durable how far the IDs are recorded
+					c = r.open("c", dir)
+				}
+				h := r.lead(a, 2, "b")
+				r.publish(h, bigOrders("new", 9), b) // 4 is the start of the term, 5-13
+				r.finishAndRemove(a, 11)
+				b.waitOffsets("the follower's log", "[12 13]")
+				r.knows(c, true, "a", "b")
+				r.follow(a, "c")
+				c.waitOffsets("the log of the former leader", "[12 13]")
+				if restarted { // and it knows after a crash too that it lacks them
+					c = crash(t, r, dir)
+					r.knows(c, true, "a", "b")
+					r.follow(a, "c")
+				}
+				c.waitForIDs("the former leader has the IDs", "new-0", "new-6")
+				a.pm.DemoteFromLeader(0)
+				r.wantRefused(r.lead(c, 3, "b"), bigOrders("new", 9))
+			})
+		}
+	}
+
+	// It has a's events in time, and loses power after it has dropped them, or
+	// before it has made anything durable.
+	for _, dropped := range []bool{true, false} {
+		t.Run(fmt.Sprintf("follows in time, dropped %v", dropped), func(t *testing.T) {
+			t.Parallel()
+			r, a, b, c, dir := setUp(t, 10)
+			c.pm.Close()
+			h := r.lead(a, 2, "b")
+			c = r.open("c", dir)
+			r.follow(a, "c")
+			eventually(t, "the former leader has the new leader's log", func() bool {
+				event, err := c.p.Wal.ReadEvent(4)
+				return err == nil && event.GetTerm() == 2 && c.p.Wal.GetLastOffset() == 4
+			})
+			if !dropped {
+				c = crash(t, r, dir)
+				r.knows(c, true, "a", "b")
+				if err := a.pm.RetainFollowers(0, []string{"b"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.publish(h, bigOrders("new", 9), b)
+			if dropped {
+				eventually(t, "the follower has the events", func() bool { return c.p.Wal.GetLastOffset() == 13 })
+			}
+			r.finishAndRemove(a, 11)
+			if dropped {
+				c.waitOffsets("the former leader's log", "[12 13]")
+				c = crash(t, r, dir)
+			} else {
+				r.follow(a, "c")
+				c.waitOffsets("the former leader's log", "[12 13]")
+				c.waitForIDs("the former leader has the IDs", "new-0", "new-6")
+			}
+			a.pm.DemoteFromLeader(0)
+			r.wantRefused(r.lead(c, 3, "b"), bigOrders("new", 9))
+		})
+	}
+}
+
 // A follower that has its leader's log to the end keeps what the leader removes
 // until it has recorded the IDs, also when the leader has nothing left to compare
 // its log with.
@@ -300,23 +395,35 @@ func TestMessageIDs_AreOnDiskBeforeAFollowerDropsTheEvents(t *testing.T) {
 	r.wantRefused(r.lead(b, 2, "c-again"), bigOrders("order", 6))
 }
 
-// A publish that does not reach the log gives up its claim of the ID. If the ID
-// has been received from another replica meanwhile, that one stays.
+// A publish that does not reach the log gives up its claim of the ID, and one that
+// the followers do not confirm records where its event is. If the ID has been
+// received from another replica meanwhile, that one stays.
 func TestMessageIDs_AFailedPublishKeepsAReceivedID(t *testing.T) {
 	r := &idReplicas{t: t, minISR: 1}
 	a := r.open("a", t.TempDir())
 	events := orders("k", 2)
-	for _, event := range events {
-		if taken, err := a.p.DedupStore.IsDuplicate(dedup.EventKey(event), dedup.ClaimedOffset); err != nil || taken {
-			t.Fatalf("claim: %v, %v", taken, err)
+	received := []dedup.RecordedID{{Key: dedup.EventKey(events[0]), Offset: 3, CreatedTS: 1, ExpiresTS: time.Now().Add(time.Hour).UnixMilli()}}
+	claimAndReceive := func() {
+		t.Helper()
+		for _, event := range events {
+			if _, err := a.p.DedupStore.IsDuplicate(dedup.EventKey(event), dedup.ClaimedOffset); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := a.p.DedupStore.PutRecorded(received); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if err := a.p.DedupStore.PutRecorded([]dedup.RecordedID{{Key: dedup.EventKey(events[0]), Offset: 3, CreatedTS: 1, ExpiresTS: time.Now().Add(time.Hour).UnixMilli()}}); err != nil {
-		t.Fatal(err)
-	}
+	claimAndReceive()
 	rollbackPublish(a.p, events, true, nil)
 	a.wantRecorded("k-0", dedup.Accepted, true)
 	a.wantRecorded("k-1", 0, false)
+
+	claimAndReceive()
+	events[0].Offset, events[1].Offset = 500, 501
+	a.p.HoldUnaccepted(events, true)
+	a.wantRecorded("k-0", dedup.Accepted, true)
+	a.wantRecorded("k-1", dedup.Appended, true)
 }
 
 // Where no other node holds the partition, there is nobody to wait for.

@@ -420,10 +420,15 @@ func (p *Partition) followLogStart(start int64, restart bool) (followErr error) 
 	next := p.Wal.GetNextOffset()
 	restart = restart || next < start
 	waits := !restart && p.DedupStore != nil && p.idsDurableTo() < start
+	if !restart && !p.committedStays && p.agreedEnd() < start {
+		// The IDs can be those of entries that only this replica had. The rest of
+		// the request shows it, or else the log is restarted.
+		waits = true
+	}
 	switch {
 	case restart:
 		log.Printf("[Partition %d] This replica's log ends at offset %d and the leader's starts at %d; restarting it there", p.ID, next-1, start)
-		if err := p.replaceLog(func() error { return p.Wal.ResetTo(start) }); err != nil {
+		if err := p.replaceLog(p.Epoch(), func() error { return p.Wal.ResetTo(start) }); err != nil {
 			return err
 		}
 		p.dropHeld()

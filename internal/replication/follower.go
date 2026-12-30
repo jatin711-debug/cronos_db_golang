@@ -50,7 +50,7 @@ type Follower struct {
 	prepareTermStart func() error
 	// aroundInstall calls the function that puts a received log in the place of
 	// this replica's.
-	aroundInstall  func(install func() error) error
+	aroundInstall  func(epoch int64, install func() error) error
 	recoveryFormat uint32
 	applyRecovery  func() error
 }
@@ -95,8 +95,8 @@ func (f *Follower) SetTermStartHook(format uint32, prepare func() error) {
 
 // SetInstallHook has around called with the function that replaces this
 // replica's log, once a snapshot has been received, which can take minutes.
-// around must call it.
-func (f *Follower) SetInstallHook(around func(install func() error) error) {
+// epoch is that of the node which sent it. around must call the function.
+func (f *Follower) SetInstallHook(around func(epoch int64, install func() error) error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.aroundInstall = around
@@ -385,7 +385,7 @@ func (f *Follower) InstallSnapshot(ctx context.Context, leaderAddr string, parti
 		return nil
 	}
 	if aroundInstall != nil {
-		err = aroundInstall(install)
+		err = aroundInstall(trailer.GetEpoch(), install)
 	} else {
 		err = install()
 	}

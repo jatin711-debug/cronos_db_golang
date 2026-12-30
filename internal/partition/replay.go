@@ -114,27 +114,19 @@ func (pm *PartitionManager) recoverDedup(partition *Partition) (retErr error) {
 			if minCreatedTS > 0 && ev.GetCreatedTs() > 0 && ev.GetCreatedTs() < minCreatedTS {
 				continue
 			}
-			key := dedup.EventKey(ev)
-			stored, exists, err := partition.DedupStore.GetOffset(key)
-			if err != nil {
-				return fmt.Errorf("dedup recovery lookup %q: %w", mid, err)
-			}
-			if outcome, _ := dedup.DecodeOffset(stored); exists && outcome == dedup.Accepted {
-				continue
-			}
-			if appended < 0 {
-				appended = ev.Offset
-			}
-			if exists && stored == dedup.AppendedAt(ev.Offset) {
-				continue
-			}
 			// The log holds the event, which does not show that its publish
 			// was accepted. Recording where it is lets a retry finish that
 			// publish instead of appending the event a second time.
-			if err := partition.DedupStore.Put(key, dedup.AppendedAt(ev.Offset), ev.GetCreatedTs()); err != nil {
-				return fmt.Errorf("dedup recovery put %q: %w", mid, err)
+			accepted, stored, err := partition.recordAppended(ev)
+			if err != nil {
+				return fmt.Errorf("dedup recovery %q: %w", mid, err)
 			}
-			recovered++
+			if !accepted && appended < 0 {
+				appended = ev.Offset
+			}
+			if stored {
+				recovered++
+			}
 		}
 		// The last event the walk came by. The one at lastOffset may have been
 		// pruned.

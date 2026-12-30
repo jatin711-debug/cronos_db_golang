@@ -80,7 +80,7 @@ type dedupProgress struct {
 	loaded bool
 
 	// saveMu serializes making a point durable. It is taken without mu, which
-	// a promotion waits for.
+	// a promotion waits for, and before it.
 	saveMu sync.Mutex
 	saved  dedup.RecoveryPoint
 }
@@ -179,13 +179,28 @@ func (p *Partition) noteLogBegins(first int64) {
 
 // replaceLog calls install, which puts a copy of the leader's log in the place of
 // this replica's. Nobody reads the log for message IDs meanwhile: part of what
-// was read would be of the one log, and part of the other.
-func (p *Partition) replaceLog(install func() error) error {
+// was read would be of the one log, and part of the other. epoch is that of the
+// leader. The caller holds ReplicateMu.
+func (p *Partition) replaceLog(epoch int64, install func() error) error {
 	d := &p.dedupProgress
+	d.saveMu.Lock()
+	defer d.saveMu.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if err := p.loadDedupState(); err != nil {
 		return err
+	}
+	settled := d.settledNext()
+	if epoch != p.Epoch() {
+		p.agreedNext = 0 // that was said by an earlier leader
+	}
+	if !p.committedStays {
+		// Those that only this replica had. The leader has used their offsets for
+		// other events, whose IDs are asked for.
+		settled = min(settled, p.agreedEnd())
+		if err := p.lowerDurableIDs(settled); err != nil {
+			return err
+		}
 	}
 	err := install()
 	p.agreedNext = 0
@@ -193,13 +208,36 @@ func (p *Partition) replaceLog(install func() error) error {
 	if holds, holdsErr := p.logHolds(d.reached); holdsErr != nil || !holds {
 		// The IDs are read again, as those of committed entries. The settled
 		// ones stay: their entries were in every log that this can be.
-		settled := min(d.settledNext(), p.Wal.GetNextOffset())
+		settled = min(settled, p.Wal.GetNextOffset())
 		p.setAppended(nil)
 		p.dedupReached(nil)
 		d.base = settled
 	}
 	p.noteLogBegins(p.Wal.GetFirstOffset())
 	return err
+}
+
+// lowerDurableIDs is called before entries from the offset next on go that may have
+// been settled here and are not in the leader's log. What is on disk must not say
+// that the IDs of the entries that take their place are recorded. The caller holds
+// saveMu and mu.
+func (p *Partition) lowerDurableIDs(next int64) error {
+	if p.DedupStore == nil || p.dedupDurable.Load() <= next {
+		return nil
+	}
+	point, err := p.DedupStore.LoadRecoveryPoint()
+	if err != nil {
+		return fmt.Errorf("load dedup recovery point: %w", err)
+	}
+	if point != nil && point.SettledNext > next {
+		point.SettledNext = next
+		if err := p.DedupStore.SaveRecoveryPoint(*point); err != nil {
+			return fmt.Errorf("save dedup recovery point: %w", err)
+		}
+		p.dedupProgress.saved = *point
+	}
+	p.dedupDurable.Store(next)
+	return nil
 }
 
 // appendedThrough notes that a recovery has stored the IDs of the entries from
@@ -253,10 +291,21 @@ func (p *Partition) NoteAgreed(committedEnd, through int64) {
 }
 
 // AgreesThrough reports whether this replica's log is known to be the present
-// leader's through offset: this leader has shown it, or the entries are committed
-// and so in the log of every leader. The caller holds ReplicateMu.
-func (p *Partition) AgreesThrough(offset int64) bool {
-	return p.committedNext.Load() > offset || (p.agreedEpoch == p.Epoch() && p.agreedNext > offset)
+// leader's through offset. The caller holds ReplicateMu.
+func (p *Partition) AgreesThrough(offset int64) bool { return p.agreedEnd() > offset }
+
+// agreedEnd returns the offset before which this replica's log is known to be the
+// present leader's: this leader has shown it, or the entries are committed and so
+// in the log of every leader. The caller holds ReplicateMu.
+func (p *Partition) agreedEnd() int64 {
+	next := int64(0)
+	if p.agreedEpoch == p.Epoch() {
+		next = p.agreedNext
+	}
+	if p.committedStays {
+		next = max(next, p.committedNext.Load())
+	}
+	return next
 }
 
 // oldestDedupTS returns the creation time before which a message ID has
@@ -331,6 +380,8 @@ func (p *Partition) dedupLogCut(offset int64) {
 	}
 	p.agreedNext = min(p.agreedNext, offset)
 	p.dedupProgress.mark = nil
+	p.dedupProgress.base = min(p.dedupProgress.base, offset)
+	defer func() { p.dedupSettled.Store(p.dedupProgress.settledNext()) }()
 	settled := min(p.dedupProgress.settledNext(), offset)
 	if appended := p.dedupProgress.appended; appended != nil {
 		p.setAppended(&offsetRange{appended.from, min(appended.to, offset-1)})

@@ -355,7 +355,10 @@ when a partition is idle, names the offset the leader's log starts at
   leader's. The leader no longer knows in which term the entry before its first
   one was written, and a former leader can hold appends there that nobody
   accepted (`dropUnknownPrefix`). What this leader has shown to be equal, or is
-  known to be committed, is kept until its IDs are recorded.
+  known to be committed, is kept until its IDs are recorded. With
+  `--min-insync-replicas 1` only the former counts: a leader commits what only it
+  has, and the next one can use the offset for another event. A replica then asks
+  for the IDs of all removed entries that this leader has not shown to be equal.
 - Either way the entries below that offset count as complete for every
   consumer group on that replica, so that it does not look for them if it
   leads next.

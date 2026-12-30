@@ -211,12 +211,15 @@ func (pm *PartitionManager) askSourceForMissingIDs(ctx context.Context, p *Parti
 }
 
 // recordSentIDs stores IDs that another replica has sent. One that a publish
-// records at the same time is a duplicate after it as before.
+// records at the same time is a duplicate after it as before. heldMu keeps the
+// record from being replaced by one of an event that is not accepted.
 func (p *Partition) recordSentIDs(ids []*types.RecordedMessageID) error {
 	recorded := make([]dedup.RecordedID, 0, len(ids))
 	for _, id := range ids {
 		recorded = append(recorded, dedup.RecordedID{Key: string(id.GetKey()), Offset: id.GetOffset(), CreatedTS: id.GetCreatedTs(), ExpiresTS: id.GetExpiresTs()})
 	}
+	p.heldMu.Lock()
+	defer p.heldMu.Unlock()
 	if err := p.DedupStore.PutRecorded(recorded); err != nil {
 		return fmt.Errorf("store the message IDs: %w", err)
 	}
