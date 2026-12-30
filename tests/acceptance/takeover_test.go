@@ -80,6 +80,17 @@ func TestTakeoverDoesNotReadTheLog(t *testing.T) {
 	}
 	t.Logf("published in %s", time.Since(start).Round(time.Second))
 	time.Sleep(settled)
+	// What was read until now is not counted. A cluster that has just formed still
+	// moves partitions to other leaders, and such a handoff may leave up to 50,000
+	// entries to be read, or as many as are published while it takes place.
+	logged := make(map[string]int64)
+	for _, n := range c.nodes {
+		info, err := os.Stat(n.logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logged[n.id] = info.Size()
+	}
 
 	// One key for each partition, to publish to all of them all the time.
 	keys := make(map[int32]string)
@@ -182,7 +193,7 @@ func TestTakeoverDoesNotReadTheLog(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, match := range reseeded.FindAllSubmatch(data, -1) {
+		for _, match := range reseeded.FindAllSubmatch(data[logged[n.id]:], -1) {
 			count, _ := strconv.Atoi(string(match[1]))
 			read += count
 		}
