@@ -1834,7 +1834,11 @@ type ReplicationAppendRequest struct {
 	// there which was written in another term holds a tail that is not part of
 	// this leader's log, and removes it. An entry of this leader's own term at
 	// or after this offset came with a later request and stays.
-	LeaderLogEnd  int64 `protobuf:"varint,11,opt,name=leader_log_end,json=leaderLogEnd,proto3" json:"leader_log_end,omitempty"`
+	LeaderLogEnd int64 `protobuf:"varint,11,opt,name=leader_log_end,json=leaderLogEnd,proto3" json:"leader_log_end,omitempty"`
+	// Offset after the last entry that the leader knows to be committed: it is
+	// on the replicas the partition requires, and in the log of every later
+	// leader. 0 when the leader knows of none, or does not say.
+	CommittedEnd  int64 `protobuf:"varint,12,opt,name=committed_end,json=committedEnd,proto3" json:"committed_end,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1942,6 +1946,13 @@ func (x *ReplicationAppendRequest) GetLogStartOffset() int64 {
 func (x *ReplicationAppendRequest) GetLeaderLogEnd() int64 {
 	if x != nil {
 		return x.LeaderLogEnd
+	}
+	return 0
+}
+
+func (x *ReplicationAppendRequest) GetCommittedEnd() int64 {
+	if x != nil {
+		return x.CommittedEnd
 	}
 	return 0
 }
@@ -5961,7 +5972,7 @@ const file_proto_events_proto_rawDesc = "" +
 	"\x15partition_assignments\x18\x03 \x03(\v2C.cronos_db.RebalanceConsumerGroupResponse.PartitionAssignmentsEntryR\x14partitionAssignments\x1aG\n" +
 	"\x19PartitionAssignmentsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x05R\x05value:\x028\x01\"\xa4\x03\n" +
+	"\x05value\x18\x02 \x01(\x05R\x05value:\x028\x01\"\xc9\x03\n" +
 	"\x18ReplicationAppendRequest\x12!\n" +
 	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x12(\n" +
 	"\x06events\x18\x02 \x03(\v2\x10.cronos_db.EventR\x06events\x120\n" +
@@ -5975,7 +5986,8 @@ const file_proto_events_proto_rawDesc = "" +
 	"\x0fprev_log_offset\x18\t \x01(\x03R\rprevLogOffset\x12(\n" +
 	"\x10log_start_offset\x18\n" +
 	" \x01(\x03R\x0elogStartOffset\x12$\n" +
-	"\x0eleader_log_end\x18\v \x01(\x03R\fleaderLogEnd\"\x8b\x01\n" +
+	"\x0eleader_log_end\x18\v \x01(\x03R\fleaderLogEnd\x12#\n" +
+	"\rcommitted_end\x18\f \x01(\x03R\fcommittedEnd\"\x8b\x01\n" +
 	"!ReplicationLifecycleAppendRequest\x12)\n" +
 	"\x10lifecycle_format\x18\x01 \x01(\rR\x0flifecycleFormat\x12;\n" +
 	"\x06append\x18\x02 \x01(\v2#.cronos_db.ReplicationAppendRequestR\x06append\"\xb2\x01\n" +

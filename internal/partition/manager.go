@@ -107,6 +107,11 @@ type Partition struct {
 	replayErr atomic.Pointer[error]
 	timersErr atomic.Pointer[error]
 	dedupErr  atomic.Pointer[error]
+	// dedupProgress is how far into the log the dedup store has the message IDs.
+	dedupProgress dedupProgress
+	// committedNext is one past the last entry of the log that a leader said is
+	// committed, 0 while none has. See NoteCommitted.
+	committedNext atomic.Int64
 	// recovering says that recoverAgain is at work on this partition.
 	recovering atomic.Bool
 	// promotions paces the attempts to make this replica the leader.
@@ -234,7 +239,10 @@ type PartitionManager struct {
 	logWalks chan struct{}
 	// timerWalks holds an entry for the partition whose log is being read for
 	// its timers in the background (see timers.go).
-	timerWalks     chan struct{}
+	timerWalks chan struct{}
+	// dedupWalks holds an entry for the partition whose log is being read for
+	// the message IDs in it while this node follows (see dedup_progress.go).
+	dedupWalks     chan struct{}
 	timerWalkPause time.Duration // timerWalkPause, but in tests
 	// snapshotThreshold and snapshotRequest are set by SetSnapshotCatchUp.
 	// Guarded by mu.
@@ -268,6 +276,7 @@ func NewPartitionManager(nodeID string, config *types.Config) *PartitionManager 
 		settling:        make(map[int32]*settling),
 		logWalks:        make(chan struct{}, maxLogWalks),
 		timerWalks:      make(chan struct{}, 1),
+		dedupWalks:      make(chan struct{}, 1),
 		timerWalkPause:  timerWalkPause,
 		nodeID:          nodeID,
 		config:          config,

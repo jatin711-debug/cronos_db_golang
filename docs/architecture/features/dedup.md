@@ -42,6 +42,21 @@ Deduplication prevents duplicate message processing while keeping publish latenc
   rebuild needs a larger `--bloom-capacity`.
 - The Rust bloom filter is used only in cgo builds. Any build without cgo, on any system, uses the pure-Go bloom filter (`rust_bloom_nocgo.go` returns nil and callers fall back to `GoBloomFilter`); the release binaries are built this way. The Docker image is built with cgo and ships `libcronos_dedup.so`, so it uses the Rust filter.
 - Publish path **claims** IDs before WAL append and **`RollbackBatch`** on definite pre-append failure so retries are not spurious duplicates. A check that itself fails, for one ID or partway through a batch, leaves no claim behind.
+- **Followers record IDs behind the log.** A leader must know the message IDs
+  in its log before it takes a publish. Until v1.0.0-rc.2 a node read them from
+  the log when it was made leader, from where it had last started or led:
+  seconds for each million events, without a publish taken meanwhile. A
+  follower now records the IDs of committed entries every two seconds
+  (`followDedup` in [dedup_progress.go](../../../internal/partition/dedup_progress.go)),
+  so a promotion reads the entries of the last moments only. Requests name the
+  end of what is committed (`committed_end`, see
+  [Replication](replication.md)); with a leader that does not send it, or
+  without term-start records, the promotion reads the log as before. Every
+  replica's dedup store therefore holds the partition's IDs on disk.
+- **Only a leader keeps the filter in memory.** The store of a follower *rests*
+  (`Manager.Rest`): it has no filter, and its few checks go to Pebble. It wakes
+  when the node is made leader. The partition takes publishes at once and
+  checks IDs in Pebble until the filter has been filled.
 - **Crash recovery:** on partition start, `recoverDedupFromWAL` re-seeds claims from the WAL tail, because the dedup Pebble store writes with `DisableWAL` + `NoSync` and can lose recent claims in a crash. Recovery walks the retained log in bounded byte pages from a validated `(offset, term, message ID)` checkpoint, skipping events older than the dedup TTL. The checkpoint is saved only after pending IDs and Pebble tables are flushed. Without a valid checkpoint, which includes one whose event retention has removed, every retained entry is examined; a recovery error blocks startup or promotion.
 - TTL pruning bounds store growth (default 7 days).
 - Deduplication concerns publish retries, not end-to-end processing exactly

@@ -332,6 +332,11 @@ message ReplicationAppendRequest {
   // this leader's log, and removes it. An entry of this leader's own term at
   // or after this offset came with a later request and stays.
   int64 leader_log_end = 11;
+
+  // Offset after the last entry that the leader knows to be committed: it is
+  // on the replicas the partition requires, and in the log of every later
+  // leader. 0 when the leader knows of none, or does not say.
+  int64 committed_end = 12;
 }
 
 // ReplicationLifecycleAppendRequest is an append for a partition that

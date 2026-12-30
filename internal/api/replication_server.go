@@ -305,6 +305,14 @@ func (h *ReplicationServiceHandler) appendBatch(req *types.ReplicationAppendRequ
 		return reject(err.Error())
 	}
 
+	// The logs agree up to the last entry of the request, or without one up to
+	// the entry it follows.
+	if sent := req.GetEvents(); len(sent) > 0 {
+		p.NoteCommitted(req.GetCommittedEnd(), sent[len(sent)-1].GetOffset())
+	} else if prev := req.GetPrevLogOffset(); req.GetHasPrevLog() && prev < p.Wal.GetNextOffset() {
+		p.NoteCommitted(req.GetCommittedEnd(), prev)
+	}
+
 	return &types.ReplicationAppendResponse{
 		Success:    true,
 		LastOffset: p.Wal.GetLastOffset(),

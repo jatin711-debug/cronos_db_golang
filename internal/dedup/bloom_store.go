@@ -194,7 +194,8 @@ type BloomPebbleStore struct {
 	// Claims are striped so unrelated message IDs can proceed concurrently,
 	// while the check-and-store sequence for the same ID remains atomic.
 	claimLocks [64]sync.Mutex
-	bloomReady atomic.Bool   // true after startup rebuild completes
+	bloomReady atomic.Bool   // true after startup rebuild completes; never while resting
+	resting    atomic.Bool   // true while there is no filter (see Rest); changes under bloomMu
 	bloomEpoch atomic.Uint64 // bumped on reset so batch paths reclassify
 	rebuildWG  sync.WaitGroup
 	// rebuildMu lets one rebuild of the filter run at a time. Two at once
@@ -222,6 +223,17 @@ type BloomPebbleStore struct {
 // falsePositiveRate is the target bloom FPR (e.g. 0.01 for 1%).
 // mem sizes the Pebble database and gives the shared cache; it may be nil.
 func NewBloomPebbleStore(dataDir string, partitionID int32, ttlHours int32, expectedItems uint64, falsePositiveRate float64, mem *pebblemem.Budget) (*BloomPebbleStore, error) {
+	store, err := NewRestingBloomPebbleStore(dataDir, partitionID, ttlHours, expectedItems, falsePositiveRate, mem)
+	if err != nil {
+		return nil, err
+	}
+	store.Wake()
+	return store, nil
+}
+
+// NewRestingBloomPebbleStore is NewBloomPebbleStore for a store that rests until
+// Wake is called (see Rest).
+func NewRestingBloomPebbleStore(dataDir string, partitionID int32, ttlHours int32, expectedItems uint64, falsePositiveRate float64, mem *pebblemem.Budget) (*BloomPebbleStore, error) {
 	// Create underlying PebbleDB store
 	pebble, err := NewPebbleStore(dataDir, partitionID, ttlHours, mem)
 	if err != nil {
@@ -237,9 +249,79 @@ func NewBloomPebbleStore(dataDir string, partitionID int32, ttlHours int32, expe
 		bloomCapacity:       expectedItems,
 		falsePositiveThresh: 0.05, // 5% FPR threshold triggers reset
 	}
-	store.rebuildWG.Add(1)
-	go store.rebuildBloom()
+	store.resting.Store(true)
 	return store, nil
+}
+
+// Rest frees the filter. It is for the store of a partition that this node
+// follows: message IDs are recorded there, a great many of them, but no publish
+// asks about one before the node leads. A filter takes over a hundred megabytes
+// at the default capacity, and a node follows more partitions than it leads.
+//
+// A resting store answers from Pebble. Neither Rest nor Wake waits for a claim
+// or for the disk.
+func (s *BloomPebbleStore) Rest() {
+	s.bloomMu.Lock()
+	rested := s.resting.Swap(true)
+	if s.bloomReady.Swap(false) {
+		s.resetCounters()
+	}
+	s.bloomEpoch.Add(1)
+	s.bloomMu.Unlock()
+	if rested {
+		return
+	}
+	s.rebuildWG.Add(1)
+	go func() {
+		defer s.rebuildWG.Done()
+		s.rebuildMu.Lock() // a rebuild that is running sees that it is not wanted
+		defer s.rebuildMu.Unlock()
+		// A claim that has begun with the filter ends with it.
+		for i := range s.claimLocks {
+			s.claimLocks[i].Lock()
+			defer s.claimLocks[i].Unlock()
+		}
+		s.bloomMu.Lock()
+		defer s.bloomMu.Unlock()
+		if filter, ok := s.bloom.(*lazyBloom); ok && s.resting.Load() {
+			filter.Release()
+		}
+	}()
+}
+
+// Wake has the filter built again, in the background. Until it is there every
+// check goes to Pebble, as after a restart.
+func (s *BloomPebbleStore) Wake() {
+	s.bloomMu.Lock()
+	rested := s.resting.Swap(false)
+	s.bloomMu.Unlock()
+	if !rested {
+		return
+	}
+	s.rebuildWG.Add(1)
+	go s.rebuildBloom()
+}
+
+// resetCounters forgets what is known of a filter that is given up.
+func (s *BloomPebbleStore) resetCounters() {
+	atomic.StoreUint64(&s.bloomHits, 0)
+	atomic.StoreUint64(&s.bloomFalsePos, 0)
+	atomic.StoreUint64(&s.pebbleHits, 0)
+}
+
+// addToFilter publishes IDs that are in Pebble, or that a claim is about to put
+// there. A resting store has no filter to add them to, and its next one is
+// filled from Pebble: from a snapshot taken after Wake, and after every claim
+// that was under way has ended.
+func (s *BloomPebbleStore) addToFilter(ids ...string) {
+	s.bloomMu.Lock()
+	defer s.bloomMu.Unlock()
+	if s.resting.Load() {
+		return
+	}
+	for _, id := range ids {
+		s.bloom.Add(id)
+	}
 }
 
 const bloomClaimStripeCount = 64
@@ -304,9 +386,7 @@ func (s *BloomPebbleStore) CheckAndStore(messageID string, offset int64) (bool, 
 	// alongside has already taken its snapshot of Pebble and will not see it.
 	if !s.bloomReady.Load() {
 		path = "pebble_rebuild"
-		s.bloomMu.Lock()
-		s.bloom.Add(messageID)
-		s.bloomMu.Unlock()
+		s.addToFilter(messageID)
 		exists, err := s.pebble.CheckAndStore(messageID, offset)
 		if exists {
 			atomic.AddUint64(&s.pebbleHits, 1)
@@ -396,11 +476,7 @@ func (s *BloomPebbleStore) CheckAndStoreBatch(messageIDs []string, offsets []int
 	}
 
 	if !s.bloomReady.Load() {
-		s.bloomMu.Lock()
-		for _, id := range uniqueIDs {
-			s.bloom.Add(id)
-		}
-		s.bloomMu.Unlock()
+		s.addToFilter(uniqueIDs...)
 		var claimed []string
 		for i, id := range uniqueIDs {
 			exists, err := s.pebble.CheckAndStore(id, uniqueOffsets[i])
@@ -580,9 +656,7 @@ func (s *BloomPebbleStore) Put(messageID string, offset int64, createdTS int64) 
 	if err := s.pebble.Put(messageID, offset, createdTS); err != nil {
 		return err
 	}
-	s.bloomMu.Lock()
-	s.bloom.Add(messageID)
-	s.bloomMu.Unlock()
+	s.addToFilter(messageID)
 	return nil
 }
 
@@ -599,11 +673,7 @@ func (s *BloomPebbleStore) PutBatch(messageIDs []string, offsets, createdTS []in
 	if err := s.pebble.PutBatch(messageIDs, offsets, createdTS); err != nil {
 		return err
 	}
-	s.bloomMu.Lock()
-	for _, id := range messageIDs {
-		s.bloom.Add(id)
-	}
-	s.bloomMu.Unlock()
+	s.addToFilter(messageIDs...)
 	return nil
 }
 
@@ -678,17 +748,29 @@ func (s *BloomPebbleStore) refreshBloom() {
 	for i := 0; i < bloomClaimStripeCount; i++ {
 		s.claimLocks[i].Lock()
 	}
+	unlockClaims := func() {
+		s.pebble.claimMu.Unlock()
+		for i := bloomClaimStripeCount - 1; i >= 0; i-- {
+			s.claimLocks[i].Unlock()
+		}
+	}
 	s.pebble.claimMu.Lock()
 	s.bloomMu.Lock()
+	if s.resting.Load() {
+		s.bloomMu.Unlock()
+		unlockClaims()
+		return
+	}
 	if s.bloomReady.Swap(false) {
-		// They describe the filter that is given up. At the start there was
-		// none, and claims have been counted meanwhile.
-		atomic.StoreUint64(&s.bloomHits, 0)
-		atomic.StoreUint64(&s.bloomFalsePos, 0)
-		atomic.StoreUint64(&s.pebbleHits, 0)
+		// At the start there was no filter, and claims have been counted
+		// meanwhile.
+		s.resetCounters()
 	}
 	s.bloom.Reset()
-	s.bloomEpoch.Add(1)
+	// IDs that are recorded while the store rests are in no filter. If it has
+	// rested since this moment, this one lacks them, even when it is awake
+	// again by now: the rebuild that Wake began fills another.
+	epoch := s.bloomEpoch.Add(1)
 	s.bloomMu.Unlock()
 	iter, iterErr := s.pebble.db.NewIter(nil)
 	s.pebble.pendingMu.RLock()
@@ -697,10 +779,7 @@ func (s *BloomPebbleStore) refreshBloom() {
 		pending = append(pending, key)
 	}
 	s.pebble.pendingMu.RUnlock()
-	s.pebble.claimMu.Unlock()
-	for i := bloomClaimStripeCount - 1; i >= 0; i-- {
-		s.claimLocks[i].Unlock()
-	}
+	unlockClaims()
 	if iterErr != nil {
 		// Checks keep going to Pebble, which is correct, until a later
 		// refresh succeeds.
@@ -712,11 +791,7 @@ func (s *BloomPebbleStore) refreshBloom() {
 	const addBatch = 4096
 	keys := make([]string, 0, addBatch)
 	add := func() {
-		s.bloomMu.Lock()
-		for _, key := range keys {
-			s.bloom.Add(key)
-		}
-		s.bloomMu.Unlock()
+		s.addToFilter(keys...)
 		keys = keys[:0]
 	}
 	var abandoned [][]byte
@@ -727,6 +802,9 @@ func (s *BloomPebbleStore) refreshBloom() {
 		}
 		keys = append(keys, string(iter.Key()))
 		if len(keys) == addBatch {
+			if s.bloomEpoch.Load() != epoch {
+				return
+			}
 			add()
 		}
 	}
@@ -744,7 +822,11 @@ func (s *BloomPebbleStore) refreshBloom() {
 			log.Printf("[DEDUP-%d] dropped %d claims abandoned by an earlier run", s.pebble.partitionID, dropped)
 		}
 	}
-	s.bloomReady.Store(true)
+	s.bloomMu.Lock()
+	if s.bloomEpoch.Load() == epoch {
+		s.bloomReady.Store(true)
+	}
+	s.bloomMu.Unlock()
 }
 
 // GetStats returns Pebble stats merged with bloom hit/false-positive counters.
@@ -768,6 +850,8 @@ func (s *BloomPebbleStore) addCounters(stats *DedupStats) {
 	stats.BloomHits = atomic.LoadUint64(&s.bloomHits)
 	stats.BloomFalsePositives = atomic.LoadUint64(&s.bloomFalsePos)
 	stats.PebbleHits = atomic.LoadUint64(&s.pebbleHits)
+	s.bloomMu.RLock()
+	defer s.bloomMu.RUnlock()
 	stats.BloomMemoryBytes = s.bloom.MemoryUsageBytes()
 	stats.BloomCount = s.bloom.Count()
 }

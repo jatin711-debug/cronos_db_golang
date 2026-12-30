@@ -283,7 +283,7 @@ This section is organized by feature area and tells you where to read first, wha
   - `internal/partition/recovery_snapshot.go`, `internal/recoverystate/file.go`
 - Main flow:
   - Partition creation wires WAL, scheduler, dedup, consumer group, dispatcher, worker.
-  - A partition start replays timers (`replayWALTimers`) only for events whose time has not come. Events already due stay in the log; each subscription reads what its group has not finished at its consumers' pace (`redriveRetained`), so a restart does not load the backlog into memory.
+  - A partition that starts, or is made leader, takes publishes first and then loads its timers in the background (`loadTimers`), only for events whose time has not come. Events already due stay in the log; each subscription reads what its group has not finished at its consumers' pace (`redriveRetained`), so a restart does not load the backlog into memory.
   - Lookup can be lazy in cluster mode via hash-derived partition IDs.
   - Manager also handles leader promotion/demotion and follower registration.
 - Reliability decisions:

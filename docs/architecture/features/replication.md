@@ -221,6 +221,12 @@ copied the whole log to the system's temporary directory with the lock held.
   logs to be equal and refuses publishes while it waits, could not finish.
   An entry of the leader's own term at that offset stays: it came with a
   later request, and the one that says the log ends there arrived late.
+- **What is committed.** In term-start mode every request also names the offset
+  after the last entry that the leader knows is committed (`committed_end`; 0
+  when it does not say). The follower records the message IDs of the entries
+  before it, as far as its own log is known to be the leader's, so that it does
+  not have to read them when it is made leader (see [Deduplication](dedup.md)).
+  Nothing is delivered or acknowledged on the strength of it.
 - **Failover.** When the committed leader is dead, the Raft leader asks the
   remaining replicas where their logs end (`ReplicationService.Position`) and
   elects the most complete one. It needs `replicas - minISR + 1` answers to be

@@ -109,30 +109,6 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 		}
 	})
 
-	// Start dedup pruning loop (runs every hour)
-	partition.background.Add(1)
-	utils.GoSafe("partition-dedup-prune-loop", func() {
-		defer partition.background.Done()
-		ticker := time.NewTicker(1 * time.Hour)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ticker.C:
-				if partition.DedupStore != nil {
-					pruned, err := partition.DedupStore.PruneExpired()
-					if err != nil {
-						log.Printf("[Partition %d] Dedup prune error: %v", partition.ID, err)
-					} else if pruned > 0 {
-						log.Printf("[Partition %d] Pruned %d expired dedup entries", partition.ID, pruned)
-					}
-				}
-			case <-partition.deliveryQuit:
-				return
-			}
-		}
-	})
-
 	return nil
 }
 

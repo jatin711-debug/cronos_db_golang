@@ -357,3 +357,19 @@ func (m *Manager) Checkpoint(destDir string) error {
 func (m *Manager) GetOffset(messageID string) (int64, bool, error) {
 	return m.store.GetOffset(messageID)
 }
+
+// Rest tells the store that no publish will ask it about an ID before Wake is
+// called, so that it can free what it keeps in memory for that.
+func (m *Manager) Rest() {
+	if store, ok := m.store.(interface{ Rest() }); ok {
+		store.Rest()
+	}
+}
+
+// Wake ends Rest. The store answers publishes correctly at once, and soon as
+// fast as before.
+func (m *Manager) Wake() {
+	if store, ok := m.store.(interface{ Wake() }); ok {
+		store.Wake()
+	}
+}

@@ -210,6 +210,8 @@ func (pm *PartitionManager) SyncPartitionFromLeader(partitionID int32, leaderAdd
 	if partition.IsLeader() {
 		return fmt.Errorf("partition %d is led by this node; refusing snapshot install", partitionID)
 	}
+	partition.dedupProgress.mu.Lock()
+	defer partition.dedupProgress.mu.Unlock()
 	// The follower refuses a source that is behind the epoch accepted here.
 	partition.Follower.SetLeader(fmt.Sprintf("leader-%d", partitionID), leaderAddr, partition.Epoch())
 	if err := partition.Follower.InstallSnapshot(ctx, leaderAddr, partitionID, 0); err != nil {
@@ -318,6 +320,7 @@ func (pm *PartitionManager) promote(partition *Partition, epoch int64) error {
 		return err
 	}
 	if pm.config.ReplicationFactor <= 1 {
+		partition.DedupStore.Wake()
 		partition.leader.Store(true)
 		partition.wakeFeed()
 		return nil
@@ -370,6 +373,7 @@ func (pm *PartitionManager) promote(partition *Partition, epoch int64) error {
 	}
 	leader.Start()
 	partition.replQuorum.Store(leader)
+	partition.DedupStore.Wake()
 	partition.leader.Store(true)
 	partition.wakeFeed()
 
@@ -406,7 +410,7 @@ func (pm *PartitionManager) replayForPromotion(partition *Partition) error {
 	// partition is replicated: both are needed here only for a partition that
 	// was running.
 	if wasStarted {
-		if err := pm.recoverDedupFromWAL(partition); err != nil {
+		if err := pm.recoverDedup(partition); err != nil {
 			return err
 		}
 	}
@@ -511,6 +515,9 @@ func (pm *PartitionManager) demoteLocked(partition *Partition) {
 	// the log is scheduled anew: it may not be the same log by then.
 	if err := partition.resetSchedule(); err != nil {
 		log.Printf("[PARTITION] Partition %d: clearing the schedule on demotion failed: %v", partition.ID, err)
+	}
+	if partition.replicated {
+		partition.DedupStore.Rest()
 	}
 
 	log.Printf("[PARTITION] Partition %d demoted from leader", partition.ID)

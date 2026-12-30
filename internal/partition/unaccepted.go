@@ -261,7 +261,10 @@ func (p *Partition) CutLog(offset int64) (int, error) {
 	if err := p.forgetBeyondLog(offset, "the leader's log replaces what this replica held there"); err != nil {
 		return 0, err
 	}
+	p.dedupProgress.mu.Lock()
+	defer p.dedupProgress.mu.Unlock()
 	removed, err := p.Wal.TruncateToOffset(offset)
+	p.dedupLogCut(offset)
 	if p.ConsumerGroup != nil {
 		// A read of the log made between the forgetting above and the cut
 		// saw the entries that went.

@@ -2,6 +2,7 @@ package partition
 
 import (
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -73,6 +74,7 @@ func TestPartitionOpensOnceItsRecoverySucceeds(t *testing.T) {
 		}
 	}
 	wantOpens(t, pm, 10*time.Second)
+	waitForTimers(t, p)
 	if timers := p.Scheduler.GetStats().ActiveTimers; timers != 1 {
 		t.Fatalf("%d timers scheduled after the recovery, want 1", timers)
 	}
@@ -146,12 +148,13 @@ func TestPromotionsThatKeepFailingAreSpacedOut(t *testing.T) {
 	if err := pm.StartPartition(0); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Wal.AppendEvent(&types.Event{MessageId: "id-2", Topic: "orders", CreatedTs: time.Now().UnixMilli(), ScheduleTs: time.Now().Add(time.Hour).UnixMilli()}); err != nil {
-		t.Fatal(err)
-	}
 	flaky := flakyRecoveryStore{dedup.NewMemoryStore(), &atomic.Int32{}}
 	p.DedupStore = dedup.NewManager(flaky)
 	for attempt := range 2 {
+		// A promotion reads what the last recovery has not.
+		if err := p.Wal.AppendEvent(&types.Event{MessageId: fmt.Sprintf("new-%d", attempt), Topic: "orders", CreatedTs: time.Now().UnixMilli(), ScheduleTs: time.Now().Add(time.Hour).UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
 		flaky.failures.Store(1)
 		if err := pm.PromoteToLeader(0, 5); err == nil {
 			t.Fatalf("promotion %d succeeded although its recovery failed", attempt+1)
