@@ -259,6 +259,20 @@ func restoreFromBackups(t *testing.T, previous string) {
 		}
 	}()
 
+	// The backups that count come after some of these publishes. The first can
+	// wait for a second: a cluster that has just formed still moves partitions to
+	// other leaders, and a backup keeps publishes waiting while it is cut.
+	for giveUp := time.Now().Add(45 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		events.mu.Lock()
+		count := len(acknowledged)
+		events.mu.Unlock()
+		if count >= 10 {
+			break
+		}
+		if time.Now().After(giveUp) {
+			t.Fatalf("%d publishes were acknowledged within 45 seconds", count)
+		}
+	}
 	step(t, "waiting for every node to take a backup")
 	mark := time.Now().Add(time.Second) // the acknowledgements have a moment to be recorded
 	chosen := make(map[string]string)
