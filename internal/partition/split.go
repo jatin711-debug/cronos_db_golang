@@ -167,6 +167,7 @@ func (sm *SplitManager) SplitPartition(sourceID int32, newID int32, splitOffset 
 				err = fmt.Errorf("append WAL events to new partition: %w", appendErr)
 				return err
 			}
+			newPart.NoteUnrecordedIDs()
 
 			if newPart.Scheduler != nil {
 				if schedErr := newPart.Scheduler.ScheduleBatch(toMigrate); schedErr != nil {

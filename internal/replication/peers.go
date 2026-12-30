@@ -63,6 +63,28 @@ func (p *Peers) LeaderReport(ctx context.Context, addr string, tlsConfig *MTLSCo
 	})
 }
 
+// MessageIDs asks the node at addr for the message IDs that it has recorded for
+// entries of a partition which are not in the log any more, and calls take with
+// each part of the answer. It returns nil once all have been taken.
+func (p *Peers) MessageIDs(ctx context.Context, addr string, req *types.ReplicationMessageIDsRequest, tlsConfig *MTLSConfig, take func(*types.ReplicationMessageIDs) error) error {
+	_, err := askPeer(p, addr, tlsConfig, func(client types.ReplicationServiceClient) (struct{}, error) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stream, err := client.MessageIDs(ctx, req)
+		for err == nil {
+			var part *types.ReplicationMessageIDs
+			if part, err = stream.Recv(); err != nil {
+				break
+			}
+			if err = take(part); err == nil && part.GetDone() {
+				return struct{}{}, nil
+			}
+		}
+		return struct{}{}, err
+	})
+	return err
+}
+
 func askPeer[T any](p *Peers, addr string, tlsConfig *MTLSConfig, ask func(types.ReplicationServiceClient) (T, error)) (T, error) {
 	pc, err := p.take(addr, tlsConfig)
 	if err != nil {

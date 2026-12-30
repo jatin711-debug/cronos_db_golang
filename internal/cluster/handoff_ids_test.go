@@ -7,16 +7,16 @@ import (
 	"time"
 )
 
-func (f *fakePositions) ReplicaRecordedIDs(_ context.Context, addr string, _ int32) (next, first, last int64, err error) {
+func (f *fakePositions) ReplicaRecordedIDs(_ context.Context, addr string, _ int32) (next, first, last, missing int64, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if addr == "" {
 		addr = f.local
 	}
 	if f.unreachable[addr] {
-		return 0, 0, -1, fmt.Errorf("node %s unreachable", addr)
+		return 0, 0, -1, 0, fmt.Errorf("node %s unreachable", addr)
 	}
-	return f.ids[addr], f.starts[addr], f.byNode[addr].LastOffset, nil
+	return f.ids[addr], f.starts[addr], f.byNode[addr].LastOffset, f.missing[addr], nil
 }
 
 func (f *fakePositions) recordIDs(node string, next int64) {
@@ -92,6 +92,25 @@ func TestHandoff_WaitsForTheTargetToRecordTheMessageIDs(t *testing.T) {
 		waits(t, f, "the target may still get further")
 		ago(idsWaitLimit)
 		starts(t, f, "the target stopped recording them")
+	})
+	t.Run("a node that lacks IDs of removed events", func(t *testing.T) {
+		f := newFixture(t)
+		lacks := func(missing int64) {
+			f.positions.mu.Lock()
+			defer f.positions.mu.Unlock()
+			f.positions.missing = map[string]int64{"node-2": missing}
+		}
+		f.positions.recordIDs("node-2", end+1)
+		lacks(1)
+		waits(t, f, "the target has not been sent any")
+		wait := f.manager.idsWaits[0]
+		wait.since = time.Now().Add(-idsWaitLimit)
+		f.manager.idsWaits[0] = wait
+		lacks(4097)
+		f.positions.recordIDs("node-2", end+2)
+		waits(t, f, "the target is being sent them")
+		lacks(0)
+		starts(t, f, "the target has all of them")
 	})
 	t.Run("a build that does not say", func(t *testing.T) {
 		starts(t, newFixture(t), "nothing is known of the target")

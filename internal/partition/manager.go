@@ -109,8 +109,13 @@ type Partition struct {
 	dedupErr  atomic.Pointer[error]
 	// dedupProgress is how far into the log the dedup store has the message IDs.
 	// dedupNext is the offset after that, -1 while it is not known.
+	// dedupSettled is dedupProgress.settledNext.
 	dedupProgress dedupProgress
 	dedupNext     atomic.Int64
+	dedupSettled  atomic.Int64
+	// idsMissing is 0 while this replica waits for no IDs of removed entries, and
+	// otherwise 1 more than the number of parts it has been sent of them.
+	idsMissing atomic.Int64
 	// committedNext is one past the last entry of the log that a leader said is
 	// committed, 0 while none has. See NoteCommitted.
 	committedNext atomic.Int64
@@ -129,8 +134,11 @@ type Partition struct {
 	// expectedFollowers includes replicas not yet connected after promotion.
 	// Dropping removal records must wait for them too. Immutable.
 	expectedFollowers int
-	// logStartSeen is the highest log start a leader has told this replica.
-	logStartSeen atomic.Int64
+	// logStartSeen is the highest log start a leader has told this replica, and
+	// logStartFollowed the one up to which it has dropped its entries. The one
+	// comes after the other while the message IDs are recorded.
+	logStartSeen     atomic.Int64
+	logStartFollowed atomic.Int64
 	// pruneMu lets one pruning pass run at a time. pruneWaitsAt, which it
 	// guards, is the offset of the entry that stopped the last attempt to prune
 	// from the start of the log, or -1.
@@ -228,6 +236,9 @@ type PartitionManager struct {
 	// writable is the cluster's view of whether this node may accept publishes
 	// for a partition; nil means every led partition is writable.
 	writable func(partitionID int32) bool
+	// otherReplicas gives the internal addresses of the other nodes that hold a
+	// partition (see SetOtherReplicas); nil without a cluster.
+	otherReplicas func(partitionID int32) (addresses []string, all bool)
 	// metadataIndex is how far this node has applied the cluster metadata (see
 	// SetMetadataIndex); nil without a cluster.
 	metadataIndex func() int64

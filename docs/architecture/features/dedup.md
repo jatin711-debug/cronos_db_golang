@@ -75,7 +75,26 @@ Deduplication prevents duplicate message processing while keeping publish latenc
   lacks 50,000 at most (`message_ids_next` in the position a replica reports), and
   the present leader goes on taking publishes meanwhile. If the replica gets no
   further for a minute, because its leader does not say what is committed, it is
-  handed the partition anyway. With `--min-insync-replicas=1` nothing waits.
+  handed the partition anyway. With `--min-insync-replicas=1` a follower records
+  only IDs of events that the leader has removed, and a handoff does not wait for
+  the rest.
+- **An ID outlives its event.** An event often leaves the log within minutes, and
+  its ID is refused for `--dedup-ttl`. So retention removes an entry only when its
+  ID is on disk as *accepted* (`Partition.idsDurable`), and a follower keeps what
+  its leader has removed until it has recorded the IDs
+  (`Partition.FollowLogStart`, `dropReleased`).
+- **A replica that never had the events asks for their IDs**
+  ([missing_ids.go](../../../internal/partition/missing_ids.go)). One that is new,
+  lost its disk or was down for long gets a log that begins after them. It notes
+  the range of offsets in `recovery.json` and asks the other replicas, the leader
+  first, for the unexpired IDs of that range (`ReplicationService.MessageIDs`).
+  A replica that lacks some itself says so, and then the next one is asked. A
+  planned handoff waits until the target has asked every node it can reach
+  (`message_ids_missing`). A replica that is elected earlier goes on asking as
+  leader, and until it has the IDs it can accept such an event again.
+  `cronos_dedup_missing_offsets` is above 0 meanwhile. Up to v1.0.0-rc.2 replicas
+  never asked, and a cluster whose nodes had been replaced one after the other
+  accepted every such event again.
 - **Only a leader keeps the filter in memory.** The store of a follower *rests*
   (`Manager.Rest`): it has no filter, and its few checks go to Pebble. It wakes
   when the node is made leader. The partition takes publishes at once and

@@ -568,6 +568,10 @@ type ReplicaPosition struct {
 	// before it, the replica has recorded; -1 while it does not know, and 0
 	// from a node that does not report it.
 	IDsNext int64
+	// IDsMissing is above zero while the replica is about to get IDs of entries
+	// that were removed from the log: one more than the number of parts it has
+	// been sent so far.
+	IDsMissing int64
 }
 
 // SetMetadataIndex supplies what position replies say of how far this node has
@@ -591,15 +595,16 @@ func (pm *PartitionManager) ReplicaMetadataIndex(ctx context.Context, addr strin
 
 // ReplicaRecordedIDs asks the node at addr ("" for this node) up to which entry
 // of a partition's log it has recorded the message IDs (see
-// ReplicaPosition.IDsNext), and which entries its log holds.
-func (pm *PartitionManager) ReplicaRecordedIDs(ctx context.Context, addr string, partitionID int32) (next, first, last int64, err error) {
+// ReplicaPosition.IDsNext), which entries its log holds, and whether it waits
+// for IDs of earlier ones (see ReplicaPosition.IDsMissing).
+func (pm *PartitionManager) ReplicaRecordedIDs(ctx context.Context, addr string, partitionID int32) (next, first, last, missing int64, err error) {
 	var position ReplicaPosition
 	if addr == "" {
 		position = pm.LocalReplicaPosition(partitionID)
 	} else if position, err = pm.RemoteReplicaPosition(ctx, addr, partitionID); err != nil {
-		return 0, 0, -1, err
+		return 0, 0, -1, 0, err
 	}
-	return position.IDsNext, position.LogStart, position.LastOffset, nil
+	return position.IDsNext, position.LogStart, position.LastOffset, position.IDsMissing, nil
 }
 
 // SetWritableCheck supplies the cluster's view of whether this node may accept
@@ -657,6 +662,7 @@ func (pm *PartitionManager) LocalReplicaPosition(partitionID int32) ReplicaPosit
 		LogStart:        partition.Wal.GetFirstOffset(),
 		MetadataIndex:   metadata,
 		IDsNext:         partition.dedupNext.Load(),
+		IDsMissing:      partition.idsMissing.Load(),
 	}
 	if leader := partition.replQuorum.Load(); leader != nil && partition.IsLeader() {
 		position.ProgressFollowers, position.ProgressReported = leader.ProgressFollowers()
@@ -803,6 +809,7 @@ func (pm *PartitionManager) remoteReplicaPosition(ctx context.Context, addr stri
 		ProgressFollowers: resp.GetProgressFollowers(),
 		MetadataIndex:     resp.GetMetadataIndex(),
 		IDsNext:           resp.GetMessageIdsNext(),
+		IDsMissing:        resp.GetMessageIdsMissing(),
 	}, nil
 }
 

@@ -104,6 +104,33 @@ func (m *Manager) committed(partitionID int32) (PartitionInfo, bool) {
 	return info, true
 }
 
+// OtherReplicas returns the internal addresses of the nodes other than this one
+// that hold a partition and are alive, its leader first. all is false when there
+// are more, or the replicas are not known.
+func (m *Manager) OtherReplicas(partitionID int32) (addresses []string, all bool) {
+	info, ok := m.committedRaw(partitionID)
+	if !ok {
+		return nil, false
+	}
+	alive := m.aliveNodes()
+	all = true
+	for _, nodeID := range info.Replicas {
+		if nodeID == m.config.NodeID {
+			continue
+		}
+		address := alive[nodeID]
+		switch {
+		case address == "":
+			all = false
+		case nodeID == info.LeaderID:
+			addresses = append([]string{address}, addresses...)
+		default:
+			addresses = append(addresses, address)
+		}
+	}
+	return addresses, all
+}
+
 // IsPartitionWritable reports whether this node may accept publishes for a
 // partition right now: it is the committed leader, no handoff is under way, it
 // is not being stopped, and it counts enough of the partition's replicas as

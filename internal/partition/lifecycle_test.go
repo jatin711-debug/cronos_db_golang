@@ -30,7 +30,17 @@ func lifecyclePartition(t *testing.T, cfg *types.Config) (*PartitionManager, *Pa
 		t.Fatal(err)
 	}
 	p, _ := pm.GetInternalPartition(0)
+	knowIDs(t, pm, p)
 	return pm, p
+}
+
+// knowIDs does what the start of a partition does for its message IDs.
+// Retention removes nothing whose ID is not known to be recorded.
+func knowIDs(t *testing.T, pm *PartitionManager, p *Partition) {
+	t.Helper()
+	if err := pm.recoverDedupFromWAL(p); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func mutation(e *types.Event, request string, at int64) *types.EventMutationRequest {

@@ -32,6 +32,12 @@ import (
 // entry that is done (recordedWhileLeading). Without that it would begin again
 // where its leadership began, once another node had taken over from it or it had
 // been restarted. The same goes for a standalone partition.
+//
+// An ID is refused for --dedup-ttl, and its event is often gone from the log
+// after minutes. So retention removes an entry only when its ID is on disk as
+// that of an accepted publish (idsDurable), and a follower keeps what its leader
+// has removed until it has recorded the IDs (FollowLogStart). A replica that
+// never had the entries asks the leader for their IDs (missing_ids.go).
 
 const (
 	// dedupFollowInterval is how often a follower looks for committed entries
@@ -63,6 +69,15 @@ type dedupProgress struct {
 	// those of publishes that may not have been accepted; nil for none. See
 	// settleAppended.
 	appended *offsetRange
+	// base is where the settled IDs end while reached is nil (see
+	// settledNext).
+	base int64
+	// missing are entries that were removed from the log before this replica had
+	// recorded their IDs, nil for none. It gets them from the leader (see
+	// missing_ids.go).
+	missing *offsetRange
+	// loaded says that base and missing were read from the durable point.
+	loaded bool
 
 	// saveMu serializes making a point durable. It is taken without mu, which
 	// a promotion waits for.
@@ -80,15 +95,85 @@ type publishMark struct {
 	phase uint64
 }
 
+// settledNext is the offset before which the store has all IDs as those of
+// accepted publishes, but for the missing ones.
+func (d *dedupProgress) settledNext() int64 {
+	switch {
+	case d.appended != nil:
+		return d.appended.from
+	case d.reached != nil:
+		return d.reached.Offset + 1
+	}
+	return d.base
+}
+
 // dedupReached sets how far the dedup store has the message IDs, nil when that
 // is not known. The caller holds dedupProgress.mu.
 func (p *Partition) dedupReached(point *dedup.RecoveryPoint) {
-	p.dedupProgress.reached = point
+	d := &p.dedupProgress
+	if point == nil && d.reached != nil {
+		d.base = d.settledNext()
+	}
+	d.reached = point
 	if point == nil {
 		p.dedupNext.Store(-1)
 	} else {
 		p.dedupNext.Store(point.Offset + 1)
 	}
+	p.dedupSettled.Store(d.settledNext())
+}
+
+// setAppended sets which IDs are to be settled, nil for none. The caller holds
+// dedupProgress.mu.
+func (p *Partition) setAppended(entries *offsetRange) {
+	d := &p.dedupProgress
+	if entries != nil && entries.from > entries.to {
+		entries = nil
+	}
+	d.appended = entries
+	p.dedupSettled.Store(d.settledNext())
+}
+
+// loadDedupState reads what the durable point says of IDs that are not in the
+// log any more, once. The caller holds dedupProgress.mu.
+func (p *Partition) loadDedupState() error {
+	d := &p.dedupProgress
+	if d.loaded || p.DedupStore == nil {
+		return nil
+	}
+	durable, err := p.DedupStore.LoadRecoveryPoint()
+	if err != nil {
+		return fmt.Errorf("load dedup recovery point: %w", err)
+	}
+	d.loaded = true
+	if durable != nil {
+		d.base = max(d.base, durable.SettledNext)
+		if durable.MissingNext > durable.MissingFrom {
+			p.addMissing(durable.MissingFrom, durable.MissingNext-1)
+		}
+	}
+	p.dedupSettled.Store(d.settledNext())
+	return nil
+}
+
+// noteLogBegins is called when the log begins at first and may have begun
+// before. IDs of entries that are gone, and were not recorded, are missing: at
+// a node that is new to the partition or was down for long, all those of events
+// that were finished since. The caller holds dedupProgress.mu.
+func (p *Partition) noteLogBegins(first int64) {
+	d := &p.dedupProgress
+	settled := d.settledNext()
+	if first <= settled {
+		return
+	}
+	if p.replicated { // or else no other node has them
+		p.addMissing(settled, first-1)
+	}
+	d.base = first
+	if d.appended != nil {
+		p.setAppended(&offsetRange{first, d.appended.to})
+	}
+	p.dedupSettled.Store(d.settledNext())
 }
 
 // replaceLog calls install, which puts a copy of the leader's log in the place of
@@ -98,13 +183,20 @@ func (p *Partition) replaceLog(install func() error) error {
 	d := &p.dedupProgress
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if err := p.loadDedupState(); err != nil {
+		return err
+	}
 	err := install()
 	d.mark = nil
 	if holds, holdsErr := p.logHolds(d.reached); holdsErr != nil || !holds {
-		// The IDs are read again, as those of committed entries.
-		d.appended = nil
+		// The IDs are read again, as those of committed entries. The settled
+		// ones stay: their entries were in every log that this can be.
+		settled := min(d.settledNext(), p.Wal.GetNextOffset())
+		p.setAppended(nil)
 		p.dedupReached(nil)
+		d.base = settled
 	}
+	p.noteLogBegins(p.Wal.GetFirstOffset())
 	return err
 }
 
@@ -114,12 +206,12 @@ func (p *Partition) appendedThrough(from, to int64) {
 	if known := p.dedupProgress.appended; known != nil {
 		from, to = min(from, known.from), max(to, known.to)
 	}
-	p.dedupProgress.appended = &offsetRange{from, to}
+	p.setAppended(&offsetRange{from, to})
 }
 
 // NoteUnrecordedIDs is called when a publish could not write its message IDs to
-// the dedup store, before EndPublish. They are read from the log when it is
-// recovered the next time.
+// the dedup store, before EndPublish. They are read from the log soon after (see
+// followDedup).
 func (p *Partition) NoteUnrecordedIDs() { p.idsUnrecorded.Store(true) }
 
 // enterPhase counts a publish as begun in the present phase, which it returns as
@@ -166,21 +258,28 @@ func (p *Partition) dedupStart() (int64, error) {
 	} else if holds {
 		return p.dedupProgress.reached.Offset + 1, nil
 	}
+	if err := p.loadDedupState(); err != nil {
+		return 0, err
+	}
 	p.dedupReached(nil)
 	durable, err := p.DedupStore.LoadRecoveryPoint()
 	if err != nil {
 		return 0, fmt.Errorf("load dedup recovery point: %w", err)
 	}
-	if holds, err := p.logHolds(durable); err != nil {
+	holds, err := p.logHolds(durable)
+	if err != nil {
 		return 0, err
-	} else if holds {
-		if durable.AppendedNext > 0 {
-			p.appendedThrough(durable.AppendedNext-1, durable.Offset)
-		}
-		p.dedupReached(&dedup.RecoveryPoint{Offset: durable.Offset, Term: durable.Term, MessageID: durable.MessageID})
-		return durable.Offset + 1, nil
 	}
-	return p.Wal.GetFirstOffset(), nil
+	first := p.Wal.GetFirstOffset()
+	p.noteLogBegins(first)
+	if !holds {
+		return first, nil
+	}
+	if from := max(durable.SettledNext, first); from <= durable.Offset {
+		p.appendedThrough(from, durable.Offset)
+	}
+	p.dedupReached(&dedup.RecoveryPoint{Offset: durable.Offset, Term: durable.Term, MessageID: durable.MessageID})
+	return durable.Offset + 1, nil
 }
 
 // logHolds reports whether the entry that point names is in the log. If it is,
@@ -213,16 +312,16 @@ func (p *Partition) dedupLogCut(offset int64) {
 		}
 	}
 	p.dedupProgress.mark = nil
+	settled := min(p.dedupProgress.settledNext(), offset)
 	if appended := p.dedupProgress.appended; appended != nil {
-		if appended.to = min(appended.to, offset-1); appended.to < appended.from {
-			p.dedupProgress.appended = nil
-		}
+		p.setAppended(&offsetRange{appended.from, min(appended.to, offset-1)})
 	}
 	reached := p.dedupProgress.reached
 	if reached == nil || reached.Offset < offset {
 		return
 	}
 	p.dedupReached(nil)
+	p.dedupProgress.base = settled
 	if last := p.Wal.GetLastOffset(); last >= 0 && last < offset {
 		if event, err := p.Wal.ReadEvent(last); err == nil {
 			p.dedupReached(&dedup.RecoveryPoint{Offset: last, Term: event.Term, MessageID: event.MessageId})
@@ -241,8 +340,9 @@ func (p *Partition) saveDedupPoint() error {
 		return nil
 	}
 	point := *reached
-	if appended := p.dedupProgress.appended; appended != nil {
-		point.AppendedNext = appended.from + 1
+	point.SettledNext = p.dedupProgress.settledNext()
+	if missing := p.dedupProgress.missing; missing != nil {
+		point.MissingFrom, point.MissingNext = missing.from, missing.to+1
 	}
 	p.dedupProgress.mu.Unlock()
 	if point == p.dedupProgress.saved {
@@ -269,6 +369,13 @@ func (pm *PartitionManager) maintainDedup(partition *Partition) {
 		defer partition.background.Done()
 		pm.followDedup(partition)
 	})
+	if partition.replicated {
+		partition.background.Add(1)
+		utils.GoSafe("partition-dedup-missing", func() {
+			defer partition.background.Done()
+			pm.followMissingIDs(partition)
+		})
+	}
 	partition.background.Add(1)
 	utils.GoSafe("partition-dedup-prune-loop", func() {
 		defer partition.background.Done()
@@ -308,12 +415,21 @@ func (pm *PartitionManager) followDedup(partition *Partition) {
 			return
 		}
 		wait = dedupFollowInterval
-		err := partition.recordedWhileLeading()
+		var err error
+		if partition.idsUnrecorded.Load() && (partition.IsLeader() || !partition.replicated) {
+			err = pm.recoverDedup(partition)
+		}
+		if err == nil {
+			err = partition.recordedWhileLeading()
+		}
 		if err == nil {
 			err = pm.recordCommittedIDs(partition)
 		}
 		if err == nil {
 			err = pm.settleAppended(partition)
+		}
+		if err == nil {
+			err = partition.dropReleased()
 		}
 		if err == nil && time.Since(saved) >= dedupSaveInterval {
 			err = partition.saveDedupPoint()
@@ -331,7 +447,7 @@ func (pm *PartitionManager) followDedup(partition *Partition) {
 // replicated.
 //
 // Publishes record their IDs in any order after they have appended. So it takes
-// note of the last committed entry and begins a new phase. Once every publish
+// note of the last entry that stays in the log and begins a new phase. Once every publish
 // that began in the phase before has ended, those that appended up to that entry
 // have, and have recorded their IDs.
 func (p *Partition) recordedWhileLeading() error {
@@ -344,7 +460,7 @@ func (p *Partition) recordedWhileLeading() error {
 		d.mark = nil
 		return nil
 	}
-	last := p.committedThrough()
+	last := p.keptThrough()
 	if d.reached == nil {
 		return nil // not recovered yet
 	}
@@ -386,37 +502,24 @@ func (p *Partition) recordedWhileLeading() error {
 	return nil
 }
 
-// committedThrough is the last entry that is known to be in the log for good, -1
-// for none: the publishes of those before it are accepted, whatever their
+// keptThrough is the last entry that stays in the log as far as this node knows,
+// -1 for none: a leader may deliver it, or the leader says that it is
+// committed. The publishes of the entries up to it are accepted, whatever their
 // producers heard of them.
-func (p *Partition) committedThrough() int64 {
-	last := p.Wal.GetLastOffset()
-	if !p.replicated {
-		return last
+func (p *Partition) keptThrough() int64 {
+	if p.replicated && !p.IsLeader() {
+		return min(p.Wal.GetLastOffset(), p.committedNext.Load()-1)
 	}
-	if p.IsLeader() {
-		if leader := p.replQuorum.Load(); leader != nil {
-			return min(last, leader.CommittedEnd()-1)
-		}
-		return -1
-	}
-	return min(last, p.committedNext.Load()-1)
+	return p.DeliverableThrough()
 }
 
 // settleAppended records the IDs that a recovery has read from the log as those
-// of accepted publishes, once their entries stay in the log: when this node may
-// deliver them, or its leader says that they are committed. A retry finishes a
-// publish that is only known to be appended, by its entry in the log. When that
-// has been delivered and removed, it takes the publish for one that was never
-// kept, and accepts the event a second time.
+// of accepted publishes, once their entries stay in the log. A retry finishes a
+// publish that is only known to be appended, by its entry in the log; without
+// the entry it would take the publish for one that was never kept, and accept
+// the event a second time.
 func (pm *PartitionManager) settleAppended(partition *Partition) error {
 	d := &partition.dedupProgress
-	kept := func() int64 {
-		if partition.replicated && !partition.IsLeader() {
-			return partition.committedThrough()
-		}
-		return partition.DeliverableThrough()
-	}
 	step := func() (more bool, err error) {
 		if !d.mu.TryLock() {
 			return false, nil
@@ -426,7 +529,7 @@ func (pm *PartitionManager) settleAppended(partition *Partition) error {
 			return false, nil
 		}
 		from := max(d.appended.from, partition.Wal.GetFirstOffset())
-		to := min(d.appended.to, kept())
+		to := min(d.appended.to, partition.keptThrough())
 		if from <= to {
 			to = min(to, from+logWalkEvents-1)
 			events, err := partition.Wal.ReadEventsWithin(from, to, logWalkBytes)
@@ -441,10 +544,8 @@ func (pm *PartitionManager) settleAppended(partition *Partition) error {
 			}
 			from = to + 1
 		}
-		if d.appended.from = from; from > d.appended.to {
-			d.appended = nil
-		}
-		return d.appended != nil && from <= kept(), nil
+		partition.setAppended(&offsetRange{from, d.appended.to})
+		return d.appended != nil && from <= partition.keptThrough(), nil
 	}
 	for {
 		select {
@@ -489,7 +590,7 @@ func (pm *PartitionManager) recordCommittedChunk(partition *Partition) (more boo
 	if !partition.replicated || partition.IsLeader() {
 		return false, nil
 	}
-	through := partition.committedThrough()
+	through := partition.keptThrough()
 	reached := partition.dedupProgress.reached
 	if reached != nil && (through < 0 || reached.Offset >= through) {
 		return false, nil

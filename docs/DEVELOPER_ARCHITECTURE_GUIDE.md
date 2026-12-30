@@ -477,7 +477,7 @@ flowchart LR
   - `internal/replication/follower.go` — `Follower.InstallSnapshot`, `Follower.dialCredentials`.
   - `internal/replication/mtls.go` — `MTLSConfig`, `BuildClientTLS` (re-reads certificate, key and CA when their files change), `BuildClientTLSConfig`, `BuildServerTLSConfig`.
   - `internal/replication/region.go` — `CrossRegionReplicator`, per-region batched async push (experimental).
-  - `internal/api/replication_server.go` — `ReplicationServiceHandler.Append`, `.Sync`, `.Snapshot`, `.Position`, `.LeaderReport`, `.SyncConsumerProgress`.
+  - `internal/api/replication_server.go` — `ReplicationServiceHandler.Append`, `.Sync`, `.Snapshot`, `.Position`, `.LeaderReport`, `.SyncConsumerProgress`, `.MessageIDs`.
   - `internal/api/internal_grpc_server.go` — `InternalGRPCServer` on the dedicated internal listener (default `:7947`).
   - `internal/api/crossregion_server.go` — `CrossRegionServiceServer`.
   - `internal/partition/manager.go` (plus `manager_create.go`, `manager_routing.go`, `manager_runtime.go`) — `PartitionManager.SyncPartitionFromLeader` (trigger for bulk install).

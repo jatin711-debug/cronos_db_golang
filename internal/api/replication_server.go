@@ -30,6 +30,7 @@ import (
 type ReplicationServiceHandler struct {
 	types.UnimplementedReplicationServiceServer
 	partitionManager *partition.PartitionManager
+	idLists          chan struct{} // holds an entry for each MessageIDs under way
 }
 
 // acceptLeader applies the fencing rules for a request from leaderID at term.
@@ -50,7 +51,7 @@ func (h *ReplicationServiceHandler) acceptLeader(p *partition.Partition, term in
 
 // NewReplicationServiceHandler creates a replication service handler.
 func NewReplicationServiceHandler(pm *partition.PartitionManager) *ReplicationServiceHandler {
-	return &ReplicationServiceHandler{partitionManager: pm}
+	return &ReplicationServiceHandler{partitionManager: pm, idLists: make(chan struct{}, maxIDLists)}
 }
 
 // Append appends a leader-provided batch into the local follower WAL.
@@ -306,11 +307,13 @@ func (h *ReplicationServiceHandler) appendBatch(req *types.ReplicationAppendRequ
 	}
 
 	// The logs agree up to the last entry of the request, or without one up to
-	// the entry it follows.
+	// the entry it follows. What the leader has removed was accepted and
+	// delivered, also where it does not say what is committed.
+	committed := max(req.GetCommittedEnd(), req.GetLogStartOffset())
 	if sent := req.GetEvents(); len(sent) > 0 {
-		p.NoteCommitted(req.GetCommittedEnd(), sent[len(sent)-1].GetOffset())
+		p.NoteCommitted(committed, sent[len(sent)-1].GetOffset())
 	} else if prev := req.GetPrevLogOffset(); req.GetHasPrevLog() && prev < p.Wal.GetNextOffset() {
-		p.NoteCommitted(req.GetCommittedEnd(), prev)
+		p.NoteCommitted(committed, prev)
 	}
 
 	return &types.ReplicationAppendResponse{
@@ -428,6 +431,7 @@ func (h *ReplicationServiceHandler) Position(ctx context.Context, req *types.Rep
 		ProgressFollowers: position.ProgressFollowers,
 		MetadataIndex:     position.MetadataIndex,
 		MessageIdsNext:    position.IDsNext,
+		MessageIdsMissing: position.IDsMissing,
 	}, nil
 }
 

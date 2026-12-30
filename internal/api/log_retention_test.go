@@ -190,9 +190,14 @@ func TestRetention_FollowersFollowTheLeadersLogStart(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	b.prune()
-	if got := b.offsets(); got != "[6 7]" {
-		t.Fatalf("the new leader's log holds offsets %s after pruning, want [6 7]", got)
+	// It has read the message IDs of 4 and 5 from its log, or as a follower has
+	// recorded them as those of accepted publishes. Either way they are to be on
+	// disk as such before the entries go.
+	for b.prune(); b.offsets() != "[6 7]"; b.prune() {
+		if time.Now().After(deadline) {
+			t.Fatalf("the new leader's log holds offsets %s after pruning, want [6 7]", b.offsets())
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	a.waitOffsets("node-a under the new leader", "[6 7]")
 	c.waitOffsets("node-c under the new leader", "[6 7]")

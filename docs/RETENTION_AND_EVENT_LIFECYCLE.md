@@ -126,7 +126,8 @@ it cannot carry term-start records.
 Pruning removes a contiguous prefix of closed segments. A pass may move active,
 never-due work out of the oldest selected segment within its encoded byte
 budget. It does not bypass disk admission, unresolved mutations, unfinished due
-work, change-feed progress or durable dead-letter replication. The active
+work, change-feed progress or durable dead-letter replication, and it leaves an
+event until its message ID is on disk as that of an accepted publish. The active
 segment is not evacuated.
 
 A pass reads whole segments, and publishes, mutations and deliveries go on

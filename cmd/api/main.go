@@ -411,6 +411,8 @@ func run() int {
 		// They also say how far this node has applied the cluster metadata:
 		// it is not given a partition to lead before it would hear of it.
 		pm.SetMetadataIndex(clusterMgr.MetadataIndex)
+		// A replica that has missed message IDs asks the others for them.
+		pm.SetOtherReplicas(clusterMgr.OtherReplicas)
 		// Lifecycle and term-start records, in appends and in snapshots, are
 		// taken only for partitions the cluster has committed to require the
 		// format. This is set before the node joins: a copy made while it

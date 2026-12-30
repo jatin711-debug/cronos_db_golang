@@ -36,34 +36,47 @@ image stay on v0.16.0.
 - **`cronos-admin consumer list` and `consumer lag` read every partition,** and
   print the lag. They fail when a partition's leader cannot be reached, after
   printing what the others have.
-
 - **A restarted node reads the last minute of its log at most** to learn the
   message IDs, not everything since it was started the last time. It is handed a
   partition only once it knows them, so that a planned handoff does not stop
   publishes.
 
+- **A replaced node gets the message IDs of old events from the others.** Wait for
+  `cronos_dedup_missing_offsets` to be 0 on it before you replace the next node.
+
 ## Fixed
 
 - An event could be accepted a second time within `--dedup-ttl`, when its
-  producer sent it again after a restart or a change of leader and after the
-  first one had been delivered and removed by retention.
+  producer sent it again after the first one had been delivered and removed by
+  retention, and the partition had another leader by then: one that had been
+  restarted, down for longer than the event was kept, or replaced. A cluster
+  whose three nodes had been replaced one after the other accepted all of them
+  again. Now retention keeps an event until its message ID is on disk, followers
+  do the same, and a node that never had the event asks the others for the ID.
 - After a node had restarted, the client sent it nothing for ten seconds, and
   publishes to its partitions waited.
 - A partition could be handed to a node that was not hearing from the cluster.
 - A dead leader was noticed up to three heartbeats late, and replaced up to two
   seconds after that.
 - `cronos-admin consumer list` and `consumer lag` showed partition 0 only.
+- The status of a partition's log named -1 as its last offset right after a new
+  segment had been started.
 
 ## Compatibility
 
-- **On disk:** no format changes. The note of how far message IDs are recorded has
-  a new optional field, which older versions ignore.
+- **On disk:** no format changes. The note of how far message IDs are recorded
+  (`recovery.json`) has new optional fields, which older versions ignore.
 - **Wire:** new optional fields between nodes: how far a node has applied the
-  cluster metadata, how far a partition's log is committed, and how far a replica
-  has recorded its message IDs. A node of an older version ignores them, and does
-  not send them. While the leader of a partition is older, or the whole cluster
-  is, a takeover reads the log as before.
+  cluster metadata, how far a partition's log is committed, how far a replica has
+  recorded its message IDs, and whether it lacks some. A node of an older version
+  ignores them, and does not send them. While the leader of a partition is older,
+  or the whole cluster is, a takeover reads the log as before. A new call between
+  nodes, `ReplicationService.MessageIDs`, is answered by nodes of this version
+  only; others are asked again every five minutes.
 - **Rolling upgrade and rollback:** one node at a time, as for v1.0.0-rc.2.
+  Older versions did not note which message IDs a replica lacks. After the
+  upgrade each replica therefore asks the others once for those of all events
+  before its log, and reads its log once.
 
 ## Known limits
 
@@ -72,5 +85,9 @@ image stay on v0.16.0.
   in the log of the next leader then, so that replicas cannot record the IDs.
 - A replica that is elected right after it was filled reads the log as well. A
   planned handoff waits instead.
+- A replica that is elected before it has the message IDs of old events can accept
+  such an event again until it has them. That can be the case for seconds to
+  minutes after a node was replaced or was down for long, and only if the leader
+  fails in that time.
 - Dead letters that wait to be retried are forgotten when another node becomes
   the partition's leader. They stay in the queue; retry them again.

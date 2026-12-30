@@ -125,3 +125,25 @@ func TestPartitionServiceHandler_CompactAndRetentionImplemented(t *testing.T) {
 		t.Fatalf("RunRetention failed: %s", retResp.GetError())
 	}
 }
+
+// Right after a rotation the last segment of a log is empty. The status then said
+// that the log ended at offset -1.
+func TestPartitionServiceHandler_WALStatusAfterARotation(t *testing.T) {
+	r := newPrunableReplica(t, "node-a")
+	if resp := r.send("node-b", 1, entries("a", 1, 0, 2)); !resp.GetSuccess() {
+		t.Fatal(resp.GetError())
+	}
+	big := entries("a", 1, 3, 3)
+	big[0].Payload, big[0].ScheduleTs = make([]byte, 2048), 12345 // fills a segment
+	if resp := r.send("node-b", 1, big); !resp.GetSuccess() {
+		t.Fatal(resp.GetError())
+	}
+	segments := r.p.Wal.GetSegments()
+	if last := segments[len(segments)-1]; last.GetSize() != 0 && last.GetLastOffset() >= 0 {
+		t.Fatalf("the last segment is not empty: %d bytes through offset %d", last.GetSize(), last.GetLastOffset())
+	}
+	status, err := NewPartitionServiceHandler(r.pm, nil, "node-a").GetWALStatus(context.Background(), &types.GetWALStatusRequest{PartitionId: 0})
+	if err != nil || status.GetFirstOffset() != 0 || status.GetLastOffset() != 3 || status.GetNewestSegmentTs() != 12345 {
+		t.Fatalf("status of a log with offsets 0-3: %+v, %v", status, err)
+	}
+}

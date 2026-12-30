@@ -437,6 +437,47 @@ message ReplicationPositionResponse {
   // A node that is made leader reads the entries after that before it takes a
   // publish. Nodes up to v1.0.0-rc.2 do not report it (0).
   int64 message_ids_next = 10;
+
+  // Above zero while this node is about to get message IDs of entries that were
+  // removed from the log before it had recorded them: one more than the number
+  // of parts that other replicas have sent so far (see MessageIDs).
+  int64 message_ids_missing = 11;
+}
+
+// ReplicationMessageIDsRequest asks the leader of a partition for the message
+// IDs that it refuses as duplicates, of entries that are not in the log any
+// more.
+message ReplicationMessageIDsRequest {
+  int32 partition_id = 1;
+
+  // The entries: from the first offset to before the second.
+  int64 from_offset = 2;
+  int64 next_offset = 3;
+
+  // Where an earlier answer broke off: its last "after".
+  bytes after = 4;
+}
+
+// ReplicationMessageIDs is a part of the answer.
+message ReplicationMessageIDs {
+  repeated RecordedMessageID ids = 1;
+
+  // Everything up to this key has been sent.
+  bytes after = 2;
+
+  // True in the last part.
+  bool done = 3;
+
+  // False if this node lacks IDs of the entries that were asked for.
+  bool complete = 4;
+}
+
+// RecordedMessageID is a message ID as a replica's duplicate store has it.
+message RecordedMessageID {
+  bytes key = 1;
+  int64 offset = 2;
+  int64 created_ts = 3;
+  int64 expires_ts = 4;
 }
 
 // ReplicationLeaderReportRequest asks a node about the partitions it leads.
@@ -977,6 +1018,9 @@ service ReplicationService {
 
   // Internal: Report the end of this replica's log
   rpc Position(ReplicationPositionRequest) returns (ReplicationPositionResponse);
+
+  // Internal: Send the message IDs of entries that are not in the log any more
+  rpc MessageIDs(ReplicationMessageIDsRequest) returns (stream ReplicationMessageIDs);
 
   // Internal: Report the in-sync replicas and offsets of the partitions this node leads
   rpc LeaderReport(ReplicationLeaderReportRequest) returns (ReplicationLeaderReportResponse);

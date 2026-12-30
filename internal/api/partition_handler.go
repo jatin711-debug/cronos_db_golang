@@ -272,26 +272,24 @@ func (h *PartitionServiceHandler) GetWALStatus(ctx context.Context, req *types.G
 	segments := p.Wal.GetSegments()
 	segmentFiles := make([]string, 0, len(segments))
 	var totalSize int64
-	var firstOffset int64
-	var lastOffset int64 = -1
 	var oldestTS int64
 	var newestTS int64
 	for idx, seg := range segments {
 		segmentFiles = append(segmentFiles, seg.GetFilename())
 		totalSize += seg.GetSize()
 		if idx == 0 {
-			firstOffset = seg.GetFirstOffset()
 			oldestTS = seg.GetFirstTS()
 		}
-		lastOffset = seg.GetLastOffset()
-		newestTS = seg.GetLastTS()
+		if ts := seg.GetLastTS(); ts > 0 {
+			newestTS = ts // the last segment is empty right after a rotation
+		}
 	}
 
 	return &types.WALStatus{
 		PartitionId:         req.GetPartitionId(),
 		SegmentFiles:        segmentFiles,
-		FirstOffset:         firstOffset,
-		LastOffset:          lastOffset,
+		FirstOffset:         p.Wal.GetFirstOffset(),
+		LastOffset:          p.Wal.GetLastOffset(),
 		IndexEntries:        0,
 		OldestSegmentTs:     oldestTS,
 		NewestSegmentTs:     newestTS,

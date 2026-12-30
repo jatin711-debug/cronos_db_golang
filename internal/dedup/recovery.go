@@ -15,10 +15,16 @@ type RecoveryPoint struct {
 	Offset    int64  `json:"offset"`
 	Term      int64  `json:"term"`
 	MessageID string `json:"message_id"`
-	// AppendedNext is one more than the first offset whose ID is stored as
-	// appended although its publish may have been accepted, 0 when there is
-	// none. Builds up to v1.0.0-rc.2 do not know it.
-	AppendedNext int64 `json:"appended_next,omitempty"`
+	// SettledNext is the offset before which the IDs are stored as those of
+	// accepted publishes, but for the missing ones. Between it and Offset they
+	// may be stored as appended only. Builds up to v1.0.0-rc.2 do not write it
+	// and the next two: nothing is known to be settled then.
+	SettledNext int64 `json:"settled_next,omitempty"`
+	// MissingFrom and MissingNext name entries that were removed from the log
+	// before this replica had recorded their IDs, from the one to before the
+	// other; both 0 for none.
+	MissingFrom int64 `json:"missing_from,omitempty"`
+	MissingNext int64 `json:"missing_next,omitempty"`
 }
 
 type recoveryStore interface {

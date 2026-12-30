@@ -15,6 +15,7 @@ The partition module is the core execution unit that groups WAL, scheduler, dedu
 - [internal/partition/status.go](../../../internal/partition/status.go) — manager stats, replica offset/ISR inspection, leader reports, and partition load status.
 - [internal/partition/split.go](../../../internal/partition/split.go) — online partition split. **Experimental**: `PartitionService` refuses a split unless the node runs with `--dev --experimental-features`.
 - [internal/partition/retention.go](../../../internal/partition/retention.go) — `PruneWAL` (compaction, retention and operator pruning; leader-only and log-start-only in a cluster) and `FollowLogStart` on followers.
+- [internal/partition/dedup_progress.go](../../../internal/partition/dedup_progress.go), [missing_ids.go](../../../internal/partition/missing_ids.go) — how far the message IDs of the log are recorded, and those of events that this replica never had ([dedup.md](dedup.md)).
 - [internal/partition/disk_pressure.go](../../../internal/partition/disk_pressure.go) — disk-pressure monitoring, emergency compaction callback.
 - [internal/partition/backpressure.go](../../../internal/partition/backpressure.go) — admission control across ready queue, timing wheel depth, and in-flight deliveries.
 - [internal/partition/changefeed.go](../../../internal/partition/changefeed.go), [backup.go](../../../internal/partition/backup.go) — the leader-only change feed and its stored position ([cdc.md](cdc.md)); the node-wide backup, which includes `changefeed.json` and cuts all partitions' logs at one instant.

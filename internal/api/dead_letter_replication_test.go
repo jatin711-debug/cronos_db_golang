@@ -101,8 +101,14 @@ func TestDeadLettersSurviveLeaderLossAfterRetention(t *testing.T) {
 	if err := b.p.FollowLogStart(a.p.Wal.GetFirstOffset()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.p.Wal.ReadEvent(0); err == nil {
-		t.Fatal("test failed to remove original WAL event")
+	// It goes once the follower has recorded its message ID.
+	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := b.p.Wal.ReadEvent(0); err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("test failed to remove original WAL event")
+		}
 	}
 	// Replacement replicas join after the failed event's WAL segment is
 	// gone. A snapshot must install its journal before exposing that log.

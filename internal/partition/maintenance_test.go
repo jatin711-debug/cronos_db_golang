@@ -153,6 +153,11 @@ func maintenanceManager(t *testing.T, encrypted bool) *PartitionManager {
 		if err := pm.CreatePartition(id, "a"); err != nil {
 			t.Fatal(err)
 		}
+		p, err := pm.GetInternalPartition(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		knowIDs(t, pm, p)
 	}
 	return pm
 }
