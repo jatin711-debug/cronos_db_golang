@@ -40,7 +40,6 @@ image stay on v0.16.0.
   message IDs, not everything since it was started the last time. It is handed a
   partition only once it knows them, so that a planned handoff does not stop
   publishes.
-
 - **A replaced node gets the message IDs of old events from the others.** Wait for
   `cronos_dedup_missing_offsets` to be 0 on it before you replace the next node.
 

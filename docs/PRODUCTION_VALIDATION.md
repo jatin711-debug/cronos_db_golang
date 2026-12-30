@@ -89,6 +89,11 @@ binary). Producers publish all the time.
 | Cluster lost and restored from the backups | serving after 2 min 23 s, of which 1 min 45 s copied the backups |
 | The 1,182,758 events that were owed | all delivered, none twice; 256,000 a second once due |
 
+Run 52753652748 on `3e1ad77`, where a replica also fetches message IDs, gave
+figures of the same size: every replica in sync 9.1 to 13.3 s after an upgraded
+node was stopped, 5.12 GiB refilled in 22 s, and serving 1 min 56 s after the
+cluster was lost.
+
 **Power cuts on a real filesystem.** `TestPowerLoss` with the nodes' data on ext4
 and on XFS, which are shut down (`EXT4_IOC_SHUTDOWN`, `XFS_IOC_GOINGDOWN`) with
 what is in memory dropped. With `every_event` and `batch` nothing acknowledged was
