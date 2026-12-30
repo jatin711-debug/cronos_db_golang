@@ -49,9 +49,9 @@ func adminBinary(t *testing.T) string {
 
 // backupAfter waits until the node has a backup whose logs were cut after
 // mark, and returns its directory and the instant of the cut.
-func backupAfter(t *testing.T, dir string, mark time.Time) (string, time.Time) {
+func backupAfter(t *testing.T, dir string, mark time.Time, within time.Duration) (string, time.Time) {
 	t.Helper()
-	deadline := time.Now().Add(60 * time.Second)
+	deadline := time.Now().Add(within)
 	for {
 		entries, _ := os.ReadDir(dir)
 		for _, entry := range entries {
@@ -240,7 +240,7 @@ func TestClusterRestoredFromBackups(t *testing.T) {
 	chosen := make(map[string]string)
 	var firstCut time.Time
 	for _, n := range c.nodes {
-		dir, cut := backupAfter(t, filepath.Join(c.dir, "backups", n.id), mark)
+		dir, cut := backupAfter(t, filepath.Join(c.dir, "backups", n.id), mark, time.Minute)
 		chosen[n.id] = dir
 		if firstCut.IsZero() || cut.Before(firstCut) {
 			firstCut = cut

@@ -158,10 +158,12 @@ func TestDataDrill(t *testing.T) {
 	t.Logf("%s holds %.2f GiB again after %s: %.0f MiB a second", victim.id, float64(held)/(1<<30), took.Round(time.Millisecond), float64(held)/(1<<20)/took.Seconds())
 
 	// Backups are made at multiples of the interval, so the nodes are started
-	// again with one, and make theirs at the same time.
+	// again with one, and make theirs at the same time. A backup is a copy, and
+	// the next must not follow at once.
+	interval := max(20*time.Second, time.Duration(size*float64(40*time.Second)).Round(time.Second))
 	d.step("restarting every node")
 	c.nodeArgs = func(n *node) []string {
-		return []string{"--backup-interval=20s", "--backup-dir=" + filepath.Join(c.dir, "backups", n.id)}
+		return []string{"--backup-interval=" + interval.String(), "--backup-dir=" + filepath.Join(c.dir, "backups", n.id)}
 	}
 	for _, n := range c.nodes {
 		c.stop(n)
@@ -174,7 +176,7 @@ func TestDataDrill(t *testing.T) {
 	var firstCut time.Time
 	chosen := make(map[string]string)
 	for _, n := range c.nodes {
-		dir, cut := backupAfter(t, filepath.Join(c.dir, "backups", n.id), mark)
+		dir, cut := backupAfter(t, filepath.Join(c.dir, "backups", n.id), mark, within)
 		chosen[n.id] = dir
 		if firstCut.IsZero() || cut.Before(firstCut) {
 			firstCut = cut
