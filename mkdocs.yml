@@ -123,6 +123,7 @@ nav:
       - Dashboard and CLI: ADMINISTRATION.md
       - Configuration: CONFIGURATION.md
   - Release:
+      - Compatibility: COMPATIBILITY.md
       - Release Requirements: PRODUCTION_RELEASE.md
       - v1.0.0-rc.3 Release Notes: RELEASE_V1.0.0-RC.3.md
       - v1.0.0-rc.2 Release Notes: RELEASE_V1.0.0-RC.2.md
