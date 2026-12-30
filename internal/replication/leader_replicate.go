@@ -109,9 +109,18 @@ func (l *Leader) StartReplication(events []*types.Event) (*PendingReplication, e
 	return pending, nil
 }
 
+// quorumCheckInterval is how often a publish that still waits for its own sends
+// looks whether a quorum holds its batch without them.
+const quorumCheckInterval = 100 * time.Millisecond
+
 // Wait returns once a quorum (min-insync-replicas, counting the leader) has
 // acknowledged the batch, or as soon as that quorum can no longer be reached.
 // Sends still in flight continue in the background.
+//
+// It does not matter which send took the batch to a follower. One that was not
+// connected when the batch was queued gets it from the log with a later one,
+// and the publish used to go on waiting for the followers it had been queued
+// for: with one of them being filled again, for as long as that took.
 //
 // The leader is counted as holding the batch. A caller that appended it
 // without waiting for its sync (storage.WAL.AppendBatchDeferred) waits for
@@ -121,11 +130,23 @@ func (p *PendingReplication) Wait() error {
 		return nil
 	}
 	l := p.l
+	check := time.NewTicker(quorumCheckInterval)
+	defer check.Stop()
 	acks := 1 // the leader itself has the data in its WAL
-	for outstanding := p.queued; acks < p.minISR && outstanding > 0 && acks+outstanding >= p.minISR; outstanding-- {
-		if err := <-p.results; err == nil {
-			acks++
-		} else if term := l.newerTerm.Load(); term > 0 {
+	for outstanding := p.queued; acks < p.minISR && outstanding > 0 && acks+outstanding >= p.minISR; {
+		select {
+		case err := <-p.results:
+			outstanding--
+			if err == nil {
+				acks++
+				continue
+			}
+		case <-check.C:
+			if l.followersHolding(p.lastSent)+1 >= p.minISR {
+				return nil
+			}
+		}
+		if term := l.newerTerm.Load(); term > 0 {
 			// A follower has just answered for a newer leader. The others
 			// will say the same or nothing; a leader that waited for one it
 			// cannot reach held its publisher for the whole timeout.
@@ -133,11 +154,30 @@ func (p *PendingReplication) Wait() error {
 		}
 	}
 
-	if acks < p.minISR {
+	if acks < p.minISR && l.followersHolding(p.lastSent)+1 < p.minISR {
 		return fmt.Errorf("replication quorum not met: %d of %d required in-sync replicas acked (partition %d, offset %d)",
 			acks, p.minISR, l.partitionID, p.lastSent)
 	}
 	return nil
+}
+
+// followersHolding returns how many followers have acknowledged this log
+// through offset.
+func (l *Leader) followersHolding(offset int64) int {
+	if l.newerTerm.Load() > 0 {
+		return 0 // what the followers hold now is another leader's log
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	holding := 0
+	for _, f := range l.followers {
+		f.mu.Lock()
+		if f.LastAckTS > 0 && f.HighWatermark >= offset {
+			holding++
+		}
+		f.mu.Unlock()
+	}
+	return holding
 }
 
 // termStartAfter returns this term's start record when it comes after offset
@@ -165,11 +205,11 @@ func (l *Leader) termStartAfter(last int64) (*types.Event, error) {
 }
 
 // queueSend starts an ordered send of events to one follower and reports its
-// outcome on results. It returns false, without sending, when the follower
-// already has maxPendingSendsPerFollower batches outstanding; that follower is
-// caught up from the WAL by a later send or by the maintenance loop.
+// outcome on results. When the follower already has maxPendingSendsPerFollower
+// batches outstanding, this one is sent from the log after them. It returns
+// false when nothing will be sent.
 func (l *Leader) queueSend(f *FollowerInfo, events []*types.Event, checksum uint32, results chan<- error) bool {
-	return l.queueFollowerWork(f, events, results, func() error {
+	queued := l.queueFollowerWork(f, events, results, func() error {
 		batch, batchChecksum := l.takeQueued(f, events, checksum)
 		if batch == nil {
 			return nil // an earlier send carried it
@@ -180,6 +220,80 @@ func (l *Leader) queueSend(f *FollowerInfo, events []*types.Event, checksum uint
 		}
 		return err
 	})
+	return queued || l.queueOwed(f, events[len(events)-1].Offset, results)
+}
+
+// owedBatch is a batch that a follower's queue had no room for: the offset of
+// its last event, and where its publish waits for the follower.
+type owedBatch struct {
+	last    int64
+	results chan<- error
+}
+
+// queueOwed has a batch that the follower's queue has no room for sent from the
+// log. One send, behind those in the queue, serves all such batches that have
+// come together until it starts, so they take no more memory than their
+// publishes do, and no more requests than it takes to send them.
+//
+// The follower used to be skipped. With more publishes in flight on a partition
+// than the queue has room for, that was every follower, and the publish failed
+// for want of a quorum although all of them kept up: after a change of leader,
+// with everybody publishing who had waited for it, a publish was refused up to
+// six times in a row.
+func (l *Leader) queueOwed(f *FollowerInfo, last int64, results chan<- error) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.stopped() || l.wal == nil {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.owed = append(f.owed, owedBatch{last: last, results: results})
+	if len(f.owed) == 1 {
+		l.startFollowerWorkLocked(f, nil, func() error {
+			l.sendOwed(f)
+			return nil
+		})
+	}
+	return true
+}
+
+// sendOwed sends a follower what it is owed, and tells every publish that waits
+// for it whether the follower has its batch.
+func (l *Leader) sendOwed(f *FollowerInfo) {
+	f.mu.Lock()
+	owed := f.owed
+	f.owed = nil
+	f.mu.Unlock()
+	through := owed[0].last
+	for _, batch := range owed {
+		through = max(through, batch.last)
+	}
+	// Sending the last event fills the gap before it first.
+	event, err := l.wal.ReadEvent(through)
+	if err == nil {
+		events := []*types.Event{event}
+		err = l.sendToFollower(f, events, computeBatchChecksum(events))
+	}
+	if err != nil {
+		l.logSendFailure(f, "Replicate to", err)
+	}
+	f.mu.Lock()
+	held := int64(-1)
+	if f.LastAckTS > 0 {
+		held = f.HighWatermark
+	}
+	f.mu.Unlock()
+	if err == nil && held < through {
+		err = fmt.Errorf("follower %s acknowledged the log through offset %d, not %d", f.ID, held, through)
+	}
+	for _, batch := range owed {
+		if held >= batch.last {
+			batch.results <- nil
+		} else {
+			batch.results <- err
+		}
+	}
 }
 
 // takeQueued returns what a send to a follower carries: its own batch and the
@@ -273,17 +387,23 @@ func (l *Leader) queueFollowerWork(f *FollowerInfo, events []*types.Event, resul
 		f.mu.Unlock()
 		return false
 	}
-	f.pendingSends++
 	// Publish the batch before its goroutine can call takeQueued. Otherwise
 	// a fast send can finish first and leave its payload stuck in the queue.
 	if len(events) > 0 {
 		f.queued = append(f.queued, events)
 	}
+	l.startFollowerWorkLocked(f, results, work)
+	f.mu.Unlock()
+	return true
+}
+
+// startFollowerWorkLocked runs work behind all other work for the follower. The
+// caller has seen, under l.mu, that the leader is not stopped, and holds f.mu.
+func (l *Leader) startFollowerWorkLocked(f *FollowerInfo, results chan<- error, work func() error) {
+	f.pendingSends++
 	prev := f.sendTail
 	done := make(chan struct{})
 	f.sendTail = done
-	f.mu.Unlock()
-
 	l.workers.Go(func() {
 		if prev != nil {
 			<-prev
@@ -297,7 +417,6 @@ func (l *Leader) queueFollowerWork(f *FollowerInfo, events []*types.Event, resul
 			results <- err
 		}
 	})
-	return true
 }
 
 // sendToFollower delivers events to one follower, catching it up first if it is
@@ -464,7 +583,7 @@ func (l *Leader) appendToFollower(f *FollowerInfo, events []*types.Event, checks
 
 	ctx, cancel := context.WithTimeout(context.Background(), l.getReplicateTimeout())
 	defer cancel()
-	resp, err := l.sendAppend(ctx, client, req)
+	resp, err := l.sendInAgreedFormat(ctx, f, client, req)
 	if err != nil {
 		f.mu.Lock()
 		// A follower that does not implement AppendLifecycle answered, and its
@@ -571,6 +690,39 @@ func (l *Leader) appendToFollower(f *FollowerInfo, events []*types.Event, checks
 // errLifecycleWithoutFormat is the refusal to send a lifecycle record through
 // the plain append: a follower of an older build would store it as an event.
 var errLifecycleWithoutFormat = errors.New("lifecycle records in a log without a lifecycle format; refusing to send them through the plain append")
+
+// formatsAgreeWithin is how long a request is sent again to a follower that
+// refuses its format.
+const formatsAgreeWithin = time.Second
+
+// sendInAgreedFormat is sendAppend, sent again for a while when the follower
+// refuses the format, which it does before it writes anything. The cluster has
+// just decided that the partition requires another one, and either node has heard
+// of it before the other: milliseconds apart, once in the life of a cluster or
+// after an upgrade. Every publish of that moment used to be refused for want of
+// a quorum. A follower that goes on refusing is not waited for again until it
+// has acknowledged something.
+func (l *Leader) sendInAgreedFormat(ctx context.Context, f *FollowerInfo, client types.ReplicationServiceClient, req *types.ReplicationAppendRequest) (*types.ReplicationAppendResponse, error) {
+	resp, err := l.sendAppend(ctx, client, req)
+	if status.Code(err) != codes.FailedPrecondition {
+		return resp, err
+	}
+	f.mu.Lock()
+	failing := f.sendFailing
+	f.mu.Unlock()
+	deadline := time.Now().Add(formatsAgreeWithin)
+	for pause := 5 * time.Millisecond; !failing && status.Code(err) == codes.FailedPrecondition && time.Now().Before(deadline); pause = min(2*pause, 100*time.Millisecond) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-l.quit:
+			return nil, errLeaderStopped
+		case <-time.After(pause):
+		}
+		resp, err = l.sendAppend(ctx, client, req)
+	}
+	return resp, err
+}
 
 // sendAppend uses the versioned protocol required by this partition's log,
 // including for empty probes. It never falls back to a legacy append.

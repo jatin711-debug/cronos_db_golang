@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"slices"
 	"time"
@@ -241,6 +242,15 @@ func (pm *PartitionManager) SyncPartitionFromLeader(partitionID int32, leaderAdd
 
 // PromoteToLeader promotes a local partition to leader and starts replication.
 func (pm *PartitionManager) PromoteToLeader(partitionID int32, epoch int64) error {
+	return pm.PromoteWithFollowers(partitionID, epoch, nil)
+}
+
+// PromoteWithFollowers is PromoteToLeader for a leader whose replicas are known:
+// their addresses by node ID. It is connected to all of them before it takes the
+// first publish. Followers used to be added after that, one after another, and a
+// publish that came in between was refused, or waited for the first of them
+// alone, which could be the one that was being filled again.
+func (pm *PartitionManager) PromoteWithFollowers(partitionID int32, epoch int64, followers map[string]string) error {
 	// Match incoming appends: ReplicateMu precedes the partition's mark and pm.mu.
 	// This also serializes term-start appends with ordinary publishes on an
 	// already-running leader.
@@ -266,13 +276,13 @@ func (pm *PartitionManager) PromoteToLeader(partitionID int32, epoch int64) erro
 	work := pm.settleLocked(partitionID)
 	pm.mu.Unlock()
 	defer pm.settled(partitionID, work)
-	return pm.promote(p, epoch)
+	return pm.promote(p, epoch, followers)
 }
 
 // promote makes this node the leader of a partition. The caller holds the
 // partition's ReplicateMu and has marked it (see settling), and does not hold
 // pm.mu. That is taken here only to change what others read under it.
-func (pm *PartitionManager) promote(partition *Partition, epoch int64) error {
+func (pm *PartitionManager) promote(partition *Partition, epoch int64, followers map[string]string) error {
 	partitionID := partition.ID
 	if pm.TermStartRequired(partitionID) {
 		if err := partition.enableTermStart(); err != nil {
@@ -370,6 +380,12 @@ func (pm *PartitionManager) promote(partition *Partition, epoch int64) error {
 		leader.Stop()
 		return err
 	}
+	for _, id := range slices.Sorted(maps.Keys(followers)) {
+		// It fails only for a leader that is stopped, and nobody else has this one.
+		if err := addFollower(leader, partitionID, id, followers[id]); err != nil {
+			log.Printf("[PARTITION] Partition %d: %v", partitionID, err)
+		}
+	}
 	leader.Start()
 	partition.replQuorum.Store(leader)
 	partition.DedupStore.Wake()
@@ -437,6 +453,10 @@ func (pm *PartitionManager) AddFollower(partitionID int32, followerID string, fo
 		return fmt.Errorf("partition %d is not a leader", partitionID)
 	}
 
+	return addFollower(leader, partitionID, followerID, followerAddr)
+}
+
+func addFollower(leader *replication.Leader, partitionID int32, followerID, followerAddr string) error {
 	// The cluster's reconcile loop calls this every few seconds for every
 	// follower; only one that is new is worth a line in the log.
 	known := slices.Contains(leader.FollowerIDs(), followerID)

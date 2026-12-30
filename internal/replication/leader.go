@@ -110,7 +110,8 @@ type FollowerInfo struct {
 	NextOffset int64
 	// LastAckTS is the unix timestamp of the last successful ack from the follower.
 	LastAckTS int64
-	// HighWatermark is the highest offset the follower has acknowledged.
+	// HighWatermark is the highest offset the follower has acknowledged, -1
+	// when it has acknowledged none.
 	HighWatermark int64
 	// Connected is true when a gRPC client is currently configured for the follower.
 	Connected bool
@@ -131,6 +132,9 @@ type FollowerInfo struct {
 	queued [][]*types.Event
 	// pendingSends counts queued and in-flight sends. Guarded by mu.
 	pendingSends int
+	// owed are the batches that found the queue full. One send behind it reads
+	// them from the log (see queueOwed). Guarded by mu.
+	owed []owedBatch
 
 	// progressSent is the consumer-progress version this follower last
 	// acknowledged; progressSending marks a send in flight. Guarded by mu.
@@ -209,7 +213,7 @@ const progressResendInterval = 30 * time.Second
 const progressFullInterval = 30 * time.Minute
 
 // maxPendingSendsPerFollower bounds the batches a slow follower may hold in
-// memory. Beyond it the follower is skipped and later caught up from the WAL.
+// memory. What comes beyond it is sent from the WAL (see queueOwed).
 // Publishes wait for their quorum outside the partition's publish lock (see
 // StartReplication), so a follower has a batch queued for every publish in
 // flight on the partition; the bound leaves room for them.
@@ -296,11 +300,12 @@ func (l *Leader) AddFollower(id, address string) error {
 		nextOffset = l.wal.GetNextOffset()
 	}
 	l.followers[id] = &FollowerInfo{
-		ID:         id,
-		Address:    address,
-		NextOffset: nextOffset,
-		Connected:  false,
-		InSync:     false,
+		ID:            id,
+		Address:       address,
+		NextOffset:    nextOffset,
+		HighWatermark: -1, // it has acknowledged nothing yet
+		Connected:     false,
+		InSync:        false,
 	}
 	l.mu.Unlock()
 

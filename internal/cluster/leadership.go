@@ -344,6 +344,15 @@ type partitionReleaser interface {
 	ReleasePartition(partitionID int32) error
 }
 
+// followerPromoter is implemented by a partition accessor that can take up a
+// leadership with its followers already connected (see
+// partition.PartitionManager.PromoteWithFollowers).
+type followerPromoter interface {
+	// PromoteWithFollowers is PromoteToLeader with the replicas to replicate
+	// to: their internal addresses by node ID.
+	PromoteWithFollowers(partitionID int32, epoch int64, followers map[string]string) error
+}
+
 // followerPruner is implemented by a partition accessor that can stop a
 // leader replicating to nodes that are no longer replicas.
 type followerPruner interface {
