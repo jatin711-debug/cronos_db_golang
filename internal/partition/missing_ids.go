@@ -121,7 +121,7 @@ func (pm *PartitionManager) followMissingIDs(p *Partition) {
 
 // askForMissingIDs asks those of the nodes that have not answered to the end.
 func (pm *PartitionManager) askForMissingIDs(ctx context.Context, p *Partition, request *missingIDsRequest, addresses []string, all bool) {
-	waiting := len(addresses) == 0 // the others are not known yet, or not alive
+	waiting := len(addresses) == 0 && !all // the others are not known yet, or not alive
 	for _, address := range addresses {
 		source := request.sources[address]
 		if source == nil {
@@ -161,8 +161,8 @@ func (pm *PartitionManager) askForMissingIDs(ctx context.Context, p *Partition, 
 		}
 	}
 	switch {
-	case all && len(addresses) > 0:
-		// None has all of them. Together they had these.
+	case all:
+		// None has all of them. Together they had these. Or there is no other.
 		pm.missingIDsReceived(p, request, "all that the other replicas have")
 	case !waiting:
 		// There is nobody else to ask at the moment, so nothing to wait for.

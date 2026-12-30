@@ -106,14 +106,14 @@ func (m *Manager) committed(partitionID int32) (PartitionInfo, bool) {
 
 // OtherReplicas returns the internal addresses of the nodes other than this one
 // that hold a partition and are alive, its leader first. all is false when there
-// are more, or the replicas are not known.
+// are more, or this node is not known to hold it.
 func (m *Manager) OtherReplicas(partitionID int32) (addresses []string, all bool) {
 	info, ok := m.committedRaw(partitionID)
 	if !ok {
 		return nil, false
 	}
 	alive := m.aliveNodes()
-	all = true
+	all = slices.Contains(info.Replicas, m.config.NodeID)
 	for _, nodeID := range info.Replicas {
 		if nodeID == m.config.NodeID {
 			continue

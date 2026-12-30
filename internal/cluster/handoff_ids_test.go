@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 )
@@ -120,4 +121,26 @@ func TestHandoff_WaitsForTheTargetToRecordTheMessageIDs(t *testing.T) {
 		f.positions.unreachable["node-2"] = true
 		waits(t, f, "the target does not answer")
 	})
+}
+
+// A replica that lacks message IDs asks the other replicas for them, the leader
+// first, and has to know whether it has asked all of them.
+func TestOtherReplicas(t *testing.T) {
+	want := func(m *Manager, wantAll bool, want ...string) {
+		t.Helper()
+		if addresses, all := m.OtherReplicas(0); !slices.Equal(addresses, want) || all != wantAll {
+			t.Errorf("other replicas: %v, all of them: %v, want %v and %v", addresses, all, want, wantAll)
+		}
+	}
+	f := newLeadershipFixture(t, "node-2", "node-3", 3, 2, "node-1", "node-2", "node-3")
+	want(f.manager, true, "node-3", "node-1")
+	delete(f.membership.nodes, "node-1")
+	want(f.manager, false, "node-3")
+
+	want(newLeadershipFixture(t, "node-3", "node-3", 3, 2, "node-1", "node-2", "node-3").manager, true, "node-1", "node-2")
+	want(newLeadershipFixture(t, "node-1", "node-1", 1, 1, "node-1").manager, true)
+
+	joining := newLeadershipFixture(t, "node-1", "node-1", 2, 1, "node-1", "node-2").manager
+	joining.config.NodeID = "node-4"
+	want(joining, false, "node-1", "node-2")
 }

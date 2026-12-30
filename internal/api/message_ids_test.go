@@ -211,6 +211,25 @@ func TestMessageIDs_ALeaderThatLacksSomeAsksTheOthers(t *testing.T) {
 	}
 }
 
+// Where no other node holds the partition, there is nobody to wait for.
+func TestMessageIDs_TheOnlyReplicaAsksNobody(t *testing.T) {
+	r := &idReplicas{t: t, minISR: 1}
+	a := r.open("a", t.TempDir())
+	r.publish(r.lead(a, 1), bigOrders("order", 3))
+	b := r.open("b", t.TempDir())
+	if err := b.pm.SyncPartitionFromLeader(0, r.address["a"]); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.p.FollowLogStart(20); err != nil {
+		t.Fatal(err)
+	}
+	if missing := b.pm.LocalReplicaPosition(0).IDsMissing; missing != 1 {
+		t.Fatalf("the replica says that it waits for IDs: %d, want 1", missing)
+	}
+	r.knows(b, true)
+	b.waitForIDs("the replica to give up")
+}
+
 // One stream of IDs reads a whole store, so that a node sends few at a time. The
 // others wait, and hear of it.
 func TestMessageIDs_StreamsTakeTurns(t *testing.T) {
