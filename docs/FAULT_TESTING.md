@@ -75,7 +75,7 @@ the journal, and the next mount recovers from the journal. It needs root, and
 `mkfs.ext4` or `mkfs.xfs`:
 
 ```bash
-sudo -E env CRONOS_POWERLOSS_FS=xfs \
+sudo env PATH="$PATH" CRONOS_POWERLOSS_FS=xfs \
   go test -tags acceptance -run '^TestPowerLoss$' -count=1 -v -timeout 40m ./tests/acceptance/
 ```
 

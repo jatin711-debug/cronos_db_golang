@@ -48,7 +48,7 @@ import (
 //
 //	CRONOS_LAZYFS_BIN=/path/to/lazyfs/lazyfs/build/lazyfs \
 //	  go test -tags acceptance -run '^TestPowerLoss$' -count=1 -v -timeout 40m ./tests/acceptance/
-//	sudo -E env CRONOS_POWERLOSS_FS=ext4 \
+//	sudo env PATH="$PATH" CRONOS_POWERLOSS_FS=ext4 \
 //	  go test -tags acceptance -run '^TestPowerLoss$' -count=1 -v -timeout 40m ./tests/acceptance/
 //
 // Settings (environment):

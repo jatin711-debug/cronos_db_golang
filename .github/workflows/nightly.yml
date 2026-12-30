@@ -256,8 +256,10 @@ jobs:
           set -euo pipefail
           for fs in ext4 xfs; do
             for mode in every_event batch; do
-              # Mounting a filesystem and shutting it down takes root.
-              sudo -E env CRONOS_POWERLOSS_FS=$fs CRONOS_POWERLOSS_FSYNC=$mode \
+              # Mounting a filesystem and shutting it down takes root. The
+              # runner's sudo passes on no environment, not even with -E.
+              sudo env CRONOS_BINARY="$CRONOS_BINARY" CRONOS_ACCEPTANCE_ARTIFACTS="$CRONOS_ACCEPTANCE_ARTIFACTS" \
+                CRONOS_POWERLOSS_FS=$fs CRONOS_POWERLOSS_FSYNC=$mode \
                 ../../build/power-loss-disk/acceptance.test -test.run '^TestPowerLoss$' -test.v -test.timeout 25m
             done
           done
