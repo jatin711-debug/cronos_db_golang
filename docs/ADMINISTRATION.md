@@ -235,8 +235,8 @@ certificate signed by the cluster's CA when the server runs with
 | `partition list` | Partitions with their topic and leader | public | valid token |
 | `partition info <id>` | A partition's leader, replicas, high watermark, last offset, segment count and disk usage, as JSON | public | valid token |
 | `partition wal <id>` | Last offset, segment file count and total size of this node's log for a partition | public | valid token |
-| `consumer list` | Consumer groups with their topic and partitions | public | `admin` |
-| `consumer lag <group>` | A group's topic, partitions and committed offset per partition | public | `admin` |
+| `consumer list` | Consumer groups of the cluster with their topic and partitions | public | `admin` |
+| `consumer lag <group>` | How far a group is behind on each partition, and in all: the entries of the log from its committed offset on. Look here when a consumer seems slow, or before `consumer delete` | public | `admin` |
 | `consumer delete <group>` | Deletes a group and its progress on every partition of the cluster. Do this for a group that is not used any more: retention keeps the events it has not finished with | public | `admin` |
 | `dead-letters list -p <id>` | A partition's dead letters, oldest first: the deliveries that a group failed `--max-retries` times. Look here when a consumer reported events it could not process, or `cronos_dead_letters` rises | public | `admin` |
 | `dead-letters show -p <id> <dead-letter>` | One dead letter with its payload and metadata, as JSON; `--payload-only` writes just the payload | public | `admin` |
@@ -274,7 +274,7 @@ could not publish.
 | `partition list` | In a cluster, every partition in the cluster's metadata; standalone, the node's partitions. `watermark` always prints `0`; `partition info` shows the high watermark |
 | `partition info <id>` | Fields that are zero are left out of the JSON. In a cluster, a partition this node does not hold shows only its topic, leader and replicas |
 | `partition wal <id>` | Only partitions on this node |
-| `consumer list`, `consumer lag` | Read the groups of partition 0 only; see [limitations](#limitations). `consumer lag` prints committed offsets, not lag; `-1` means nothing committed |
+| `consumer list`, `consumer lag` | The node given with `--server` says which nodes lead the partitions, and the command asks each of them at its `--advertise-grpc-addr`. If one cannot be reached it prints what the others have, and fails. The lag also counts events that are not due yet, events of other topics on the partition, and the entry that the cluster adds to a log when its leader changes: a group that has finished everything can show 1 or 2 until a consumer is connected again. Up to v1.0.0-rc.2 they read partition 0 only, and `consumer lag` printed no lag |
 | `consumer delete <group>` | Stop the group's consumers first; it is refused while one is connected. The node given with `--server` says which nodes lead the partitions, and the command asks each of them at its `--advertise-grpc-addr`. It prints the partitions, and fails if a node could not be reached, does not lead its partition at the moment, as during a failover, or a replica has not confirmed within 5 seconds; repeat it then. A replica that has not heard of the deletion brings the group back if it is elected. A group created later under the same name starts afresh. Dead letters of the group are kept |
 | `dead-letters ...` | `-p`, `--partition-id` is required. The command asks the node that leads the partition, which the node given with `--server` names, at its `--advertise-grpc-addr`. A dead letter's ID is the same on every replica. The replicas are sent it within about half a second; if the leader is lost before that, the next one delivers the event to the group again instead of listing it |
 | `dead-letters list` | `--group <group>` lists only that group's; `--limit` (100) is how many at most. `(retrying)` marks one that is being retried |
@@ -332,14 +332,6 @@ partition and ask its leader when ownership is spread across nodes.
 | `--repair` | off | Cut each damaged segment after its last valid record; the events it reports as unreadable are given up |
 
 `check-log` exits with an error while damaged segments remain.
-
-### Limitations
-
-- `consumer list` and `consumer lag` read only partition 0's consumer groups.
-  A group that subscribes only to other partitions is missing there, and
-  `consumer lag` reports `consumer group not found`. Use
-  `admin consumer-groups list` and `admin consumer-group-lag`, which read
-  every partition on the node.
 
 ### Server RPCs without a command
 
