@@ -570,7 +570,9 @@ func computeBatchChecksum(events []*types.Event) uint32 {
 	h := crc32.NewIEEE()
 	buf := make([]byte, 20)
 	for _, e := range events {
-		if e.Checksum == 0 {
+		// That of an event without a payload is 0. Setting it again would be a
+		// write to an event that other sends read.
+		if e.Checksum == 0 && len(e.Payload) > 0 {
 			e.Checksum = crc32.ChecksumIEEE(e.Payload)
 		}
 		binary.BigEndian.PutUint64(buf[0:8], uint64(e.Offset))

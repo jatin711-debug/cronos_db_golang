@@ -142,15 +142,18 @@ func (p *PendingReplication) Wait(ctx context.Context) error {
 	l := p.l
 	check := time.NewTicker(quorumCheckInterval)
 	defer check.Stop()
-	var unproven <-chan time.Time // ends the wait of a batch acknowledged in a later term
-	acks := 1                     // the leader itself has the data in its WAL
+	// Both end the wait of a batch that was acknowledged in a later term.
+	var unproven <-chan time.Time
+	var stopped <-chan struct{}
+	acks := 1 // the leader itself has the data in its WAL
 	for outstanding := p.queued; ; {
 		if acks >= p.minISR {
 			if l.GetEpoch() == p.epoch {
 				return nil
 			}
 			if unproven == nil {
-				unproven = time.After(l.getReplicateTimeout())
+				unproven, stopped = time.After(l.getReplicateTimeout()), l.quit
+				check.Reset(quorumCheckInterval / 20) // the start of the term is on its way
 			}
 		} else if acks+outstanding < p.minISR {
 			break
@@ -168,6 +171,8 @@ func (p *PendingReplication) Wait(ctx context.Context) error {
 			}
 		case <-ctx.Done():
 			return fmt.Errorf("the request ended before %d in-sync replicas had acknowledged offset %d of partition %d: %w", p.minISR, p.lastSent, l.partitionID, ctx.Err())
+		case <-stopped:
+			return errLeaderStopped
 		case <-unproven:
 			return fmt.Errorf("offset %d of partition %d is not committed: its leader began term %d meanwhile, and too few replicas have the start of that", p.lastSent, l.partitionID, l.GetEpoch())
 		}

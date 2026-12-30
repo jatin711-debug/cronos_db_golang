@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -155,6 +156,90 @@ func TestPublishSentInALaterTermWaitsForTheStartOfThat(t *testing.T) {
 	}
 	close(follower.hold)
 	wantAnswerOnceCommitted(t, a, answer, 5, follower)
+}
+
+// The leader is replaced before the start of its term is on a quorum. The publish
+// is answered then, and not only when a replication timeout has passed: this node
+// may lead again by that time.
+func TestPublishOfAnEarlierTermEndsWithTheLeadership(t *testing.T) {
+	a, c := newReplicaLog(t, "node-a"), newReplicaLog(t, "node-c")
+	for _, r := range []*replicaLog{a, c} {
+		r.pm.SetTermStartRequirement(func(int32) bool { return true })
+	}
+	if err := a.pm.PromoteToLeader(0, 2); err != nil {
+		t.Fatal(err)
+	}
+	follower := &withholding{ReplicationServiceServer: c.h, term: 4, hold: make(chan struct{})}
+	if err := a.pm.AddFollower(0, "node-c", serveReplicationService(t, follower)); err != nil {
+		t.Fatal(err)
+	}
+	answer := answerOf(a, "y")
+	for a.p.Wal.GetNextOffset() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	if err := a.pm.PromoteToLeader(0, 4); err != nil {
+		t.Fatal(err)
+	}
+	close(follower.hold)
+	eventually(t, "the follower to take the event", func() bool { return c.p.Wal.GetNextOffset() == 2 })
+	time.Sleep(200 * time.Millisecond) // the leader hears of it
+	if err := a.pm.DemoteFromLeader(0); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-answer:
+		if err == nil {
+			t.Fatal("acknowledged by a leader that was replaced before the event was committed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no answer although the leader has stopped")
+	}
+}
+
+// Placement commits raise the epoch of a leader while it takes publishes. None of
+// them fails or hangs for it.
+func TestPublishesGoOnWhileTheEpochRises(t *testing.T) {
+	a, b, c := newReplicaLog(t, "node-a"), newReplicaLog(t, "node-b"), newReplicaLog(t, "node-c")
+	for _, r := range []*replicaLog{a, b, c} {
+		r.pm.SetTermStartRequirement(func(int32) bool { return true })
+	}
+	if err := a.pm.PromoteWithFollowers(0, 1, map[string]string{"node-b": b.serveReplication(), "node-c": c.serveReplication()}); err != nil {
+		t.Fatal(err)
+	}
+	var (
+		publishers sync.WaitGroup
+		stop       atomic.Bool
+		next       atomic.Int64
+		failure    atomic.Pointer[error]
+	)
+	for range 20 {
+		publishers.Go(func() {
+			for !stop.Load() {
+				if err := <-answerOf(a, fmt.Sprintf("m%d", next.Add(1))); err != nil {
+					failure.Store(&err)
+					return
+				}
+			}
+		})
+	}
+	for epoch := int64(2); epoch < 22; epoch++ {
+		time.Sleep(50 * time.Millisecond)
+		if err := a.pm.PromoteToLeader(0, epoch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop.Store(true)
+	ended := make(chan struct{})
+	go func() { publishers.Wait(); close(ended) }()
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("publishes hang")
+	}
+	if err := failure.Load(); err != nil {
+		t.Fatalf("a publish failed as the epoch rose: %v", *err)
+	}
+	eventually(t, "nothing to be held as not accepted", func() bool { return !a.p.HasUnaccepted() })
 }
 
 // A follower that holds another leader's entry at offset 0 does not count for the

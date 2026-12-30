@@ -69,7 +69,11 @@ image stay on v0.16.0.
 - With more than 64 publishes on their way to one partition, the others were
   refused with `replication quorum not met`, although its followers kept up. That
   happened above all after a takeover, when everybody published who had waited
-  for it. Now they wait for the followers like the rest.
+  for it. Now they wait for the followers like the rest, up to about 4,000 on
+  one partition.
+- A publish that was waiting while its leader was replaced and made leader again
+  could be acknowledged before it was certain to be kept, and lost if that leader
+  died in the same moment.
 - For some milliseconds, about ten seconds after a cluster was started for the
   first time or after the last node of an upgrade, publishes were refused with
   the same error while the nodes changed the format of the log.
