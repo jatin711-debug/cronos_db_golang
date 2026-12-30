@@ -801,6 +801,12 @@ node creates it again at its next start, if there is room for it and 256 MiB
 besides. On Linux the space is allocated with `fallocate`; on a filesystem
 that compresses data, a ballast may reserve less than its size.
 
+A node does not start on a disk that something else has filled completely: to
+open its stores it has to write 64 KiB for each partition. It ends with an
+error that says so and names the ballast, if there is one. Nothing is damaged.
+Free any space and start it again: with little of it the node delivers and
+refuses publishes, until the disk is below its limit.
+
 ## Events scheduled far ahead
 
 The log is removed from its start only, so an event that is not due yet keeps

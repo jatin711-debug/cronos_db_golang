@@ -278,6 +278,10 @@ func run() int {
 	defer diskMonitor.Stop()
 	// The ballast first: the guard then judges the disk with it in place.
 	partition.EnsureBallast(cfg.DataDir, cfg.DiskBallastBytes)
+	if err := partition.CheckStartSpace(cfg.DataDir, cfg.PartitionCount); err != nil {
+		slog.Error("Not starting", "error", err)
+		return 1
+	}
 	if cfg.MaxDiskUsage > 0 || cfg.MinFreeDiskBytes > 0 {
 		diskGuard := partition.NewDiskGuard(cfg.DataDir, cfg.MaxDiskUsage)
 		diskGuard.SetMinFree(cfg.MinFreeDiskBytes)
