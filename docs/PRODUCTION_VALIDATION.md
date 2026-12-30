@@ -123,9 +123,10 @@ again within 7.8 and 10.5 s, and after the loss of the whole cluster within 15.1
 
 The run with cgo failed for growing memory, and there was a leak. The resident
 memory of the nodes that led partitions rose for two hours and stayed at 300 MiB
-for the other three, with and without cgo. But with cgo what is held outside the
-Go runtime went on growing, by about 13 MiB with each hourly scan of the duplicate
-stores; the server gives Go less to make up for it. The C library kept what
+for the other three; without cgo it stayed at 260 MiB after the first hour. But
+with cgo what is held outside the Go runtime went on growing, by about 13 MiB with
+each hourly scan of the duplicate stores; the server gives Go less to make up for
+it. The C library kept what
 Pebble's block cache had freed. With a scan every 20 seconds it rose to 84 MiB
 within seven minutes, and with the fix it goes back to between 6 and 30 MiB. The
 soak now judges the second half of a run, when caches are filled, and has a limit
