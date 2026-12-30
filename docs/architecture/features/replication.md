@@ -223,12 +223,14 @@ copied the whole log to the system's temporary directory with the lock held.
   later request, and the one that says the log ends there arrived late.
 - **What is committed.** In term-start mode every request also names the offset
   after the last entry that the leader knows is committed (`committed_end`; 0
-  when it does not say). The follower records the message IDs of the entries
+  when it does not say, as with `--min-insync-replicas=1`: what only the leader
+  has acknowledged can be missing from the next one). The follower records the message IDs of the entries
   before it, as far as its own log is known to be the leader's, so that it does
   not have to read them when it is made leader (see [Deduplication](dedup.md)).
   Nothing is delivered or acknowledged on the strength of it. A follower that
   has been sent nothing for two seconds is told on its own what became committed
-  since, for instance the whole log after a change of leader.
+  since, for instance the whole log after a change of leader, and every 30
+  seconds after that, in case it was restarted.
 - **Failover.** When the committed leader is dead, the Raft leader asks the
   remaining replicas where their logs end (`ReplicationService.Position`) and
   elects the most complete one. It needs `replicas - minISR + 1` answers to be

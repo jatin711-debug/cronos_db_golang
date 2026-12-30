@@ -331,10 +331,10 @@ func TestChangeFeed_TakeoverFromLeaderWithoutFeed(t *testing.T) {
 	sink.expect(t, 0, "[5 6]")
 }
 
-// Without a feed, tracking publishes costs nothing and reports nothing.
+// Without a feed, a publish is not tracked for one.
 func TestChangeFeed_Disabled(t *testing.T) {
 	p := startedPartition(t, feedManager(t, unacceptedTestConfig(t), nil), 0)
-	if token := p.BeginPublish(); token != 0 {
+	if token := p.BeginPublish(); token>>1 != 0 {
 		t.Fatalf("a partition without a feed tracked a publish (token %d)", token)
 	} else {
 		p.EndPublish(token)

@@ -37,7 +37,9 @@ import (
 // an error has the same events offered again; the feed never skips.
 type FeedFunc func(ctx context.Context, partitionID int32, events []*types.Event) error
 
-// PublishToken identifies a publish between BeginPublish and EndPublish.
+// PublishToken identifies a publish between BeginPublish and EndPublish: its
+// number for the change feed, 0 without one, and in the lowest bit the phase it
+// began in.
 type PublishToken uint64
 
 const (
@@ -69,8 +71,8 @@ type changeFeed struct {
 	// open holds, for every publish in flight, the lowest offset it can still
 	// append at. Guarded by mu.
 	mu        sync.Mutex
-	open      map[PublishToken]int64
-	nextToken PublishToken
+	open      map[uint64]int64
+	nextToken uint64
 
 	// The rest belongs to the feed goroutine.
 	saved   int64
@@ -99,7 +101,7 @@ func (p *Partition) openChangeFeed(deliver FeedFunc, clustered bool) error {
 		clustered: clustered,
 		path:      filepath.Join(p.DataDir, feedCursorFile),
 		wake:      make(chan struct{}, 1),
-		open:      make(map[PublishToken]int64),
+		open:      make(map[uint64]int64),
 	}
 	data, err := os.ReadFile(f.path)
 	var stored struct {
@@ -150,17 +152,19 @@ func (f *changeFeed) advance(offset int64) {
 // that the partition is writable only after calling it, and pass the token to
 // EndPublish when the publish has finished, whatever its outcome.
 //
-// It serves two readers. A leadership handoff needs to know when the log can
+// It serves three readers. A leadership handoff needs to know when the log can
 // no longer grow: once the partition is not writable and nothing is in
 // flight, no publish that could still append exists. The change feed needs to
 // know which entries are not decided yet: everything a publish in flight has
-// appended, or may still append.
+// appended, or may still append. And a leader needs to know up to which entry
+// the message IDs are recorded, which every publish does before it ends.
 func (p *Partition) BeginPublish() PublishToken {
 	p.publishers.Add(1)
 	p.publishing.Add(1)
+	phase := p.enterPhase()
 	f := p.feed
 	if f == nil {
-		return 0
+		return PublishToken(phase)
 	}
 	// Whatever this publish appends gets an offset at or after this one.
 	low := p.Wal.GetNextOffset()
@@ -169,17 +173,18 @@ func (p *Partition) BeginPublish() PublishToken {
 	token := f.nextToken
 	f.open[token] = low
 	f.mu.Unlock()
-	return token
+	return PublishToken(token<<1 | phase)
 }
 
 // EndPublish ends a publish started with BeginPublish.
 func (p *Partition) EndPublish(token PublishToken) {
-	if f := p.feed; f != nil && token != 0 {
+	if f := p.feed; f != nil && token>>1 != 0 {
 		f.mu.Lock()
-		delete(f.open, token)
+		delete(f.open, uint64(token>>1))
 		f.mu.Unlock()
 		p.wakeFeed()
 	}
+	p.inPhase[token&1].Add(-1)
 	p.publishing.Add(-1)
 	p.publishers.Done()
 }

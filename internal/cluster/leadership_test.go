@@ -76,6 +76,9 @@ type fakePositions struct {
 	// metadata holds how far each node has applied the cluster metadata, for
 	// those that report it (see ReplicaMetadataIndex).
 	metadata map[string]int64
+	// ids holds up to which offset each node has recorded the message IDs, for
+	// those that report it (see ReplicaRecordedIDs).
+	ids map[string]int64
 }
 
 func (f *fakePositions) set(node string, position ReplicaPosition) {

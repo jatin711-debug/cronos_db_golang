@@ -50,9 +50,32 @@ Deduplication prevents duplicate message processing while keeping publish latenc
   (`followDedup` in [dedup_progress.go](../../../internal/partition/dedup_progress.go)),
   so a promotion reads the entries of the last moments only. Requests name the
   end of what is committed (`committed_end`, see
-  [Replication](replication.md)); with a leader that does not send it, or
-  without term-start records, the promotion reads the log as before. Every
-  replica's dedup store therefore holds the partition's IDs on disk.
+  [Replication](replication.md)); with a leader that does not send it, without
+  term-start records, or with `--min-insync-replicas=1`, where no entry is
+  certain to stay, the promotion reads the log as before. Every replica's dedup
+  store therefore holds the partition's IDs on disk.
+- **IDs read from the log are settled later.** What a promotion or a start reads
+  may belong to a publish that was never accepted, so it is recorded as
+  *appended*, and a retry finishes that publish by its entry in the log. When the
+  entries may be delivered, or the leader says that they are committed, their IDs
+  become *accepted* (`settleAppended`). Up to v1.0.0-rc.2 they stayed as they
+  were, and once retention had removed the event, a retry was taken for a new
+  publish although its ID had not expired.
+- **A leader knows how far the IDs are recorded** without reading its log.
+  Publishes record their IDs before they end, in any order. The leader takes
+  note of the last committed entry and starts a new *phase*; once every publish
+  that began in the phase before has ended, all IDs up to that entry are recorded
+  (`recordedWhileLeading`). A standalone partition does the same. The point is
+  made durable once a minute and when the partition closes, after the log, so a
+  node that is restarted reads the last minute of its log at most, not
+  everything since it was started the last time. If the store refuses an ID, the
+  point stays where it is until the log has been read again.
+- **A handoff waits for the IDs.** A replica that has just been filled, or was
+  upgraded, may have millions to record. The cluster hands it a partition once it
+  lacks 50,000 at most (`message_ids_next` in the position a replica reports), and
+  the present leader goes on taking publishes meanwhile. If the replica gets no
+  further for a minute, because its leader does not say what is committed, it is
+  handed the partition anyway. With `--min-insync-replicas=1` nothing waits.
 - **Only a leader keeps the filter in memory.** The store of a follower *rests*
   (`Manager.Rest`): it has no filter, and its few checks go to Pebble. It wakes
   when the node is made leader. The partition takes publishes at once and

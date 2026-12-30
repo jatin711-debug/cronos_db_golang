@@ -60,17 +60,17 @@ func (pm *PartitionManager) recoverDedup(partition *Partition) (retErr error) {
 	}
 	partition.dedupProgress.mu.Lock()
 	defer partition.dedupProgress.mu.Unlock()
+	// What was published before this, and not recorded, is read now.
+	partition.dedupProgress.mark = nil
+	partition.idsUnrecorded.Store(false)
 	lastOffset := partition.Wal.GetLastOffset()
-	if lastOffset < 0 {
-		return nil
-	}
 	startOffset, err := partition.dedupStart()
 	if err != nil {
 		return err
 	}
 
 	minCreatedTS := pm.oldestDedupTS()
-	recovered := 0
+	recovered, appended := 0, int64(-1) // and the first that is known only to be appended
 	for from := startOffset; from <= lastOffset; {
 		to := min(from+logWalkEvents-1, lastOffset)
 		events, err := partition.Wal.ReadEventsWithin(from, to, logWalkBytes)
@@ -119,7 +119,13 @@ func (pm *PartitionManager) recoverDedup(partition *Partition) (retErr error) {
 			if err != nil {
 				return fmt.Errorf("dedup recovery lookup %q: %w", mid, err)
 			}
-			if outcome, _ := dedup.DecodeOffset(stored); exists && (outcome == dedup.Accepted || stored == dedup.AppendedAt(ev.Offset)) {
+			if outcome, _ := dedup.DecodeOffset(stored); exists && outcome == dedup.Accepted {
+				continue
+			}
+			if appended < 0 {
+				appended = ev.Offset
+			}
+			if exists && stored == dedup.AppendedAt(ev.Offset) {
 				continue
 			}
 			// The log holds the event, which does not show that its publish
@@ -132,7 +138,15 @@ func (pm *PartitionManager) recoverDedup(partition *Partition) (retErr error) {
 		}
 		// The last event the walk came by. The one at lastOffset may have been
 		// pruned.
-		partition.dedupProgress.reached = &dedup.RecoveryPoint{Offset: last.Offset, Term: last.Term, MessageID: last.MessageId}
+		if appended >= 0 {
+			partition.appendedThrough(appended, last.Offset)
+		}
+		partition.dedupReached(&dedup.RecoveryPoint{Offset: last.Offset, Term: last.Term, MessageID: last.MessageId})
+	}
+	if partition.dedupProgress.reached == nil {
+		// The log is empty. This names no entry, so it counts for nothing once
+		// the log has been replaced (see logHolds).
+		partition.dedupReached(&dedup.RecoveryPoint{Offset: lastOffset})
 	}
 	if recovered > 0 {
 		log.Printf("[Partition %d] Dedup recovery: re-seeded %d message IDs from WAL tail (offsets %d-%d)",

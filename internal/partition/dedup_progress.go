@@ -27,6 +27,11 @@ import (
 // its publish is accepted, whatever its producer heard of it. IDs of the
 // entries after that are recorded by the promotion, which reads them all
 // (recoverDedup), as those of publishes that may not be.
+//
+// A leader records an ID with its publish, and only has to know up to which
+// entry that is done (recordedWhileLeading). Without that it would begin again
+// where its leadership began, once another node had taken over from it or it had
+// been restarted. The same goes for a standalone partition.
 
 const (
 	// dedupFollowInterval is how often a follower looks for committed entries
@@ -49,13 +54,86 @@ type dedupProgress struct {
 	// settling).
 	mu sync.Mutex
 	// reached is the last entry whose ID, with those before it, is in the
-	// store; nil when that is not known in this process.
+	// store; nil when that is not known in this process. Set it with
+	// Partition.dedupReached.
 	reached *dedup.RecoveryPoint
+	// mark is an entry that a leader waits to call reached.
+	mark *publishMark
+	// appended are the entries whose IDs a recovery has read from the log, as
+	// those of publishes that may not have been accepted; nil for none. See
+	// settleAppended.
+	appended *offsetRange
 
 	// saveMu serializes making a point durable. It is taken without mu, which
 	// a promotion waits for.
 	saveMu sync.Mutex
 	saved  dedup.RecoveryPoint
+}
+
+// offsetRange is a run of log offsets, both ends included.
+type offsetRange struct{ from, to int64 }
+
+// publishMark is an entry of the log of a leader, and the phase in which the
+// publishes began that may have appended it or an earlier one.
+type publishMark struct {
+	point dedup.RecoveryPoint
+	phase uint64
+}
+
+// dedupReached sets how far the dedup store has the message IDs, nil when that
+// is not known. The caller holds dedupProgress.mu.
+func (p *Partition) dedupReached(point *dedup.RecoveryPoint) {
+	p.dedupProgress.reached = point
+	if point == nil {
+		p.dedupNext.Store(-1)
+	} else {
+		p.dedupNext.Store(point.Offset + 1)
+	}
+}
+
+// replaceLog calls install, which puts a copy of the leader's log in the place of
+// this replica's. Nobody reads the log for message IDs meanwhile: part of what
+// was read would be of the one log, and part of the other.
+func (p *Partition) replaceLog(install func() error) error {
+	d := &p.dedupProgress
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	err := install()
+	d.mark = nil
+	if holds, holdsErr := p.logHolds(d.reached); holdsErr != nil || !holds {
+		// The IDs are read again, as those of committed entries.
+		d.appended = nil
+		p.dedupReached(nil)
+	}
+	return err
+}
+
+// appendedThrough notes that a recovery has stored the IDs of the entries from
+// from to to as appended. The caller holds dedupProgress.mu.
+func (p *Partition) appendedThrough(from, to int64) {
+	if known := p.dedupProgress.appended; known != nil {
+		from, to = min(from, known.from), max(to, known.to)
+	}
+	p.dedupProgress.appended = &offsetRange{from, to}
+}
+
+// NoteUnrecordedIDs is called when a publish could not write its message IDs to
+// the dedup store, before EndPublish. They are read from the log when it is
+// recovered the next time.
+func (p *Partition) NoteUnrecordedIDs() { p.idsUnrecorded.Store(true) }
+
+// enterPhase counts a publish as begun in the present phase, which it returns as
+// 0 or 1.
+func (p *Partition) enterPhase() uint64 {
+	for {
+		phase := p.publishPhase.Load()
+		p.inPhase[phase&1].Add(1)
+		// Counted before the phase ended, or else nobody waited for this one.
+		if p.publishPhase.Load() == phase {
+			return phase & 1
+		}
+		p.inPhase[phase&1].Add(-1)
+	}
 }
 
 // NoteCommitted records what the leader of the partition says is committed: the
@@ -83,15 +161,24 @@ func (pm *PartitionManager) oldestDedupTS() int64 {
 // dedupStart returns the first offset of the log whose message ID may not be in
 // the dedup store. The caller holds dedupProgress.mu.
 func (p *Partition) dedupStart() (int64, error) {
-	if holds, err := p.logHolds(p.dedupProgress.reached); holds || err != nil {
-		return p.dedupProgress.reached.Offset + 1, err
+	if holds, err := p.logHolds(p.dedupProgress.reached); err != nil {
+		return 0, err
+	} else if holds {
+		return p.dedupProgress.reached.Offset + 1, nil
 	}
+	p.dedupReached(nil)
 	durable, err := p.DedupStore.LoadRecoveryPoint()
 	if err != nil {
 		return 0, fmt.Errorf("load dedup recovery point: %w", err)
 	}
-	if holds, err := p.logHolds(durable); holds || err != nil {
-		return durable.Offset + 1, err
+	if holds, err := p.logHolds(durable); err != nil {
+		return 0, err
+	} else if holds {
+		if durable.AppendedNext > 0 {
+			p.appendedThrough(durable.AppendedNext-1, durable.Offset)
+		}
+		p.dedupReached(&dedup.RecoveryPoint{Offset: durable.Offset, Term: durable.Term, MessageID: durable.MessageID})
+		return durable.Offset + 1, nil
 	}
 	return p.Wal.GetFirstOffset(), nil
 }
@@ -125,14 +212,20 @@ func (p *Partition) dedupLogCut(offset int64) {
 			break
 		}
 	}
+	p.dedupProgress.mark = nil
+	if appended := p.dedupProgress.appended; appended != nil {
+		if appended.to = min(appended.to, offset-1); appended.to < appended.from {
+			p.dedupProgress.appended = nil
+		}
+	}
 	reached := p.dedupProgress.reached
 	if reached == nil || reached.Offset < offset {
 		return
 	}
-	p.dedupProgress.reached = nil
+	p.dedupReached(nil)
 	if last := p.Wal.GetLastOffset(); last >= 0 && last < offset {
 		if event, err := p.Wal.ReadEvent(last); err == nil {
-			p.dedupProgress.reached = &dedup.RecoveryPoint{Offset: last, Term: event.Term, MessageID: event.MessageId}
+			p.dedupReached(&dedup.RecoveryPoint{Offset: last, Term: event.Term, MessageID: event.MessageId})
 		}
 	}
 }
@@ -143,14 +236,27 @@ func (p *Partition) saveDedupPoint() error {
 	defer p.dedupProgress.saveMu.Unlock()
 	p.dedupProgress.mu.Lock()
 	reached := p.dedupProgress.reached
-	p.dedupProgress.mu.Unlock()
-	if reached == nil || *reached == p.dedupProgress.saved {
+	if reached == nil {
+		p.dedupProgress.mu.Unlock()
 		return nil
 	}
-	if err := p.DedupStore.SaveRecoveryPoint(*reached); err != nil {
+	point := *reached
+	if appended := p.dedupProgress.appended; appended != nil {
+		point.AppendedNext = appended.from + 1
+	}
+	p.dedupProgress.mu.Unlock()
+	if point == p.dedupProgress.saved {
+		return nil
+	}
+	// An ID that is known after a crash belongs to an event that is in the log
+	// after it.
+	if err := p.Wal.Flush(); err != nil {
+		return fmt.Errorf("sync the log before its message IDs: %w", err)
+	}
+	if err := p.DedupStore.SaveRecoveryPoint(point); err != nil {
 		return fmt.Errorf("save dedup recovery point: %w", err)
 	}
-	p.dedupProgress.saved = *reached
+	p.dedupProgress.saved = point
 	return nil
 }
 
@@ -158,13 +264,11 @@ func (p *Partition) saveDedupPoint() error {
 // partition as long as it is open. A replica that only follows is open without
 // being started.
 func (pm *PartitionManager) maintainDedup(partition *Partition) {
-	if partition.replicated {
-		partition.background.Add(1)
-		utils.GoSafe("partition-dedup-follow", func() {
-			defer partition.background.Done()
-			pm.followDedup(partition)
-		})
-	}
+	partition.background.Add(1)
+	utils.GoSafe("partition-dedup-follow", func() {
+		defer partition.background.Done()
+		pm.followDedup(partition)
+	})
 	partition.background.Add(1)
 	utils.GoSafe("partition-dedup-prune-loop", func() {
 		defer partition.background.Done()
@@ -186,29 +290,172 @@ func (pm *PartitionManager) maintainDedup(partition *Partition) {
 	})
 }
 
-// followDedup records the message IDs of a partition that this node follows,
-// until the partition is stopped. One partition at a time does so.
+// followDedup keeps up with how far into the log the dedup store has the message
+// IDs until the partition closes: it records them for a partition that this node
+// follows, and finds out for one that it leads.
 func (pm *PartitionManager) followDedup(partition *Partition) {
 	saved := time.Now()
-	for wait := dedupFollowInterval; ; {
+	for wait := time.Duration(0); ; {
 		select {
 		case <-time.After(wait):
 		case <-partition.deliveryQuit:
-			// The next start continues here.
-			if err := partition.saveDedupPoint(); err != nil {
+			// The next start continues here. The first call waits for publishes
+			// that have ended by now, unless one is stuck.
+			err := errors.Join(partition.recordedWhileLeading(), partition.recordedWhileLeading(), partition.saveDedupPoint())
+			if err != nil {
 				log.Printf("[Partition %d] %v", partition.ID, err)
 			}
 			return
 		}
 		wait = dedupFollowInterval
-		err := pm.recordCommittedIDs(partition)
+		err := partition.recordedWhileLeading()
+		if err == nil {
+			err = pm.recordCommittedIDs(partition)
+		}
+		if err == nil {
+			err = pm.settleAppended(partition)
+		}
 		if err == nil && time.Since(saved) >= dedupSaveInterval {
 			err = partition.saveDedupPoint()
 			saved = time.Now()
 		}
 		if err != nil {
-			log.Printf("[Partition %d] Recording the message IDs of the log it follows: %v", partition.ID, err)
+			log.Printf("[Partition %d] Recording the message IDs of the log: %v", partition.ID, err)
 			wait = dedupFollowPause
+		}
+	}
+}
+
+// recordedWhileLeading moves the point up to which the message IDs are recorded
+// along with the log of a partition that this node leads, or that is not
+// replicated.
+//
+// Publishes record their IDs in any order after they have appended. So it takes
+// note of the last committed entry and begins a new phase. Once every publish
+// that began in the phase before has ended, those that appended up to that entry
+// have, and have recorded their IDs.
+func (p *Partition) recordedWhileLeading() error {
+	d := &p.dedupProgress
+	if !d.mu.TryLock() {
+		return nil // a recovery, or a copy of the leader's log
+	}
+	defer d.mu.Unlock()
+	if p.replicated && !p.IsLeader() {
+		d.mark = nil
+		return nil
+	}
+	last := p.committedThrough()
+	if d.reached == nil {
+		return nil // not recovered yet
+	}
+	if d.mark != nil {
+		if p.inPhase[d.mark.phase&1].Load() > 0 {
+			return nil
+		}
+		// In this order: a publish says that its IDs are not recorded before
+		// it ends.
+		if p.idsUnrecorded.Load() {
+			return nil
+		}
+		if d.mark.point.Offset > d.reached.Offset {
+			point := d.mark.point
+			p.dedupReached(&point)
+		}
+		d.mark = nil
+	}
+	if last <= d.reached.Offset {
+		return nil
+	}
+	// The entry comes first, and then the end of the phase: whoever appended it
+	// had begun by now.
+	event, err := p.Wal.ReadEvent(last)
+	if errors.Is(err, storage.ErrEventNotInLog) {
+		return nil // removed already; there will be another
+	}
+	if err != nil {
+		return fmt.Errorf("read offset %d: %w", last, err)
+	}
+	phase := p.publishPhase.Load()
+	if p.inPhase[(phase+1)&1].Load() > 0 {
+		// Publishes of the phase before this one, whose mark was given up. The
+		// next phase would be counted along with them.
+		return nil
+	}
+	p.publishPhase.Store(phase + 1)
+	d.mark = &publishMark{point: dedup.RecoveryPoint{Offset: last, Term: event.Term, MessageID: event.MessageId}, phase: phase}
+	return nil
+}
+
+// committedThrough is the last entry that is known to be in the log for good, -1
+// for none: the publishes of those before it are accepted, whatever their
+// producers heard of them.
+func (p *Partition) committedThrough() int64 {
+	last := p.Wal.GetLastOffset()
+	if !p.replicated {
+		return last
+	}
+	if p.IsLeader() {
+		if leader := p.replQuorum.Load(); leader != nil {
+			return min(last, leader.CommittedEnd()-1)
+		}
+		return -1
+	}
+	return min(last, p.committedNext.Load()-1)
+}
+
+// settleAppended records the IDs that a recovery has read from the log as those
+// of accepted publishes, once their entries stay in the log: when this node may
+// deliver them, or its leader says that they are committed. A retry finishes a
+// publish that is only known to be appended, by its entry in the log. When that
+// has been delivered and removed, it takes the publish for one that was never
+// kept, and accepts the event a second time.
+func (pm *PartitionManager) settleAppended(partition *Partition) error {
+	d := &partition.dedupProgress
+	kept := func() int64 {
+		if partition.replicated && !partition.IsLeader() {
+			return partition.committedThrough()
+		}
+		return partition.DeliverableThrough()
+	}
+	step := func() (more bool, err error) {
+		if !d.mu.TryLock() {
+			return false, nil
+		}
+		defer d.mu.Unlock()
+		if d.appended == nil {
+			return false, nil
+		}
+		from := max(d.appended.from, partition.Wal.GetFirstOffset())
+		to := min(d.appended.to, kept())
+		if from <= to {
+			to = min(to, from+logWalkEvents-1)
+			events, err := partition.Wal.ReadEventsWithin(from, to, logWalkBytes)
+			if err != nil {
+				return false, fmt.Errorf("read offsets %d-%d: %w", from, to, err)
+			}
+			if len(events) > 0 {
+				to = events[len(events)-1].Offset
+				partition.heldMu.Lock()
+				partition.recordAccepted(events)
+				partition.heldMu.Unlock()
+			}
+			from = to + 1
+		}
+		if d.appended.from = from; from > d.appended.to {
+			d.appended = nil
+		}
+		return d.appended != nil && from <= kept(), nil
+	}
+	for {
+		select {
+		case pm.dedupWalks <- struct{}{}:
+		case <-partition.deliveryQuit:
+			return nil
+		}
+		more, err := step()
+		<-pm.dedupWalks
+		if err != nil || !more {
+			return err
 		}
 	}
 }
@@ -239,10 +486,16 @@ func (pm *PartitionManager) recordCommittedChunk(partition *Partition) (more boo
 		return false, nil // a promotion, or a copy of the leader's log
 	}
 	defer partition.dedupProgress.mu.Unlock()
-	through := min(partition.committedNext.Load()-1, partition.Wal.GetLastOffset())
-	if reached := partition.dedupProgress.reached; partition.IsLeader() || through < 0 || (reached != nil && reached.Offset >= through) {
+	if !partition.replicated || partition.IsLeader() {
 		return false, nil
 	}
+	through := partition.committedThrough()
+	reached := partition.dedupProgress.reached
+	if reached != nil && (through < 0 || reached.Offset >= through) {
+		return false, nil
+	}
+	// Also when nothing is known to be committed yet: it says how far the store
+	// is, which others ask for (see ReplicaPosition.IDsNext).
 	from, err := partition.dedupStart()
 	if err != nil || from > through {
 		return false, err
@@ -273,6 +526,6 @@ func (pm *PartitionManager) recordCommittedChunk(partition *Partition) (more boo
 		}
 	}
 	last := events[len(events)-1]
-	partition.dedupProgress.reached = &dedup.RecoveryPoint{Offset: last.Offset, Term: last.Term, MessageID: last.MessageId}
+	partition.dedupReached(&dedup.RecoveryPoint{Offset: last.Offset, Term: last.Term, MessageID: last.MessageId})
 	return last.Offset < through, nil
 }

@@ -301,6 +301,7 @@ func (h *EventServiceHandler) publishNew(p *partition.Partition, events []*types
 	// events for scheduling a second time.
 	if claimed {
 		if err := recordPublish(p, events); err != nil {
+			p.NoteUnrecordedIDs()
 			return fmt.Errorf("%w: %w", errRecordPublish, err)
 		}
 	}

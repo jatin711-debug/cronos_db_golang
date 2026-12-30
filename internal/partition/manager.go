@@ -108,7 +108,9 @@ type Partition struct {
 	timersErr atomic.Pointer[error]
 	dedupErr  atomic.Pointer[error]
 	// dedupProgress is how far into the log the dedup store has the message IDs.
+	// dedupNext is the offset after that, -1 while it is not known.
 	dedupProgress dedupProgress
+	dedupNext     atomic.Int64
 	// committedNext is one past the last entry of the log that a leader said is
 	// committed, 0 while none has. See NoteCommitted.
 	committedNext atomic.Int64
@@ -140,6 +142,13 @@ type Partition struct {
 	persistedLeader string
 	// publishing counts publishes between BeginPublish and EndPublish.
 	publishing atomic.Int64
+	// publishPhase is counted up to find out when the publishes of a moment have
+	// ended: inPhase counts those in flight that began in an even or an odd
+	// phase (see recordedWhileLeading). idsUnrecorded is set when one ended
+	// without its message IDs in the dedup store.
+	publishPhase  atomic.Uint64
+	inPhase       [2]atomic.Int64
+	idsUnrecorded atomic.Bool
 	// held lists, in offset order, the events that are in the log but whose
 	// publish was not accepted (see unaccepted.go). heldCount mirrors its
 	// length for the publish path.

@@ -1,0 +1,104 @@
+package cluster
+
+import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+)
+
+func (f *fakePositions) ReplicaRecordedIDs(_ context.Context, addr string, _ int32) (next, first, last int64, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if addr == "" {
+		addr = f.local
+	}
+	if f.unreachable[addr] {
+		return 0, 0, -1, fmt.Errorf("node %s unreachable", addr)
+	}
+	return f.ids[addr], f.starts[addr], f.byNode[addr].LastOffset, nil
+}
+
+func (f *fakePositions) recordIDs(node string, next int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ids == nil {
+		f.ids = make(map[string]int64)
+	}
+	f.ids[node] = next
+}
+
+// A partition is not handed to a node that would first have to read its log for
+// message IDs: the leader goes on taking publishes until it has recorded them.
+func TestHandoff_WaitsForTheTargetToRecordTheMessageIDs(t *testing.T) {
+	const end = 10_000_000
+	newFixture := func(t *testing.T) *leadershipFixture {
+		f := newLeadershipFixture(t, "node-1", "node-1", 3, 2, "node-1", "node-2", "node-3")
+		nodes := []string{"node-2", "node-1", "node-3"}
+		f.manager.router.UpdatePartitionAssignment(0, "node-2", nodes, nodes) // the ring now prefers node-2
+		f.positions.set("node-1", ReplicaPosition{LastTerm: 1, LastOffset: end, AcceptingWrites: true})
+		f.positions.set("node-2", ReplicaPosition{LastTerm: 1, LastOffset: end})
+		f.positions.holdProgress("node-1", "node-2", "node-3")
+		return f
+	}
+	started := func(t *testing.T, f *leadershipFixture) bool {
+		t.Helper()
+		f.manager.syncClusterState()
+		return f.committed(t).TransferTo == "node-2"
+	}
+	waits := func(t *testing.T, f *leadershipFixture, why string) {
+		t.Helper()
+		if started(t, f) {
+			t.Fatalf("the handoff started although %s", why)
+		}
+	}
+	starts := func(t *testing.T, f *leadershipFixture, why string) {
+		t.Helper()
+		if !started(t, f) {
+			t.Fatalf("the handoff did not start although %s", why)
+		}
+	}
+
+	t.Run("a node that is recording them", func(t *testing.T) {
+		f := newFixture(t)
+		f.positions.recordIDs("node-2", -1)
+		waits(t, f, "the target does not know how far it is")
+		f.positions.recordIDs("node-2", 2_000_000)
+		waits(t, f, "the target lacks most of the IDs")
+		f.positions.recordIDs("node-2", end-idsStartLag)
+		waits(t, f, "the target lacks one ID too many")
+		f.positions.recordIDs("node-2", end-idsStartLag+1)
+		starts(t, f, "the target has nearly all of them")
+	})
+	t.Run("a short log", func(t *testing.T) {
+		f := newFixture(t)
+		f.positions.starts = map[string]int64{"node-2": end - 100}
+		f.positions.recordIDs("node-2", -1)
+		starts(t, f, "the log holds a hundred entries")
+	})
+	t.Run("a node that gets no further", func(t *testing.T) {
+		f := newFixture(t)
+		ago := func(since time.Duration) {
+			wait := f.manager.idsWaits[0]
+			wait.since = time.Now().Add(-since)
+			f.manager.idsWaits[0] = wait
+		}
+		f.positions.recordIDs("node-2", 100)
+		waits(t, f, "the target lacks most of the IDs")
+		ago(idsWaitLimit)
+		f.positions.recordIDs("node-2", 200)
+		waits(t, f, "the target got further")
+		ago(idsWaitLimit / 2)
+		waits(t, f, "the target may still get further")
+		ago(idsWaitLimit)
+		starts(t, f, "the target stopped recording them")
+	})
+	t.Run("a build that does not say", func(t *testing.T) {
+		starts(t, newFixture(t), "nothing is known of the target")
+	})
+	t.Run("a node that does not answer", func(t *testing.T) {
+		f := newFixture(t)
+		f.positions.unreachable["node-2"] = true
+		waits(t, f, "the target does not answer")
+	})
+}

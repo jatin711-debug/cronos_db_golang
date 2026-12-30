@@ -60,11 +60,12 @@ func (l *Leader) QuorumOffset() int64 {
 	return state.next.Load() - 1
 }
 
-// committedEnd is the offset after the last entry that is known to be
-// committed, for followers: 0 when there is none, or the partition is not in
-// term-start mode, without which it is not proven.
-func (l *Leader) committedEnd() int64 {
-	if l.termCommit.Load() == nil {
+// CommittedEnd is the offset after the last entry that is known to be in the
+// log of every later leader: 0 when there is none, or that is not proven. It
+// takes term-start mode, and two in-sync replicas at least: what the leader
+// alone has acknowledged can be missing from the replica that is elected next.
+func (l *Leader) CommittedEnd() int64 {
+	if l.termCommit.Load() == nil || l.minInSyncReplicas < 2 {
 		return 0
 	}
 	return l.QuorumOffset() + 1

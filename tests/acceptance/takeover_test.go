@@ -22,6 +22,8 @@ import (
 // the events that are not due yet, and the longer the log the longer nobody
 // could publish: seconds for each million events, and minutes from a slow disk.
 //
+// Nor does a node that is restarted and gets its partitions back.
+//
 // The log here is short enough for every run. CRONOS_TAKEOVER_EVENTS measures
 // with a longer one, for example 5000000.
 func TestTakeoverDoesNotReadTheLog(t *testing.T) {
@@ -91,7 +93,14 @@ func TestTakeoverDoesNotReadTheLog(t *testing.T) {
 			keys[partition] = key
 		}
 	}
+	// A node that has led since the log was empty is restarted. It leads its
+	// partitions again before it is lost.
 	lost := c.leaderOf(observer, 0)
+	step(t, "restarting %s", lost.id)
+	c.stop(lost)
+	c.start(lost)
+	c.waitPlacement(c.nodes, "after the restart of "+lost.id, readyTimeout)
+	time.Sleep(settled)
 	var led []int32
 	for partition := range int32(partitionCount) {
 		if c.leaderOf(observer, partition) == lost {

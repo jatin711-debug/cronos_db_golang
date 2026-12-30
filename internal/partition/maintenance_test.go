@@ -27,7 +27,7 @@ func (c compactionCipher) Decrypt(data []byte) ([]byte, error) {
 func TestDLQCompactionReleasesPartitionLocks(t *testing.T) {
 	pm, p := lifecyclePartition(t, lifecycleConfig(t))
 	defer pm.Close()
-	p.replicated = true
+	setReplicated(p, true)
 	p.leader.Store(true)
 	if err := p.DLQ.Close(); err != nil {
 		t.Fatal(err)
@@ -281,7 +281,7 @@ func TestMaintenanceRetentionProtectsPendingUnownedAndFutureEvents(t *testing.T)
 func TestMaintenanceReplicaLeavesPruningToItsLeader(t *testing.T) {
 	pm := maintenanceManager(t, false)
 	p, _ := pm.GetInternalPartition(0)
-	p.replicated = true
+	setReplicated(p, true)
 	if err := p.ConsumerGroup.CreateGroup("g", "a", []int32{0}); err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +306,7 @@ func TestMaintenanceReplicaLeavesPruningToItsLeader(t *testing.T) {
 func TestMaintenanceReplicatedLogIsPrunedFromItsStart(t *testing.T) {
 	pm := maintenanceManager(t, false)
 	p, _ := pm.GetInternalPartition(0)
-	p.replicated = true
+	setReplicated(p, true)
 	p.leader.Store(true)
 	if err := p.ConsumerGroup.CreateGroup("g", "a", []int32{0}); err != nil {
 		t.Fatal(err)

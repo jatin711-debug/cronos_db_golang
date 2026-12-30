@@ -59,8 +59,9 @@ func (p *Partition) HoldUnaccepted(events []*types.Event, claimed bool) {
 		ids[i], stored[i], createdTS[i] = dedup.EventKey(event), dedup.AppendedAt(event.Offset), event.CreatedTs
 	}
 	if err := p.DedupStore.PutBatch(ids, stored, createdTS); err != nil {
-		// The IDs stay claimed, so retries are refused until the next restart
-		// rebuilds these records from the log.
+		// The IDs stay claimed, so retries are refused until these records are
+		// rebuilt from the log, at the next restart or promotion.
+		p.NoteUnrecordedIDs()
 		log.Printf("[Partition %d] Recording %d unaccepted events at offsets %d-%d failed: %v",
 			p.ID, len(events), events[0].Offset, events[len(events)-1].Offset, err)
 	}

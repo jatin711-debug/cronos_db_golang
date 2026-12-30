@@ -103,7 +103,7 @@ func TestDedupRecoveryFailureBlocksStartupAndAdmission(t *testing.T) {
 	}
 	original := p.DedupStore
 	defer original.Close()
-	p.DedupStore = dedup.NewManager(brokenRecoveryStore{dedup.NewMemoryStore()})
+	swapDedupStore(p, dedup.NewManager(brokenRecoveryStore{dedup.NewMemoryStore()}))
 	if err := pm.startPartitionInternal(p); err == nil {
 		t.Fatal("startup ignored recovery failure")
 	}
@@ -256,6 +256,7 @@ func TestDedupRecoveryAfterItsCheckpointWasPruned(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	p.NoteUnrecordedIDs()
 	stop(pm)
 
 	_, p = start()

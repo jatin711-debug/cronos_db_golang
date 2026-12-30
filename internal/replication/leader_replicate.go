@@ -460,7 +460,7 @@ func (l *Leader) appendToFollower(f *FollowerInfo, events []*types.Event, checks
 		req.LeaderLogEnd = max(l.wal.GetNextOffset(), lastSent+1)
 	}
 	// What a follower knows to be committed it can prepare to lead with.
-	req.CommittedEnd = l.committedEnd()
+	req.CommittedEnd = l.CommittedEnd()
 
 	ctx, cancel := context.WithTimeout(context.Background(), l.getReplicateTimeout())
 	defer cancel()

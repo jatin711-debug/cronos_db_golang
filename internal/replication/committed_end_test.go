@@ -88,11 +88,13 @@ func TestLeader_TellsFollowersWhatIsCommitted(t *testing.T) {
 	wantLast("soon after it", 2, 0)
 	idle(announceIdleAfter)
 	wantLast("once nothing follows", 3, 2)
-	idle(time.Hour)
+	idle(announceIdleAfter)
 	wantLast("told already", 3, 2)
+	idle(announceAgainAfter)
+	wantLast("in case the follower was restarted", 4, 2)
 
 	add(&types.Event{MessageId: "next", ScheduleTs: 1})
-	wantLast("with the next entry", 4, 2)
+	wantLast("with the next entry", 5, 2)
 	idle(announceIdleAfter)
-	wantLast("idle again", 5, 3)
+	wantLast("idle again", 6, 3)
 }

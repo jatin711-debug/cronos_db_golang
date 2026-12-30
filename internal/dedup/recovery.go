@@ -15,6 +15,10 @@ type RecoveryPoint struct {
 	Offset    int64  `json:"offset"`
 	Term      int64  `json:"term"`
 	MessageID string `json:"message_id"`
+	// AppendedNext is one more than the first offset whose ID is stored as
+	// appended although its publish may have been accepted, 0 when there is
+	// none. Builds up to v1.0.0-rc.2 do not know it.
+	AppendedNext int64 `json:"appended_next,omitempty"`
 }
 
 type recoveryStore interface {

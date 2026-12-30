@@ -2274,8 +2274,13 @@ type ReplicationPositionResponse struct {
 	// given a partition to lead does so once it has applied that change. Nodes
 	// up to v1.0.0-rc.2 do not report it (0).
 	MetadataIndex int64 `protobuf:"varint,9,opt,name=metadata_index,json=metadataIndex,proto3" json:"metadata_index,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// The offset after the last entry whose message ID, with those before it,
+	// this node has recorded for the duplicate check; -1 while it does not know.
+	// A node that is made leader reads the entries after that before it takes a
+	// publish. Nodes up to v1.0.0-rc.2 do not report it (0).
+	MessageIdsNext int64 `protobuf:"varint,10,opt,name=message_ids_next,json=messageIdsNext,proto3" json:"message_ids_next,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ReplicationPositionResponse) Reset() {
@@ -2367,6 +2372,13 @@ func (x *ReplicationPositionResponse) GetProgressFollowers() []string {
 func (x *ReplicationPositionResponse) GetMetadataIndex() int64 {
 	if x != nil {
 		return x.MetadataIndex
+	}
+	return 0
+}
+
+func (x *ReplicationPositionResponse) GetMessageIdsNext() int64 {
+	if x != nil {
+		return x.MessageIdsNext
 	}
 	return 0
 }
@@ -6009,7 +6021,7 @@ const file_proto_events_proto_rawDesc = "" +
 	"\x1aReplicationPositionRequest\x12!\n" +
 	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x12\x1f\n" +
 	"\vfence_epoch\x18\x02 \x01(\x03R\n" +
-	"fenceEpoch\"\xd2\x02\n" +
+	"fenceEpoch\"\xfc\x02\n" +
 	"\x1bReplicationPositionResponse\x12\x14\n" +
 	"\x05found\x18\x01 \x01(\bR\x05found\x12\x1f\n" +
 	"\vlast_offset\x18\x02 \x01(\x03R\n" +
@@ -6020,7 +6032,9 @@ const file_proto_events_proto_rawDesc = "" +
 	"\tlog_start\x18\x06 \x01(\x03R\blogStart\x12+\n" +
 	"\x11progress_reported\x18\a \x01(\bR\x10progressReported\x12-\n" +
 	"\x12progress_followers\x18\b \x03(\tR\x11progressFollowers\x12%\n" +
-	"\x0emetadata_index\x18\t \x01(\x03R\rmetadataIndex\" \n" +
+	"\x0emetadata_index\x18\t \x01(\x03R\rmetadataIndex\x12(\n" +
+	"\x10message_ids_next\x18\n" +
+	" \x01(\x03R\x0emessageIdsNext\" \n" +
 	"\x1eReplicationLeaderReportRequest\"\x9c\x02\n" +
 	"\x15LeaderPartitionReport\x12!\n" +
 	"\fpartition_id\x18\x01 \x01(\x05R\vpartitionId\x12\x14\n" +

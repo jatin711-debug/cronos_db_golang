@@ -195,6 +195,10 @@ func (l *Leader) catchUpIdleFollowers() {
 // it is told what else there is to know of the log.
 const announceIdleAfter = 2 * time.Second
 
+// announceAgainAfter is how long an idle follower goes without a request. It may
+// have been restarted, and does not know then what is committed.
+const announceAgainAfter = 30 * time.Second
+
 // announceToIdle tells followers that have nothing else coming to them where
 // the log starts now, and how far it is committed. Every append says both, so a
 // partition that takes publishes needs nothing more. On an idle one the
@@ -206,7 +210,7 @@ func (l *Leader) announceToIdle() {
 	if l.wal == nil {
 		return
 	}
-	start, committed := l.wal.GetFirstOffset(), l.committedEnd()
+	start, committed := l.wal.GetFirstOffset(), l.CommittedEnd()
 
 	l.mu.RLock()
 	followers := make([]*FollowerInfo, 0, len(l.followers))
@@ -217,8 +221,9 @@ func (l *Leader) announceToIdle() {
 
 	for _, f := range followers {
 		f.mu.Lock()
+		idle := time.Since(time.UnixMilli(f.LastAckTS))
 		due := f.client != nil && f.pendingSends == 0 && f.LastAckTS > 0 &&
-			(f.logStartSent < start || (f.committedSent < committed && time.Since(time.UnixMilli(f.LastAckTS)) >= announceIdleAfter))
+			(f.logStartSent < start || (f.committedSent < committed && idle >= announceIdleAfter) || (committed > 0 && idle >= announceAgainAfter))
 		f.mu.Unlock()
 		if !due {
 			continue

@@ -332,6 +332,7 @@ func (pm *PartitionManager) createPartition(work *settling, partitionID int32, t
 		pm.backpressureMgr.SetRateLimiter(partitionID, pm.config.MaxIngestRatePerPartition, pm.config.IngestRateBurstSize)
 	}
 
+	partition.dedupNext.Store(-1)
 	pm.maintainDedup(partition)
 	return nil
 }

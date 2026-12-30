@@ -31,6 +31,23 @@ func (s countingStore) PutBatch(ids []string, offsets, created []int64) error {
 	return nil
 }
 
+// swapDedupStore gives the partition a store of the test's, of which nothing is
+// known yet. The partition already works on its own one in the background.
+func swapDedupStore(p *Partition, store *dedup.Manager) {
+	p.dedupProgress.mu.Lock()
+	defer p.dedupProgress.mu.Unlock()
+	p.DedupStore = store
+	p.dedupReached(nil)
+}
+
+// setReplicated makes an open partition one of a replicated log, or not. Only
+// tests change that, and the partition reads it in the background.
+func setReplicated(p *Partition, replicated bool) {
+	p.dedupProgress.mu.Lock()
+	defer p.dedupProgress.mu.Unlock()
+	p.replicated = replicated
+}
+
 func followedEvents(from, n int, term int64) []*types.Event {
 	events := make([]*types.Event, n)
 	for i := range events {
@@ -61,7 +78,7 @@ func TestPromotionReadsOnlyWhatItDidNotRecordAsAFollower(t *testing.T) {
 	original := p.DedupStore
 	defer original.Close()
 	store := countingStore{dedup.NewMemoryStore(), &atomic.Int64{}}
-	p.DedupStore = dedup.NewManager(store)
+	swapDedupStore(p, dedup.NewManager(store))
 
 	const committed, tail = 25_000, 7 // more than one piece of the log
 	if err := p.Wal.AppendReplicatedBatch(followedEvents(0, committed+tail, 3)); err != nil {
@@ -245,4 +262,51 @@ func TestOnlyALeaderHasAFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitUntil(t, "the filter to be freed", func() bool { return filter() == 0 })
+}
+
+// A replica reads its log for message IDs when it starts. It learns only later
+// that the publishes were accepted, perhaps after another restart.
+func TestIDsReadAtAStartAreAcceptedOnceCommitted(t *testing.T) {
+	cfg := replicatedTestConfig(t)
+	open := func() (*PartitionManager, *Partition) {
+		t.Helper()
+		pm := NewPartitionManager("node-1", cfg)
+		p, err := pm.GetOrCreateInternalPartition(0, "orders")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pm, p
+	}
+	settle := func(pm *PartitionManager, p *Partition) {
+		t.Helper()
+		if err := pm.settleAppended(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pm, p := open()
+	if err := p.Wal.AppendReplicatedBatch(followedEvents(0, 20, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := pm.recoverDedupFromWAL(p); err != nil {
+		t.Fatal(err)
+	}
+	settle(pm, p)
+	wantOutcome(t, p, "t1-0", dedup.Appended, true)
+	p.NoteCommitted(10, 19)
+	settle(pm, p)
+	wantOutcome(t, p, "t1-9", dedup.Accepted, true)
+	wantOutcome(t, p, "t1-10", dedup.Appended, true)
+	pm.Close()
+
+	pm, p = open()
+	defer func() { pm.Close() }()
+	if err := pm.recoverDedupFromWAL(p); err != nil {
+		t.Fatal(err)
+	}
+	p.NoteCommitted(20, 19)
+	settle(pm, p)
+	wantOutcome(t, p, "t1-19", dedup.Accepted, true)
+	if p.dedupProgress.appended != nil {
+		t.Fatalf("still to settle: %+v", *p.dedupProgress.appended)
+	}
 }

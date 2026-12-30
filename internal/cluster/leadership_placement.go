@@ -250,7 +250,8 @@ func (m *Manager) handoffMayStart(partitionID int32, leader, target string, aliv
 	// publishes, the copy does not lengthen the handoff.
 	return leaderPos.LastOffset-targetPos.LastOffset <= transferStartLag &&
 		m.targetHoldsProgress(partitionID, leader, target, alive) &&
-		m.targetHearsMetadata(partitionID, target, alive, metadataIndex)
+		m.targetHearsMetadata(partitionID, target, alive, metadataIndex) &&
+		m.targetKnowsIDs(partitionID, target, alive)
 }
 
 // advanceTransfers completes or abandons the handoffs in progress. A handoff

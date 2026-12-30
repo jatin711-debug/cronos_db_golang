@@ -45,7 +45,7 @@ func partitionWithFlakyRecovery(t *testing.T, cfg *types.Config, failures int32)
 	t.Cleanup(func() { original.Close() })
 	store := flakyRecoveryStore{dedup.NewMemoryStore(), &atomic.Int32{}}
 	store.failures.Store(failures)
-	p.DedupStore = dedup.NewManager(store)
+	swapDedupStore(p, dedup.NewManager(store))
 	return pm, p
 }
 
@@ -99,7 +99,7 @@ func TestReplicaFollowsAndLeadsAfterAFailedPromotion(t *testing.T) {
 	}
 	flaky := flakyRecoveryStore{dedup.NewMemoryStore(), &atomic.Int32{}}
 	flaky.failures.Store(1)
-	p.DedupStore = dedup.NewManager(flaky)
+	swapDedupStore(p, dedup.NewManager(flaky))
 	if err := pm.PromoteToLeader(0, 5); err == nil {
 		t.Fatal("promoted although its recovery failed")
 	}
@@ -149,7 +149,7 @@ func TestPromotionsThatKeepFailingAreSpacedOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	flaky := flakyRecoveryStore{dedup.NewMemoryStore(), &atomic.Int32{}}
-	p.DedupStore = dedup.NewManager(flaky)
+	swapDedupStore(p, dedup.NewManager(flaky))
 	for attempt := range 2 {
 		// A promotion reads what the last recovery has not.
 		if err := p.Wal.AppendEvent(&types.Event{MessageId: fmt.Sprintf("new-%d", attempt), Topic: "orders", CreatedTs: time.Now().UnixMilli(), ScheduleTs: time.Now().Add(time.Hour).UnixMilli()}); err != nil {

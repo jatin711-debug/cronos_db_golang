@@ -192,6 +192,7 @@ func (pm *PartitionManager) SyncPartitionFromLeader(partitionID int32, leaderAdd
 			}
 			return partition.enableTermStart()
 		})
+		partition.Follower.SetInstallHook(partition.replaceLog)
 	}
 	if partition.LifecycleEnabled() || (pm.lifecycleRequired != nil && pm.lifecycleRequired(partitionID)) {
 		partition.Follower.SetRecoveryHook(recoverystate.Format, partition.applyRecoverySnapshot)
@@ -210,8 +211,6 @@ func (pm *PartitionManager) SyncPartitionFromLeader(partitionID int32, leaderAdd
 	if partition.IsLeader() {
 		return fmt.Errorf("partition %d is led by this node; refusing snapshot install", partitionID)
 	}
-	partition.dedupProgress.mu.Lock()
-	defer partition.dedupProgress.mu.Unlock()
 	// The follower refuses a source that is behind the epoch accepted here.
 	partition.Follower.SetLeader(fmt.Sprintf("leader-%d", partitionID), leaderAddr, partition.Epoch())
 	if err := partition.Follower.InstallSnapshot(ctx, leaderAddr, partitionID, 0); err != nil {
@@ -565,6 +564,10 @@ type ReplicaPosition struct {
 	// index of the last change, -1 while it knows that it is behind, and 0
 	// from a node that does not report it.
 	MetadataIndex int64
+	// IDsNext is the offset after the last entry whose message ID, with those
+	// before it, the replica has recorded; -1 while it does not know, and 0
+	// from a node that does not report it.
+	IDsNext int64
 }
 
 // SetMetadataIndex supplies what position replies say of how far this node has
@@ -584,6 +587,19 @@ func (pm *PartitionManager) ReplicaMetadataIndex(ctx context.Context, addr strin
 	}
 	position, err := pm.RemoteReplicaPosition(ctx, addr, partitionID)
 	return position.MetadataIndex, err
+}
+
+// ReplicaRecordedIDs asks the node at addr ("" for this node) up to which entry
+// of a partition's log it has recorded the message IDs (see
+// ReplicaPosition.IDsNext), and which entries its log holds.
+func (pm *PartitionManager) ReplicaRecordedIDs(ctx context.Context, addr string, partitionID int32) (next, first, last int64, err error) {
+	var position ReplicaPosition
+	if addr == "" {
+		position = pm.LocalReplicaPosition(partitionID)
+	} else if position, err = pm.RemoteReplicaPosition(ctx, addr, partitionID); err != nil {
+		return 0, 0, -1, err
+	}
+	return position.IDsNext, position.LogStart, position.LastOffset, nil
 }
 
 // SetWritableCheck supplies the cluster's view of whether this node may accept
@@ -640,6 +656,7 @@ func (pm *PartitionManager) LocalReplicaPosition(partitionID int32) ReplicaPosit
 		AcceptingWrites: accepting,
 		LogStart:        partition.Wal.GetFirstOffset(),
 		MetadataIndex:   metadata,
+		IDsNext:         partition.dedupNext.Load(),
 	}
 	if leader := partition.replQuorum.Load(); leader != nil && partition.IsLeader() {
 		position.ProgressFollowers, position.ProgressReported = leader.ProgressFollowers()
@@ -785,6 +802,7 @@ func (pm *PartitionManager) remoteReplicaPosition(ctx context.Context, addr stri
 		ProgressReported:  resp.GetProgressReported(),
 		ProgressFollowers: resp.GetProgressFollowers(),
 		MetadataIndex:     resp.GetMetadataIndex(),
+		IDsNext:           resp.GetMessageIdsNext(),
 	}, nil
 }
 
