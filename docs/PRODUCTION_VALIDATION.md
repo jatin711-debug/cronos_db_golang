@@ -70,6 +70,48 @@ the two hours and the other two stayed flat, which only a longer run can tell
 apart from growth that levels off. The gate asks for 24 to 72 hours; this was
 two, in one data center, over SSH tunnels.
 
+## Towards v1.0.0-rc.3 — 2026-12-30
+
+Measured on the changes since v1.0.0-rc.2, most of it on GitHub's shared runners:
+one machine with 4 CPUs, three nodes as processes or containers on it.
+
+**Gigabytes on every node** (`TestDataDrill`, nightly run 52744671525 on
+`51d23af`, 1.3 million events of 4 KiB, upgraded from the v1.0.0-rc.2 release
+binary). Producers publish all the time.
+
+| Step | Measured |
+|---|---|
+| Data on each node | 5.25 GiB |
+| Upgrade, one node after the other | every replica in sync 6.9, 8.2 and 10.3 s after the node was stopped; slowest publish 121 ms |
+| A node loses its disk and is refilled | 5.12 GiB in 33 s, 159 MiB/s; slowest publish 5.3 s, while its partitions got new leaders |
+| Every node restarted in turn | slowest publish 1.5 s |
+| Every node backed up | 5.13 GiB in 78 to 108 s; slowest publish 1.1 s |
+| Cluster lost and restored from the backups | serving after 2 min 23 s, of which 1 min 45 s copied the backups |
+| The 1,182,758 events that were owed | all delivered, none twice; 256,000 a second once due |
+
+**Power cuts on a real filesystem.** `TestPowerLoss` with the nodes' data on ext4
+and on XFS, which are shut down (`EXT4_IOC_SHUTDOWN`, `XFS_IOC_GOINGDOWN`) with
+what is in memory dropped. With `every_event` and `batch` nothing acknowledged was
+lost. With `periodic`, which does not promise it, 99 events were lost on ext4 and
+109 on XFS. It runs every night, with six cuts of one node and three of all at
+once. The disk's own cache is not cut by this. See
+[Fault testing](FAULT_TESTING.md).
+
+**Takeover.** With 2 million events in 4 partitions, the partitions of a killed
+leader took publishes again after 6.2 and 6.3 s, where v1.0.0-rc.2 needed 8.9 and
+10.1 s and more with a longer log. A dead leader has been noticed sooner since:
+5.6 and 5.7 s with 100,000 events, of which 5 are `--failure-timeout`.
+
+**Message IDs of removed events.** `TestMessageIDsOutliveTheNodesThatRecordedThem`
+replaces the three nodes one after the other and publishes 6000 events again that
+had been delivered and removed. Without the change of this version all 6000 were
+accepted a second time; with it none.
+
+**Nodes on hosts of their own.** `scripts/soak/ssh-nodes.sh` runs `TestSoak` with
+its nodes on three machines and can switch these off and on. It was tried for 20
+minutes with stand-ins on one machine. The gate below, 24 to 72 hours on separate
+hosts with power cuts, is open.
+
 ## v1.0.0-rc.2 — 2026-12-29
 
 CI (`production-checks`, run 52533657367 on `3f2fcf5`) passed all 5 jobs.
