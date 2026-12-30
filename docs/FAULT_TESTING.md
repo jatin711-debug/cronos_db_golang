@@ -63,9 +63,35 @@ LazyFS itself has had bugs (Jepsen found one that zeroed a file extended
 after a dropped write), so a failure needs a look at the node logs before it
 is blamed on CronosDB.
 
-A real power cut is still a separate gate. LazyFS models a volatile page
-cache, not a disk that reorders or loses its own writes, so a run on the
-production disks with their power pulled remains on the
+## Power cuts of ext4 and XFS
+
+LazyFS drops data that was not synced, but keeps files that were created,
+renamed or removed without a sync of their directory. A machine that loses
+power can lose those as well. With `CRONOS_POWERLOSS_FS`, `TestPowerLoss` keeps
+each node's data on an ext4 or XFS filesystem of its own, on a loop device, and
+cuts it with the shutdown ioctl that xfstests uses for power failures: the node
+is stopped, from then on nothing reaches the device any more, neither data nor
+the journal, and the next mount recovers from the journal. It needs root, and
+`mkfs.ext4` or `mkfs.xfs`:
+
+```bash
+sudo -E env CRONOS_POWERLOSS_FS=xfs \
+  go test -tags acceptance -run '^TestPowerLoss$' -count=1 -v -timeout 40m ./tests/acceptance/
+```
+
+`CRONOS_POWERLOSS_ROUNDS` (6) and `CRONOS_POWERLOSS_ALL_ROUNDS` (3) are the
+cuts of one node and of all three at once. The nightly workflow runs it on
+both filesystems, with `every_event` and with `batch`.
+
+**Results (2026-12-30, Linux 6.18, three nodes on one machine):** with
+`every_event` (six cuts of one node, one of all) and `batch` (two and six)
+nothing acknowledged was lost on either filesystem, and the replicas' logs were
+equal. With `periodic`, which acknowledges before it syncs, 99 events were lost
+on ext4 and 109 on XFS: the test finds what it is meant to find.
+
+A real power cut is still a separate gate. Neither kind has a disk that
+reorders its writes or loses those it has confirmed, so a run on the production
+disks with their power pulled remains on the
 [release requirements](PRODUCTION_RELEASE.md).
 
 ## Network faults between hosts

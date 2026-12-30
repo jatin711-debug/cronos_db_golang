@@ -3,7 +3,8 @@ name: nightly-acceptance
 # Every night, on the default branch: the acceptance tests several times over.
 # A fault that shows once in a few runs is not found by the one run a change
 # gets, and the faults these tests make are of that kind. With them run a
-# rolling upgrade from the last release and back, and power cuts on LazyFS.
+# rolling upgrade from the last release and back, and power cuts on LazyFS,
+# ext4 and XFS.
 # It also runs on request, for any branch:
 #   gh workflow run nightly.yml --ref <branch>
 #
@@ -200,6 +201,50 @@ jobs:
         with:
           name: nightly-power-loss-node-logs
           path: build/power-loss-logs
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # Power cuts again, with each node's data on ext4 or XFS: these lose the
+  # creations, renames and lengths of files as well, which LazyFS keeps, and
+  # recover from their journals.
+  power-loss-disk:
+    if: ${{ !inputs.catchup_ab && !inputs.long_soak }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CGO_ENABLED: "0"
+      CRONOS_BINARY: ${{ github.workspace }}/build/power-loss-disk/cronos-api
+      CRONOS_ACCEPTANCE_ARTIFACTS: ${{ github.workspace }}/build/power-loss-disk-logs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build the server and the test
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends xfsprogs
+          mkdir -p "$(dirname "$CRONOS_BINARY")"
+          go build -o "$CRONOS_BINARY" ./cmd/api
+          go test -c -tags acceptance -o build/power-loss-disk/acceptance.test ./tests/acceptance
+      - name: Power cuts of ext4 and XFS, with every_event and batch fsync
+        working-directory: tests/acceptance
+        run: |
+          set -euo pipefail
+          for fs in ext4 xfs; do
+            for mode in every_event batch; do
+              # Mounting a filesystem and shutting it down takes root.
+              sudo -E env CRONOS_POWERLOSS_FS=$fs CRONOS_POWERLOSS_FSYNC=$mode \
+                ../../build/power-loss-disk/acceptance.test -test.run '^TestPowerLoss$' -test.v -test.timeout 25m
+            done
+          done
+      - name: Keep the node logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-power-loss-disk-node-logs
+          path: build/power-loss-disk-logs
           retention-days: 14
           if-no-files-found: ignore
 
