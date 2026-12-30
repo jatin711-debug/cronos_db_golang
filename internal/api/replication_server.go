@@ -418,6 +418,7 @@ func (h *ReplicationServiceHandler) Position(ctx context.Context, req *types.Rep
 
 		ProgressReported:  position.ProgressReported,
 		ProgressFollowers: position.ProgressFollowers,
+		MetadataIndex:     position.MetadataIndex,
 	}, nil
 }
 

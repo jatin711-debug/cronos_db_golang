@@ -211,6 +211,9 @@ type PartitionManager struct {
 	// writable is the cluster's view of whether this node may accept publishes
 	// for a partition; nil means every led partition is writable.
 	writable func(partitionID int32) bool
+	// metadataIndex is how far this node has applied the cluster metadata (see
+	// SetMetadataIndex); nil without a cluster.
+	metadataIndex func() int64
 	// changeFeed receives the accepted events of every partition; nil when
 	// nothing consumes them.
 	changeFeed FeedFunc

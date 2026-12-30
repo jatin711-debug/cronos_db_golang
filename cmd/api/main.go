@@ -408,6 +408,9 @@ func run() int {
 		// Position replies tell the cluster whether this node still takes
 		// publishes for a partition, which a leadership handoff waits on.
 		pm.SetWritableCheck(clusterMgr.IsPartitionWritable)
+		// They also say how far this node has applied the cluster metadata:
+		// it is not given a partition to lead before it would hear of it.
+		pm.SetMetadataIndex(clusterMgr.MetadataIndex)
 		// Lifecycle and term-start records, in appends and in snapshots, are
 		// taken only for partitions the cluster has committed to require the
 		// format. This is set before the node joins: a copy made while it

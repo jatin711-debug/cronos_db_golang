@@ -553,6 +553,29 @@ type ReplicaPosition struct {
 	// replication.Leader.ProgressFollowers).
 	ProgressReported  bool
 	ProgressFollowers []string
+	// MetadataIndex is how far the node has applied the cluster metadata: the
+	// index of the last change, -1 while it knows that it is behind, and 0
+	// from a node that does not report it.
+	MetadataIndex int64
+}
+
+// SetMetadataIndex supplies what position replies say of how far this node has
+// applied the cluster metadata.
+func (pm *PartitionManager) SetMetadataIndex(index func() int64) {
+	pm.mu.Lock()
+	pm.metadataIndex = index
+	pm.mu.Unlock()
+}
+
+// ReplicaMetadataIndex asks the node at addr ("" for this node) how far it has
+// applied the cluster metadata (see ReplicaPosition.MetadataIndex). It is told
+// with the position of a partition, whichever that is.
+func (pm *PartitionManager) ReplicaMetadataIndex(ctx context.Context, addr string, partitionID int32) (int64, error) {
+	if addr == "" {
+		return pm.LocalReplicaPosition(partitionID).MetadataIndex, nil
+	}
+	position, err := pm.RemoteReplicaPosition(ctx, addr, partitionID)
+	return position.MetadataIndex, err
 }
 
 // SetWritableCheck supplies the cluster's view of whether this node may accept
@@ -574,8 +597,12 @@ func (pm *PartitionManager) SetWritableCheck(writable func(partitionID int32) bo
 func (pm *PartitionManager) LocalReplicaPosition(partitionID int32) ReplicaPosition {
 	pm.rLockSettled(partitionID)
 	partition, exists := pm.partitions[partitionID]
-	writable := pm.writable
+	writable, metadataIndex := pm.writable, pm.metadataIndex
 	pm.mu.RUnlock()
+	metadata := int64(0)
+	if metadataIndex != nil {
+		metadata = metadataIndex()
+	}
 	if !exists && pm.partitionOnDisk(partitionID) {
 		// After a restart a node holds its partitions on disk until something
 		// uses them. Answering "nothing here" for those would let an election
@@ -589,7 +616,7 @@ func (pm *PartitionManager) LocalReplicaPosition(partitionID int32) ReplicaPosit
 		}
 	}
 	if !exists || partition.Wal == nil {
-		return ReplicaPosition{LastOffset: -1}
+		return ReplicaPosition{LastOffset: -1, MetadataIndex: metadata}
 	}
 	// Order matters: writability first, then publishes in flight.
 	accepting := partition.IsLeader()
@@ -604,6 +631,7 @@ func (pm *PartitionManager) LocalReplicaPosition(partitionID int32) ReplicaPosit
 		Epoch:           partition.Epoch(),
 		AcceptingWrites: accepting,
 		LogStart:        partition.Wal.GetFirstOffset(),
+		MetadataIndex:   metadata,
 	}
 	if leader := partition.replQuorum.Load(); leader != nil && partition.IsLeader() {
 		position.ProgressFollowers, position.ProgressReported = leader.ProgressFollowers()
@@ -748,6 +776,7 @@ func (pm *PartitionManager) remoteReplicaPosition(ctx context.Context, addr stri
 
 		ProgressReported:  resp.GetProgressReported(),
 		ProgressFollowers: resp.GetProgressFollowers(),
+		MetadataIndex:     resp.GetMetadataIndex(),
 	}, nil
 }
 

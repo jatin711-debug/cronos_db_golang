@@ -27,6 +27,9 @@ func (m *Manager) syncClusterState() {
 	alive := m.aliveNodes()
 	committedAll := store.Partitions()
 	settled := m.membershipSettled()
+	// What a node has to have heard to be given a partition: what is committed
+	// now, not the handoffs that this pass starts.
+	metadataIndex := m.MetadataIndex()
 	unanswered := make(map[string]bool)
 	for partitionID, ring := range rt.DesiredAssignments() {
 		if ring.LeaderID == "" {
@@ -89,7 +92,7 @@ func (m *Manager) syncClusterState() {
 				updated.LeaderID = ringLeader
 				updated.Replicas, updated.ISR = ring.Replicas, ring.ISR
 				placementChanged = true
-			} else if m.handoffMayStart(partitionID, existing.LeaderID, ringLeader, alive) {
+			} else if m.handoffMayStart(partitionID, existing.LeaderID, ringLeader, alive, metadataIndex) {
 				updated.State = PartitionStateRebalancing
 				updated.TransferTo = ringLeader
 				updated.TransferStartedMs = time.Now().UnixMilli()
@@ -226,7 +229,7 @@ func (m *Manager) releaseRetired(store assignmentStore, alive map[string]string)
 // waits until the target is nearly caught up. Without replication the target
 // can only copy the partition after the leader has stopped, so it starts
 // straight away.
-func (m *Manager) handoffMayStart(partitionID int32, leader, target string, alive map[string]string) bool {
+func (m *Manager) handoffMayStart(partitionID int32, leader, target string, alive map[string]string, metadataIndex int64) bool {
 	m.mu.Lock()
 	retryAt := m.transferRetryAt[partitionID]
 	m.mu.Unlock()
@@ -240,13 +243,14 @@ func (m *Manager) handoffMayStart(partitionID int32, leader, target string, aliv
 		return false // one of them is not reachable yet
 	}
 	if m.config.ReplicationFactor <= 1 {
-		return true
+		return m.targetHearsMetadata(partitionID, target, alive, metadataIndex)
 	}
 	// The target also has to know what the consumer groups have finished
 	// (see targetHoldsProgress). Asked here, before the leader stops taking
 	// publishes, the copy does not lengthen the handoff.
 	return leaderPos.LastOffset-targetPos.LastOffset <= transferStartLag &&
-		m.targetHoldsProgress(partitionID, leader, target, alive)
+		m.targetHoldsProgress(partitionID, leader, target, alive) &&
+		m.targetHearsMetadata(partitionID, target, alive, metadataIndex)
 }
 
 // advanceTransfers completes or abandons the handoffs in progress. A handoff

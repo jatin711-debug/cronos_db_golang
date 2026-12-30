@@ -420,6 +420,12 @@ message ReplicationPositionResponse {
   // replica that is not listed would, if it came to lead, deliver again what
   // it has not been told the groups finished.
   repeated string progress_followers = 8;
+
+  // Index of the last change of the cluster metadata this node has applied,
+  // and -1 while it knows that it has not caught up since it started. A node
+  // given a partition to lead does so once it has applied that change. Nodes
+  // up to v1.0.0-rc.2 do not report it (0).
+  int64 metadata_index = 9;
 }
 
 // ReplicationLeaderReportRequest asks a node about the partitions it leads.

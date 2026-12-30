@@ -56,6 +56,12 @@ type Manager struct {
 	// All are guarded by mu.
 	transferRetryAt map[int32]time.Time
 	snapshotAt      map[int32]time.Time
+	// metadataMarks is, for a node that a handoff waits for because it was
+	// behind with the cluster metadata, what it has to have applied (see
+	// targetHearsMetadata). metadataWaitLogged is when that was last logged.
+	// Guarded by leadershipMu.
+	metadataMarks      map[string]int64
+	metadataWaitLogged map[string]time.Time
 	// progressWaitLogged is when a handoff of the partition last said that it
 	// waits for its target to hold the consumer progress. Guarded by mu.
 	progressWaitLogged map[int32]time.Time
@@ -527,6 +533,8 @@ func (m *Manager) leaderTasks() {
 // on; RaftNode implements it.
 type metadataProgress interface {
 	MetadataCurrent() bool
+	// MetadataIndex is the index of the last change this node has applied.
+	MetadataIndex() uint64
 }
 
 // metadataCurrent reports whether this node's copy of the committed
@@ -538,6 +546,23 @@ func (m *Manager) metadataCurrent() bool {
 	metadata := m.metadata
 	m.mu.RUnlock()
 	return metadata == nil || metadata.MetadataCurrent()
+}
+
+// MetadataIndex is how far this node has applied the committed cluster
+// metadata, as it tells the other nodes: the index of the last change, -1 while
+// it has not caught up since it started, and 0 without any.
+func (m *Manager) MetadataIndex() int64 {
+	m.mu.RLock()
+	metadata := m.metadata
+	m.mu.RUnlock()
+	switch {
+	case metadata == nil:
+		return 0
+	case !metadata.MetadataCurrent():
+		return -1
+	default:
+		return int64(metadata.MetadataIndex())
+	}
 }
 
 // performLeaderTasks performs leader-only tasks

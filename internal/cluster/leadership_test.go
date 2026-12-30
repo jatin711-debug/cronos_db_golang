@@ -73,6 +73,9 @@ type fakePositions struct {
 	// progress holds, for a leader that reports it, the followers that hold
 	// its consumer progress (see LeaderProgressFollowers).
 	progress map[string][]string
+	// metadata holds how far each node has applied the cluster metadata, for
+	// those that report it (see ReplicaMetadataIndex).
+	metadata map[string]int64
 }
 
 func (f *fakePositions) set(node string, position ReplicaPosition) {
