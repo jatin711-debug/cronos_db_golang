@@ -62,9 +62,10 @@ type Manager struct {
 	// Guarded by leadershipMu.
 	metadataMarks      map[string]int64
 	metadataWaitLogged map[string]time.Time
-	// idsWaits holds the handoffs that wait for their target to record the
-	// message IDs in its log (see targetKnowsIDs). Guarded by leadershipMu.
-	idsWaits map[int32]idsWait
+	// idsWaits holds the replicas that a handoff or the release of former replicas
+	// waits for, until they have recorded the message IDs (see knowsIDs). Guarded
+	// by leadershipMu.
+	idsWaits map[replicaKey]idsWait
 	// progressWaitLogged is when a handoff of the partition last said that it
 	// waits for its target to hold the consumer progress. Guarded by mu.
 	progressWaitLogged map[int32]time.Time

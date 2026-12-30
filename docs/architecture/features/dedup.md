@@ -88,11 +88,14 @@ Deduplication prevents duplicate message processing while keeping publish latenc
   lost its disk or was down for long gets a log that begins after them. It notes
   the range of offsets in `recovery.json` and asks the other replicas, the leader
   first, for the unexpired IDs of that range (`ReplicationService.MessageIDs`).
-  A replica that lacks some itself says so, and then the next one is asked. A
+  A replica that lacks some itself says so, and then the next one is asked. Where
+  placement has moved a partition to other nodes, the former replicas are asked
+  too, and are kept until the new ones have the IDs (`Manager.releaseRetired`). A
   planned handoff waits until the target has asked every node it can reach
   (`message_ids_missing`). A replica that is elected earlier goes on asking as
   leader, and until it has the IDs it can accept such an event again.
-  `cronos_dedup_missing_offsets` is above 0 meanwhile. On a full disk retention
+  `cronos_dedup_missing_offsets` is above 0 meanwhile, also while no replica that
+  runs has them all and another is down. On a full disk retention
   does not wait for the IDs, which cannot be written then: it is what makes room,
   and after a crash the node asks the others for them. Up to v1.0.0-rc.2 replicas
   never asked, and a cluster whose nodes had been replaced one after the other

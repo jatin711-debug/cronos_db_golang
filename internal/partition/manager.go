@@ -109,16 +109,21 @@ type Partition struct {
 	dedupErr  atomic.Pointer[error]
 	// dedupProgress is how far into the log the dedup store has the message IDs.
 	// dedupNext is the offset after that, -1 while it is not known.
-	// dedupSettled is dedupProgress.settledNext.
+	// dedupSettled is dedupProgress.settledNext, and dedupDurable what that was
+	// when it was last made durable.
 	dedupProgress dedupProgress
 	dedupNext     atomic.Int64
 	dedupSettled  atomic.Int64
+	dedupDurable  atomic.Int64
 	// idsMissing is 0 while this replica waits for no IDs of removed entries, and
 	// otherwise 1 more than the number of parts it has been sent of them.
 	idsMissing atomic.Int64
 	// committedNext is one past the last entry of the log that a leader said is
 	// committed, 0 while none has. See NoteCommitted.
 	committedNext atomic.Int64
+	// agreedNext is one past the last entry of the log that the leader of
+	// agreedEpoch has shown to be in its own too. Guarded by ReplicateMu.
+	agreedEpoch, agreedNext int64
 	// recovering says that recoverAgain is at work on this partition.
 	recovering atomic.Bool
 	// promotions paces the attempts to make this replica the leader.

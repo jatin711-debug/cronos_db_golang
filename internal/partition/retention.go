@@ -281,30 +281,15 @@ func (p *Partition) idsDurable() (int64, error) {
 	if len(segments) == 0 {
 		return 0, nil
 	}
-	saved := func() int64 {
-		p.dedupProgress.saveMu.Lock()
-		defer p.dedupProgress.saveMu.Unlock()
-		return p.dedupProgress.saved.SettledNext
-	}
-	if next := saved(); next >= segments[len(segments)-1].GetFirstOffset() {
+	if next := p.idsDurableTo(); next >= segments[len(segments)-1].GetFirstOffset() {
 		return next, nil
 	}
 	// The first call takes note of an entry, the second finds that the publishes
 	// before have ended, unless there are some all the time.
-	if err := errors.Join(p.recordedWhileLeading(), p.recordedWhileLeading()); err != nil {
+	if err := errors.Join(p.recordedWhileLeading(), p.recordedWhileLeading(), p.saveSettledIDs()); err != nil {
 		return 0, err
 	}
-	if err := p.saveDedupPoint(); err != nil {
-		if failure := p.Wal.Failure(); failure != nil {
-			return 0, failure
-		}
-		// Most likely the disk is full, and then this is what makes room. The
-		// IDs are in memory. After a crash this node asks the other replicas for
-		// them, if there are any.
-		log.Printf("[Partition %d] Finished events are removed before their message IDs are on disk: %v", p.ID, err)
-		return p.dedupSettled.Load(), nil
-	}
-	return saved(), nil
+	return p.idsDurableTo(), nil
 }
 
 // lockForPruning keeps publishes, mutations, deliveries and requests of another
@@ -398,12 +383,25 @@ func (p *Partition) deadLettersSafeToPrune() bool {
 // starts. The caller holds ReplicateMu and has accepted the sender as leader.
 //
 // Entries below start are removed, whole segments at a time, once their message
-// IDs are recorded: until then this replica is the one it can read them from (see
+// IDs are on disk: until then this replica is the one it can read them from (see
 // dropReleased). If this log ends before start, it is emptied and restarted
 // there: the entries in between cannot be had any more, and were finished before
-// the leader removed them. Either way they count as complete for every consumer group from here on,
-// which is what keeps this replica from looking for them if it leads next.
-func (p *Partition) FollowLogStart(start int64) (followErr error) {
+// the leader removed them. Either way they count as complete for every consumer
+// group from here on, which is what keeps this replica from looking for them if
+// it leads next.
+func (p *Partition) FollowLogStart(start int64) error { return p.followLogStart(start, false) }
+
+// RestartLogAt empties this replica's log, which ends before start, and restarts
+// it there, where the leader's starts. The caller holds ReplicateMu and has
+// accepted the sender as leader.
+func (p *Partition) RestartLogAt(start int64) error {
+	if next := p.Wal.GetNextOffset(); next > start {
+		return fmt.Errorf("the log ends at offset %d and cannot restart at %d", next-1, start)
+	}
+	return p.followLogStart(start, true)
+}
+
+func (p *Partition) followLogStart(start int64, restart bool) (followErr error) {
 	if p.eventIndex() != nil {
 		p.lifecycleMu.Lock()
 		defer p.lifecycleMu.Unlock()
@@ -413,16 +411,17 @@ func (p *Partition) FollowLogStart(start int64) (followErr error) {
 			}
 		}()
 	}
-	if start <= 0 || start <= p.logStartFollowed.Load() || p.Wal == nil {
+	if start <= 0 || (start <= p.logStartFollowed.Load() && !restart) || p.Wal == nil {
 		return nil
 	}
 	if p.IsLeader() {
 		return nil // a leader answers to nobody about its own log
 	}
 	next := p.Wal.GetNextOffset()
-	waits := next >= start && p.DedupStore != nil && p.dedupSettled.Load() < start
+	restart = restart || next < start
+	waits := !restart && p.DedupStore != nil && p.idsDurableTo() < start
 	switch {
-	case next < start:
+	case restart:
 		log.Printf("[Partition %d] This replica's log ends at offset %d and the leader's starts at %d; restarting it there", p.ID, next-1, start)
 		if err := p.replaceLog(func() error { return p.Wal.ResetTo(start) }); err != nil {
 			return err
@@ -463,8 +462,16 @@ func (p *Partition) FollowLogStart(start int64) (followErr error) {
 // the message IDs, once these are recorded.
 func (p *Partition) dropReleased() error {
 	start := p.logStartSeen.Load()
-	if start <= p.logStartFollowed.Load() || p.dedupSettled.Load() < start || !p.ReplicateMu.TryLock() {
-		return nil // nothing to do, not yet, or an append or a copy is at work: the next pass will
+	if start <= p.logStartFollowed.Load() || p.dedupSettled.Load() < start {
+		return nil // nothing to do, or not yet
+	}
+	if p.idsDurableTo() < start {
+		if err := p.saveSettledIDs(); err != nil {
+			return err
+		}
+	}
+	if !p.ReplicateMu.TryLock() {
+		return nil // an append or a copy is at work: the next pass will
 	}
 	defer p.ReplicateMu.Unlock()
 	return p.FollowLogStart(start)

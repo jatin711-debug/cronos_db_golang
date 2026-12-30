@@ -219,12 +219,13 @@ func rollbackPublish(p *partition.Partition, events []*types.Event, claimed bool
 	if !claimed {
 		return
 	}
-	ids := make([]string, len(events))
-	for i, event := range events {
-		ids[i] = dedup.EventKey(event)
-	}
-	if err := p.DedupStore.RollbackBatch(ids); err != nil {
-		slog.Warn("rolling back publish claims failed", "partition", p.ID, "count", len(ids), "error", err)
+	for _, event := range events {
+		// Only a claim: another replica may have sent the ID meanwhile, as that of
+		// an event that was accepted long ago (see partition.recordSentIDs).
+		if _, err := p.DedupStore.ReleaseIf(dedup.EventKey(event), dedup.ClaimedOffset); err != nil {
+			slog.Warn("rolling back publish claims failed", "partition", p.ID, "message_id", event.GetMessageId(), "count", len(events), "error", err)
+			return
+		}
 	}
 }
 

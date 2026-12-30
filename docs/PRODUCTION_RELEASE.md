@@ -596,7 +596,9 @@ Before you replace the next one, wait until the new node has the message IDs of
 the events that are not in the logs any more:
 `cronos_dedup_missing_offsets` is 0 for all its partitions. It asks the other
 nodes for them, and until then it can accept such an event a second time if it is
-made leader and the event is published again. A planned handoff waits for it.
+made leader and the event is published again. A planned handoff waits for it. If
+the value stays above 0 for minutes, another replica of the partition is down:
+start it or remove it from the cluster.
 
 Take the node out of the cluster before you give it an empty disk: stop it,
 run `cronos-admin cluster remove-node <node-id>` as below, and start it with

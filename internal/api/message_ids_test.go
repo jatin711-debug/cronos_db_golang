@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/jatin711-debug/cronos_db_golang/internal/dedup"
 	"github.com/jatin711-debug/cronos_db_golang/internal/partition"
@@ -19,13 +21,14 @@ import (
 type idReplicas struct {
 	t       *testing.T
 	minISR  int
+	segment int64 // 0 for one that a big order fills
 	byName  map[string]*replicaLog
 	address map[string]string
 }
 
 func (r *idReplicas) open(nodeID, dir string) *replicaLog {
 	r.t.Helper()
-	cfg := &types.Config{DataDir: dir, ClusterEnabled: true, PartitionCount: 1, ReplicationFactor: 3, MinInSyncReplicas: r.minISR, TickMS: 10, WheelSize: 100, SegmentSizeBytes: 1024, IndexInterval: 1, FsyncMode: "batch", FlushIntervalMS: 50, DedupTTLHours: 24, BloomCapacity: 1000}
+	cfg := &types.Config{DataDir: dir, ClusterEnabled: true, PartitionCount: 1, ReplicationFactor: 3, MinInSyncReplicas: r.minISR, TickMS: 10, WheelSize: 100, SegmentSizeBytes: max(r.segment, 1024), IndexInterval: 1, FsyncMode: "batch", FlushIntervalMS: 50, DedupTTLHours: 24, BloomCapacity: 1000}
 	pm := partition.NewPartitionManager(nodeID, cfg)
 	pm.SetTermStartRequirement(func(int32) bool { return true })
 	r.t.Cleanup(func() { pm.Close() })
@@ -209,6 +212,111 @@ func TestMessageIDs_ALeaderThatLacksSomeAsksTheOthers(t *testing.T) {
 	if ids, _, complete, err := c.pm.RecordedIDs(0, "", 0, 5); err != nil || !complete || len(ids) != 4 {
 		t.Fatalf("the leader lists %d IDs, complete: %v (%v), want 4", len(ids), complete, err)
 	}
+}
+
+// c leads, is cut off, and appends events that nobody accepts. a takes its place
+// and uses the same offsets for others, which it finishes and removes. When c is
+// back, nothing in a's log contradicts what c holds below the start of that. An
+// ID of an entry there must not count as that of a published event: its producer
+// would be told that the event is stored, and no log has it.
+func TestMessageIDs_ATailThatNobodyAcceptedBelowTheLeadersLog(t *testing.T) {
+	// The log of the one that comes back can be one segment, which is removed as a
+	// whole or not at all.
+	for _, segment := range []int64{1024, 1 << 20} {
+		t.Run(fmt.Sprintf("segments of %d", segment), func(t *testing.T) {
+			r := &idReplicas{t: t, minISR: 2}
+			a, b := r.open("a", t.TempDir()), r.open("b", t.TempDir())
+			r.segment = segment
+			c := r.open("c", t.TempDir())
+			h := r.lead(c, 1, "a", "b")
+			r.publish(h, bigOrders("old", 3), a, b) // offsets 1-3
+			if err := c.pm.RetainFollowers(0, nil); err != nil {
+				t.Fatal(err)
+			}
+			lost := append(bigOrders("lost", 8), bigOrders("retried", 2)...) // 4-13
+			for _, event := range lost {
+				resp, err := h.PublishBatch(context.Background(), &types.PublishBatchRequest{Events: []*types.Event{event}})
+				if err != nil || resp.GetPublishedCount() != 0 {
+					t.Fatalf("published without followers: %+v, %v", resp, err)
+				}
+			}
+
+			h = r.lead(a, 2, "b")
+			r.publish(h, append(bigOrders("retried", 2), bigOrders("new", 7)...), b) // 4 is the start of the term, 5-13
+			r.finishAndRemove(a, 11)
+			b.waitOffsets("the follower's log", "[12 13]")
+			r.knows(c, true, "a", "b")
+			r.follow(a, "c")
+			c.waitOffsets("the log of the former leader", "[12 13]")
+			c.waitForIDs("the former leader has the IDs", "retried-0", "retried-1", "new-0", "new-4")
+
+			a.pm.DemoteFromLeader(0)
+			h = r.lead(c, 3, "b")
+			r.wantRefused(h, append(bigOrders("retried", 2), bigOrders("new", 7)...))
+			r.publish(h, bigOrders("lost", 8), b)
+		})
+	}
+}
+
+// A follower that has its leader's log to the end keeps what the leader removes
+// until it has recorded the IDs, also when the leader has nothing left to compare
+// its log with.
+func TestMessageIDs_AFollowerKeepsItsLogWhenTheLeadersIsEmpty(t *testing.T) {
+	for _, minISR := range []int{1, 2} {
+		t.Run(fmt.Sprintf("min-insync-replicas=%d", minISR), func(t *testing.T) {
+			r := &idReplicas{t: t, minISR: minISR}
+			a, b := r.open("a", t.TempDir()), r.open("b", t.TempDir())
+			h := r.lead(a, 1, "b")
+			r.publish(h, bigOrders("order", 6), b)
+			r.finishAndRemove(a, 6)
+			b.waitOffsets("the follower's log", "[]")
+			b.waitForIDs("the follower has the IDs", "order-0", "order-5")
+			a.pm.DemoteFromLeader(0)
+			r.wantRefused(r.lead(b, 2, "a"), bigOrders("order", 6))
+		})
+	}
+}
+
+// The followers have dropped what the leader has removed. Then every node loses
+// power, and the leader's disk is lost as well.
+func TestMessageIDs_AreOnDiskBeforeAFollowerDropsTheEvents(t *testing.T) {
+	r := &idReplicas{t: t, minISR: 2}
+	dirs := map[string]string{"b": t.TempDir(), "c": t.TempDir()}
+	a, b, c := r.open("a", t.TempDir()), r.open("b", dirs["b"]), r.open("c", dirs["c"])
+	h := r.lead(a, 1, "b", "c")
+	r.publish(h, bigOrders("order", 6), b, c)
+	r.finishAndRemove(a, 4)
+	b.waitOffsets("the follower's log", "[5 6]")
+	c.waitOffsets("the other follower's log", "[5 6]")
+	// What the disks hold at this moment, without what is in memory.
+	for id, dir := range dirs {
+		dirs[id] = t.TempDir()
+		if err := os.CopyFS(dirs[id], os.DirFS(dir)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b = r.open("b-again", dirs["b"])
+	r.open("c-again", dirs["c"])
+	r.wantRefused(r.lead(b, 2, "c-again"), bigOrders("order", 6))
+}
+
+// A publish that does not reach the log gives up its claim of the ID. If the ID
+// has been received from another replica meanwhile, that one stays.
+func TestMessageIDs_AFailedPublishKeepsAReceivedID(t *testing.T) {
+	r := &idReplicas{t: t, minISR: 1}
+	a := r.open("a", t.TempDir())
+	events := orders("k", 2)
+	for _, event := range events {
+		if taken, err := a.p.DedupStore.IsDuplicate(dedup.EventKey(event), dedup.ClaimedOffset); err != nil || taken {
+			t.Fatalf("claim: %v, %v", taken, err)
+		}
+	}
+	if err := a.p.DedupStore.PutRecorded([]dedup.RecordedID{{Key: dedup.EventKey(events[0]), Offset: 3, CreatedTS: 1, ExpiresTS: time.Now().Add(time.Hour).UnixMilli()}}); err != nil {
+		t.Fatal(err)
+	}
+	rollbackPublish(a.p, events, true, nil)
+	a.wantRecorded("k-0", dedup.Accepted, true)
+	a.wantRecorded("k-1", 0, false)
 }
 
 // Where no other node holds the partition, there is nobody to wait for.

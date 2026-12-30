@@ -340,7 +340,7 @@ when a partition is idle, names the offset the leader's log starts at
 (`Partition.FollowLogStart`):
 
 - It removes the segments of its own log that lie wholly below that offset, once
-  it has recorded the message IDs of their entries ([dedup.md](dedup.md)), which
+  it has the message IDs of their entries on disk ([dedup.md](dedup.md)), which
   takes a few seconds. Its segments need not end where the leader's do, so its log
   may start a little earlier than the leader's.
 - If its log **ends** before that offset, it empties its log and restarts it
@@ -351,6 +351,11 @@ when a partition is idle, names the offset the leader's log starts at
   It asks the other replicas for the message IDs of those entries.
   It must durably receive the leader's dead-letter journal before skipping
   that prefix; an older follower that cannot acknowledge it is refused.
+- The same if it cannot be told whether what it holds below that offset is the
+  leader's. The leader no longer knows in which term the entry before its first
+  one was written, and a former leader can hold appends there that nobody
+  accepted (`dropUnknownPrefix`). What this leader has shown to be equal, or is
+  known to be committed, is kept until its IDs are recorded.
 - Either way the entries below that offset count as complete for every
   consumer group on that replica, so that it does not look for them if it
   leads next.

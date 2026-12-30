@@ -59,6 +59,10 @@ image stay on v0.16.0.
 - A dead leader was noticed up to three heartbeats late, and replaced up to two
   seconds after that.
 - `cronos-admin consumer list` and `consumer lag` showed partition 0 only.
+- A leader that had been cut off, and came back after its successor had removed
+  the events at the same offsets, could keep its own unaccepted events in its log.
+  If it became leader again, such an event was reported as a duplicate when its
+  producer sent it again, although it had not been stored.
 - On a full disk a node that was stopped, or made leader of a partition, waited
   until there was room, and logged thousands of errors a second meanwhile.
 - The status of a partition's log named -1 as its last offset right after a new

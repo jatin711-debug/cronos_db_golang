@@ -148,6 +148,7 @@ func (p *Partition) loadDedupState() error {
 	d.loaded = true
 	if durable != nil {
 		d.base = max(d.base, durable.SettledNext)
+		p.dedupDurable.Store(durable.SettledNext)
 		if durable.MissingNext > durable.MissingFrom {
 			p.addMissing(durable.MissingFrom, durable.MissingNext-1)
 		}
@@ -187,6 +188,7 @@ func (p *Partition) replaceLog(install func() error) error {
 		return err
 	}
 	err := install()
+	p.agreedNext = 0
 	d.mark = nil
 	if holds, holdsErr := p.logHolds(d.reached); holdsErr != nil || !holds {
 		// The IDs are read again, as those of committed entries. The settled
@@ -239,6 +241,22 @@ func (p *Partition) NoteCommitted(committedEnd, through int64) {
 			return
 		}
 	}
+}
+
+// NoteAgreed is NoteCommitted for a request of the present leader, which has shown
+// that the two logs are the same through through. The caller holds ReplicateMu.
+func (p *Partition) NoteAgreed(committedEnd, through int64) {
+	if epoch := p.Epoch(); p.agreedEpoch != epoch || p.agreedNext <= through {
+		p.agreedEpoch, p.agreedNext = epoch, through+1
+	}
+	p.NoteCommitted(committedEnd, through)
+}
+
+// AgreesThrough reports whether this replica's log is known to be the present
+// leader's through offset: this leader has shown it, or the entries are committed
+// and so in the log of every leader. The caller holds ReplicateMu.
+func (p *Partition) AgreesThrough(offset int64) bool {
+	return p.committedNext.Load() > offset || (p.agreedEpoch == p.Epoch() && p.agreedNext > offset)
 }
 
 // oldestDedupTS returns the creation time before which a message ID has
@@ -311,6 +329,7 @@ func (p *Partition) dedupLogCut(offset int64) {
 			break
 		}
 	}
+	p.agreedNext = min(p.agreedNext, offset)
 	p.dedupProgress.mark = nil
 	settled := min(p.dedupProgress.settledNext(), offset)
 	if appended := p.dedupProgress.appended; appended != nil {
@@ -357,7 +376,32 @@ func (p *Partition) saveDedupPoint() error {
 		return fmt.Errorf("save dedup recovery point: %w", err)
 	}
 	p.dedupProgress.saved = point
+	p.dedupDurable.Store(point.SettledNext)
 	return nil
+}
+
+// saveSettledIDs makes the settled IDs durable, before entries that have them go.
+// From an entry that is gone nobody can read its ID again.
+func (p *Partition) saveSettledIDs() error {
+	err := p.saveDedupPoint()
+	if err == nil {
+		return nil
+	}
+	if failure := p.Wal.Failure(); failure != nil {
+		return failure
+	}
+	// Most likely the disk is full, and then the removal is what makes room. The
+	// IDs are in memory. After a crash this node asks the other replicas for them,
+	// if there are any.
+	log.Printf("[Partition %d] Finished events are removed before their message IDs are on disk: %v", p.ID, err)
+	p.dedupDurable.Store(p.dedupSettled.Load())
+	return nil
+}
+
+// idsDurableTo returns the offset before which the message IDs are on disk as
+// those of accepted publishes.
+func (p *Partition) idsDurableTo() int64 {
+	return min(p.dedupDurable.Load(), p.dedupSettled.Load())
 }
 
 // maintainDedup starts what goes on in the background for the dedup store of a

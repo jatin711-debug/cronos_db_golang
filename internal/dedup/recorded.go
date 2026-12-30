@@ -40,8 +40,9 @@ func (m *Manager) Recorded(after string, from, next int64) (ids []RecordedID, la
 }
 
 // PutRecorded stores IDs that another replica has listed, with their times. One
-// that this store holds already as accepted, or for a later event, stays as it
-// is.
+// that this store holds as accepted already stays as it is. One that it holds
+// otherwise is replaced, also for a later offset: that can be the attempt of a
+// leader whose log was cut, and the ID is taken either way.
 func (m *Manager) PutRecorded(ids []RecordedID) error {
 	store, ok := m.store.(recordedStore)
 	if !ok {
@@ -49,11 +50,11 @@ func (m *Manager) PutRecorded(ids []RecordedID) error {
 	}
 	wanted := make([]RecordedID, 0, len(ids))
 	for _, id := range ids {
-		outcome, offset, found, err := m.Outcome(id.Key)
+		outcome, _, found, err := m.Outcome(id.Key)
 		if err != nil {
 			return err
 		}
-		if !found || (outcome != Accepted && offset <= id.Offset) {
+		if !found || outcome != Accepted {
 			wanted = append(wanted, id)
 		}
 	}

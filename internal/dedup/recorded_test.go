@@ -82,13 +82,9 @@ func TestRecordedIDsAreTakenOver(t *testing.T) {
 			if listed != n-201 || pages < 3 {
 				t.Fatalf("%d IDs in %d pages, want %d in 3 at least", listed, pages, n-201)
 			}
-			for i, want := range map[int]int64{99: -1, 100: 100, 200: -1, n: -1, 300: n + 5, 301: 7, 302: 302, 303: n + 6, n - 101: n - 101, n - 100: -1} {
+			for i, want := range map[int]int64{99: -1, 100: 100, 200: -1, n: -1, 300: n + 5, 301: 7, 302: 302, 303: 303, n - 101: n - 101, n - 100: -1} {
 				outcome, offset, found, err := to.Outcome(keys[i])
-				wantOutcome := Accepted
-				if i == 303 {
-					wantOutcome = Appended
-				}
-				if err != nil || found != (want >= 0) || (found && (offset != want || outcome != wantOutcome)) {
+				if err != nil || found != (want >= 0) || (found && (offset != want || outcome != Accepted)) {
 					t.Errorf("ID %d: outcome %v at offset %d, found %v (%v), want offset %d", i, outcome, offset, found, err, want)
 				}
 			}
