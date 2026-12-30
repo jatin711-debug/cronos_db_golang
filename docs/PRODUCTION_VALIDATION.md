@@ -141,7 +141,25 @@ it. The C library kept what
 Pebble's block cache had freed. With a scan every 20 seconds it rose to 84 MiB
 within seven minutes, and with the fix it goes back to between 6 and 30 MiB. The
 soak now judges the second half of a run, when caches are filled, and has a limit
-for memory outside the Go runtime. A run of five hours with the fix is to follow.
+for memory outside the Go runtime.
+
+**The same five hours with the fix.** All three passed (run 52780677233 on
+`a9bd293`, before the changes to publishes and takeovers described above).
+5,781,214 events were accepted; each was delivered to both groups or dead-lettered
+as intended, and exported, and none came early. After a killed leader the
+partitions took publishes again within 5.1 and 8.0 s, after the loss of the whole
+cluster within 11.9 s.
+
+| Built with cgo, memory outside the Go runtime | Without the fix | With it |
+|---|---|---|
+| node2, median of the last half hour | 64 MiB | 15 MiB |
+| node3, median of the last half hour | 60 MiB | 2 MiB |
+| Over the last two hours | rising with each scan | node2 between 0 and 19 MiB |
+
+The resident memory of the nodes that led partitions stayed between 285 and 302 MiB
+from the third hour on, with a limit of 384 MiB, and around 265 MiB without cgo.
+Whether anything grows more slowly than these runs can show is for the long run
+below.
 
 **Nodes on hosts of their own.** `scripts/soak/ssh-nodes.sh` runs `TestSoak` with
 its nodes on three machines and can switch these off and on. It was tried for 20

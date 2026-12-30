@@ -135,6 +135,9 @@ documentation), on Linux amd64, in nightly run 52815518586:
 - An upgrade, a refill, restarts, backups and a restore with 5 GiB on each node.
 - A soak of 25 minutes with all its disruptions.
 
+Three soaks of five hours at once, one with all disruptions, passed on an earlier
+commit of this release (`a9bd293`): 5.8 million events, none lost, none early.
+
 The packages for partitions, replication, the cluster and message IDs passed with
 the race detector, and the rolling upgrade from v0.16.0 and the rollback to it
 passed, on the same source.
