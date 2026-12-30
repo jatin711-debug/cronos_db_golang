@@ -154,7 +154,7 @@ payloads held by the scheduler, not the whole process.
 | Flag | Environment variable | Default | What it does and when to change it |
 |---|---|---|---|
 | `--dedup-ttl` | `CRONOS_DEDUP_TTL_HOURS` | `168` | Hours to retain message-ID deduplication records. IDs are unique per topic: the same ID on two topics is two messages. Cover your longest publish retry/backfill window. After expiration, a repeated ID can be accepted again. |
-| `--bloom-capacity` | `CRONOS_BLOOM_CAPACITY` | `100000000` | Expected IDs per partition for the Bloom filter that avoids disk lookups. Larger capacity uses more memory; the durable dedup store remains authoritative. |
+| `--bloom-capacity` | `CRONOS_BLOOM_CAPACITY` | `100000000` | Expected IDs per partition for the Bloom filter that avoids disk lookups. Larger capacity uses more memory, about 1.25 bytes per ID: 125 MB at the default. A node holds a filter for each partition it leads, so in a cluster size it for the partitions a node leads when another one is down. The durable dedup store remains authoritative. |
 | `--follower-reads` | `CRONOS_FOLLOWER_READS` | `false` | Allow followers to serve replay reads. Their view can lag the leader; leave off when replay must use the leader. |
 | `--exactly-once-commits` | `CRONOS_EXACTLY_ONCE_COMMITS` | `false` | Experimental commit-ID storage. Refused in production and unused by the normal Ack path; enabling it does not provide end-to-end exactly-once delivery. |
 

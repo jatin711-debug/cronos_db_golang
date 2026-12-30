@@ -30,7 +30,7 @@ image stay on v0.16.0.
 - **A follower records message IDs as it follows.** Each replica's `dedup`
   directory therefore holds the IDs of the last `--dedup-ttl` hours, not only the
   leader's. In return only a node that leads a partition holds its filter in
-  memory: about 120 MB for each partition at the default `--bloom-capacity`.
+  memory: about 125 MB for each partition at the default `--bloom-capacity`.
 - **A node starts on a full disk** as long as 64 KiB are left for each partition,
   and otherwise says how much is free and what to delete.
 - **`cronos-admin consumer list` and `consumer lag` read every partition,** and
