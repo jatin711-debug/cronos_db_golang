@@ -92,7 +92,9 @@ Deduplication prevents duplicate message processing while keeping publish latenc
   planned handoff waits until the target has asked every node it can reach
   (`message_ids_missing`). A replica that is elected earlier goes on asking as
   leader, and until it has the IDs it can accept such an event again.
-  `cronos_dedup_missing_offsets` is above 0 meanwhile. Up to v1.0.0-rc.2 replicas
+  `cronos_dedup_missing_offsets` is above 0 meanwhile. On a full disk retention
+  does not wait for the IDs, which cannot be written then: it is what makes room,
+  and after a crash the node asks the others for them. Up to v1.0.0-rc.2 replicas
   never asked, and a cluster whose nodes had been replaced one after the other
   accepted every such event again.
 - **Only a leader keeps the filter in memory.** The store of a follower *rests*

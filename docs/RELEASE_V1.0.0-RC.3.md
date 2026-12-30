@@ -59,6 +59,8 @@ image stay on v0.16.0.
 - A dead leader was noticed up to three heartbeats late, and replaced up to two
   seconds after that.
 - `cronos-admin consumer list` and `consumer lag` showed partition 0 only.
+- On a full disk a node that was stopped, or made leader of a partition, waited
+  until there was room, and logged thousands of errors a second meanwhile.
 - The status of a partition's log named -1 as its last offset right after a new
   segment had been started.
 

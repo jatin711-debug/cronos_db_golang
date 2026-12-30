@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -212,4 +214,38 @@ func TestSplitRecordsTheMessageIDsOfTheNewPartition(t *testing.T) {
 		}
 		return true
 	})
+}
+
+// diskFullStore is a dedup store that cannot write to the disk.
+type diskFullStore struct {
+	countingStore
+	point *dedup.RecoveryPoint
+}
+
+func (s diskFullStore) LoadRecoveryPoint() (*dedup.RecoveryPoint, error) { return s.point, nil }
+
+func (s diskFullStore) SaveRecoveryPoint(dedup.RecoveryPoint) error { return syscall.ENOSPC }
+
+// On a full disk the IDs cannot be written, and removing events is what makes
+// room.
+func TestRetentionMakesRoomOnAFullDisk(t *testing.T) {
+	pm := maintenanceManager(t, false)
+	p, err := pm.GetInternalPartition(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := p.DedupStore
+	defer original.Close()
+	swapDedupStore(p, dedup.NewManager(diskFullStore{countingStore: countingStore{dedup.NewMemoryStore(), &atomic.Int64{}}}))
+	knowIDs(t, pm, p)
+	if err := p.ConsumerGroup.CreateGroup("g", "a", []int32{0}); err != nil {
+		t.Fatal(err)
+	}
+	done := appendMaintenanceEvent(t, p, "done", "a", time.Now().Add(-time.Hour), 2048)
+	if err := p.ConsumerGroup.CommitDelivery("g", 0, []*types.Event{done}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := p.PruneWAL(context.Background(), storage.PruneOptions{AllCompleted: true}); err != nil || n != 1 {
+		t.Fatalf("removed %d segments, want 1: %v", n, err)
+	}
 }

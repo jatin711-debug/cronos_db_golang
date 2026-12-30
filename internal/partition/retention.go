@@ -291,8 +291,18 @@ func (p *Partition) idsDurable() (int64, error) {
 	}
 	// The first call takes note of an entry, the second finds that the publishes
 	// before have ended, unless there are some all the time.
-	if err := errors.Join(p.recordedWhileLeading(), p.recordedWhileLeading(), p.saveDedupPoint()); err != nil {
+	if err := errors.Join(p.recordedWhileLeading(), p.recordedWhileLeading()); err != nil {
 		return 0, err
+	}
+	if err := p.saveDedupPoint(); err != nil {
+		if failure := p.Wal.Failure(); failure != nil {
+			return 0, failure
+		}
+		// Most likely the disk is full, and then this is what makes room. The
+		// IDs are in memory. After a crash this node asks the other replicas for
+		// them, if there are any.
+		log.Printf("[Partition %d] Finished events are removed before their message IDs are on disk: %v", p.ID, err)
+		return p.dedupSettled.Load(), nil
 	}
 	return saved(), nil
 }

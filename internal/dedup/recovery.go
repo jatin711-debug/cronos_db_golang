@@ -67,7 +67,7 @@ func (p *PebbleStore) SaveRecoveryPoint(point RecoveryPoint) error {
 	}
 	// With DisableWAL, an atomic frontier file alone is insufficient: every
 	// preceding ID must first be in an sstable referenced by the manifest.
-	if err := p.db.Flush(); err != nil {
+	if err := p.flushTables(); err != nil {
 		return err
 	}
 	data, err := json.Marshal(point)
