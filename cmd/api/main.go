@@ -225,6 +225,23 @@ func run() int {
 		"dedup_memtable_bytes", pebbleMem.MemTableSize(pebblemem.Dedup),
 		"cold_memtable_bytes", pebbleMem.MemTableSize(pebblemem.Cold))
 
+	// Without this a node built with cgo holds more after every scan of its
+	// duplicate stores (see ReleaseFree).
+	releaseCtx, stopReleasing := context.WithCancel(context.Background())
+	defer stopReleasing()
+	utils.GoSafe("release-free-memory", func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-releaseCtx.Done():
+				return
+			case <-ticker.C:
+				sysmem.ReleaseFree()
+			}
+		}
+	})
+
 	pm := partition.NewPartitionManagerWithCache(cfg.NodeID, cfg, pebbleMem)
 
 	// Change data capture and replication to other regions read the change

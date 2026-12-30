@@ -64,6 +64,10 @@ image stay on v0.16.0.
   producer sent it again, although it had not been stored.
 - On a full disk a node that was stopped, or made leader of a partition, waited
   until there was room, and logged thousands of errors a second meanwhile.
+- The image, which is built with cgo, held more memory after every hourly scan of
+  its duplicate stores: 13 MiB an hour at a node with a 48 MiB block cache. The C
+  library kept what the cache had freed. A node now gives it back every minute.
+  The release binaries are built without cgo and did not do this.
 - The status of a partition's log named -1 as its last offset right after a new
   segment had been started.
 
