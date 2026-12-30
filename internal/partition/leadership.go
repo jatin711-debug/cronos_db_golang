@@ -642,7 +642,8 @@ func (pm *PartitionManager) SetWritableCheck(writable func(partitionID int32) bo
 // taking publishes and none is still in flight. Publishes announce themselves
 // before they check writability, so that answer is final until the node is
 // made writable again, and the position returned with it is where the log
-// ends.
+// ends. Only the start record of a later epoch can still follow, which a leader
+// appends when it hears of that, although it takes no publishes.
 func (pm *PartitionManager) LocalReplicaPosition(partitionID int32) ReplicaPosition {
 	pm.rLockSettled(partitionID)
 	partition, exists := pm.partitions[partitionID]

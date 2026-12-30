@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"maps"
 	"testing"
 )
@@ -249,5 +250,50 @@ func TestReconcile_PromotesWithTheFollowers(t *testing.T) {
 	f.manager.reconcileLocalLeadership()
 	if want := map[string]string{"node-2": "node-2"}; !maps.Equal(accessor.followers, want) {
 		t.Fatalf("promoted with followers %v although node-3 is gone, want %v", accessor.followers, want)
+	}
+}
+
+// growsMeanwhile has the leader append an entry, and the followers take it, as soon
+// as the leader has been asked where its log ends.
+type growsMeanwhile struct {
+	*fakePositions
+	leader string
+	after  map[string]ReplicaPosition
+}
+
+func (s *growsMeanwhile) ReplicaLogPosition(ctx context.Context, addr string, partitionID int32) (bool, int64, int64, int64, bool, error) {
+	found, last, term, epoch, accepting, err := s.fakePositions.ReplicaLogPosition(ctx, addr, partitionID)
+	if addr == s.leader && s.after != nil {
+		for node, position := range s.after {
+			s.set(node, position)
+		}
+		s.after = nil
+	}
+	return found, last, term, epoch, accepting, err
+}
+
+// A leader that hands over takes no publishes, and still appends the start record
+// of the epoch that the handoff began. Followers that have taken it since the
+// leader was asked do not hold more than it does, and the handoff goes on.
+func TestHandoff_IsNotEndedByTheStartOfItsTerm(t *testing.T) {
+	f := newLeadershipFixture(t, "node-3", "node-1", 3, 2, "node-1", "node-2", "node-3")
+	nodes := []string{"node-2", "node-1", "node-3"}
+	f.manager.router.UpdatePartitionAssignment(0, "node-2", nodes, nodes) // the ring prefers node-2
+	f.positions.set("node-1", ReplicaPosition{LastTerm: 1, LastOffset: 100, Epoch: 1, AcceptingWrites: true})
+	f.positions.set("node-2", ReplicaPosition{LastTerm: 1, LastOffset: 100, Epoch: 1})
+	f.positions.set("node-3", ReplicaPosition{LastTerm: 1, LastOffset: 100, Epoch: 1})
+	f.manager.syncClusterState()
+	began := f.committed(t)
+	if began.TransferTo != "node-2" {
+		t.Fatalf("no handoff to node-2 is under way: %+v", began)
+	}
+	f.positions.set("node-1", ReplicaPosition{LastTerm: 1, LastOffset: 100, Epoch: 1})
+	started := ReplicaPosition{LastTerm: began.Epoch, LastOffset: 101, Epoch: began.Epoch}
+	f.manager.positions = &growsMeanwhile{fakePositions: f.positions, leader: "node-1",
+		after: map[string]ReplicaPosition{"node-1": started, "node-2": started, "node-3": started}}
+
+	f.manager.replaceLeadersThatDoNotLead()
+	if got := f.committed(t); got.Epoch != began.Epoch || got.LeaderID != "node-1" || got.TransferTo != "node-2" {
+		t.Fatalf("the handoff was ended by an election: leader %q at epoch %d, handing over to %q", got.LeaderID, got.Epoch, got.TransferTo)
 	}
 }

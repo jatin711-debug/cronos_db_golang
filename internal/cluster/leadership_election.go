@@ -420,11 +420,22 @@ func (m *Manager) replaceLeadersThatDoNotLead() {
 		wg.Add(1)
 		go func(partitionID int32, info PartitionInfo, leaderAddr string, others map[string]string) {
 			defer wg.Done()
-			leader, ok := m.replicaPositions(partitionID, map[string]string{info.LeaderID: leaderAddr})[info.LeaderID]
-			if !ok || leader.AcceptingWrites {
+			ask := func() (ReplicaPosition, bool) {
+				position, ok := m.replicaPositions(partitionID, map[string]string{info.LeaderID: leaderAddr})[info.LeaderID]
+				return position, ok && !position.AcceptingWrites
+			}
+			if _, ok := ask(); !ok {
 				return
 			}
-			for id, position := range m.replicaPositions(partitionID, others) {
+			// The leader is asked again after the others: one that hands over
+			// still appends the start record of its new epoch, and its followers
+			// would seem to hold more than it does.
+			held := m.replicaPositions(partitionID, others)
+			leader, ok := ask()
+			if !ok {
+				return
+			}
+			for id, position := range held {
 				if moreComplete(position, leader) {
 					mu.Lock()
 					found[partitionID] = stuck{leader: info.LeaderID, epoch: info.Epoch, detail: fmt.Sprintf(

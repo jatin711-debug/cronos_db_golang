@@ -159,7 +159,10 @@ func classifyDuplicate(p *partition.Partition, event *types.Event) (duplicateKin
 // already in the partition's log. Nothing is appended: the log is replicated
 // as far as the last of them, which covers the others because followers hold a
 // prefix of it, and the partition then schedules and accepts them.
-func (h *EventServiceHandler) finishPriorPublishes(p *partition.Partition, logged []*types.Event, durable bool) error {
+//
+// It waits for the replicas no longer than ctx, the request's. The events stay in
+// the log either way.
+func (h *EventServiceHandler) finishPriorPublishes(ctx context.Context, p *partition.Partition, logged []*types.Event, durable bool) error {
 	// A log that failed cannot say whether those events are durable.
 	if err := p.Wal.Failure(); err != nil {
 		return err
@@ -180,7 +183,7 @@ func (h *EventServiceHandler) finishPriorPublishes(p *partition.Partition, logge
 		pending, err := leader.StartReplication([]*types.Event{last})
 		p.ReplicateMu.Unlock()
 		if err == nil {
-			err = pending.Wait()
+			err = pending.Wait(ctx)
 		}
 		if err != nil {
 			return fmt.Errorf("replication: %w", err)
@@ -232,7 +235,12 @@ func rollbackPublish(p *partition.Partition, events []*types.Event, claimed bool
 // appendPublish reports whether the events reached the log even on failure.
 // On a leader the WAL append and enqueue must run in offset order. Both
 // waits happen after unlocking, so concurrent publishes can share a sync.
-func (h *EventServiceHandler) appendPublish(p *partition.Partition, events []*types.Event) (appended bool, err error) {
+//
+// The wait for the replicas ends with ctx, the request's: nobody is left to be
+// told then, and with a replica that is being filled again publishes would come
+// faster than it takes them. The caller holds such events as not accepted, and
+// they are finished once the replicas have them.
+func (h *EventServiceHandler) appendPublish(ctx context.Context, p *partition.Partition, events []*types.Event) (appended bool, err error) {
 	if !h.partitionManager.ReplicationRequired() {
 		if err := p.Wal.AppendBatch(events); err != nil {
 			return storage.EventsAppended(err), fmt.Errorf("append to WAL: %w", err)
@@ -260,7 +268,7 @@ func (h *EventServiceHandler) appendPublish(p *partition.Partition, events []*ty
 		return true, fmt.Errorf("append to WAL: %w", err)
 	}
 	if replErr == nil {
-		replErr = pending.Wait()
+		replErr = pending.Wait(ctx)
 	}
 	if replErr != nil {
 		return true, fmt.Errorf("replication: %w", replErr)
@@ -271,8 +279,8 @@ func (h *EventServiceHandler) appendPublish(p *partition.Partition, events []*ty
 // publishNew finishes the new events for one partition, for either RPC.
 // Once appended, failed events stay held at their original offsets so a
 // retry can finish them without another charge or another log entry.
-func (h *EventServiceHandler) publishNew(p *partition.Partition, events []*types.Event, claimed bool, reservation *tenant.PublishReservation) error {
-	appended, err := h.appendPublish(p, events)
+func (h *EventServiceHandler) publishNew(ctx context.Context, p *partition.Partition, events []*types.Event, claimed bool, reservation *tenant.PublishReservation) error {
+	appended, err := h.appendPublish(ctx, p, events)
 	if err != nil && !appended {
 		rollbackPublish(p, events, claimed, reservation)
 		return err

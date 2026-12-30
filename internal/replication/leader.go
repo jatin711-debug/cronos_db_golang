@@ -132,9 +132,9 @@ type FollowerInfo struct {
 	queued [][]*types.Event
 	// pendingSends counts queued and in-flight sends. Guarded by mu.
 	pendingSends int
-	// owed are the batches that found the queue full. One send behind it reads
-	// them from the log (see queueOwed). Guarded by mu.
-	owed []owedBatch
+	// owed are the publishes whose batches found the queue full. One send behind
+	// it reads those from the log (see queueOwed). Guarded by mu.
+	owed []*PendingReplication
 
 	// progressSent is the consumer-progress version this follower last
 	// acknowledged; progressSending marks a send in flight. Guarded by mu.

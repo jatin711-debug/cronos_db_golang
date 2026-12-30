@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"log"
+	"slices"
 	"sync/atomic"
 	"time"
 )
@@ -26,7 +27,7 @@ func (l *Leader) Replicate(events []*types.Event) error {
 	if err != nil {
 		return err
 	}
-	return pending.Wait()
+	return pending.Wait(context.Background())
 }
 
 // PendingReplication is a batch whose sends to the followers are queued in log
@@ -36,8 +37,10 @@ type PendingReplication struct {
 	results  chan error
 	queued   int
 	minISR   int
-	settled  bool // nothing to wait for
+	settled  bool  // nothing to wait for
+	epoch    int64 // the leader's when the batch was queued
 	lastSent int64
+	answered atomic.Bool // nobody reads results any more
 }
 
 // StartReplication queues events for every connected follower, after what is
@@ -100,40 +103,58 @@ func (l *Leader) StartReplication(events []*types.Event) (*PendingReplication, e
 	// sends run concurrently and share these events.
 	checksum := computeBatchChecksum(events)
 
-	pending := &PendingReplication{l: l, results: make(chan error, len(connected)), minISR: minISR, lastSent: events[len(events)-1].Offset}
+	pending := &PendingReplication{l: l, results: make(chan error, len(connected)), minISR: minISR, epoch: l.GetEpoch(), lastSent: events[len(events)-1].Offset}
 	for _, f := range connected {
-		if l.queueSend(f, events, checksum, pending.results) {
+		if l.queueSend(f, events, checksum, pending) {
 			pending.queued++
 		}
 	}
 	return pending, nil
 }
 
-// quorumCheckInterval is how often a publish that still waits for its own sends
-// looks whether a quorum holds its batch without them.
+// quorumCheckInterval is how often a publish that still waits looks whether its
+// batch is committed by other sends than its own.
 const quorumCheckInterval = 100 * time.Millisecond
 
 // Wait returns once a quorum (min-insync-replicas, counting the leader) has
-// acknowledged the batch, or as soon as that quorum can no longer be reached.
-// Sends still in flight continue in the background.
+// acknowledged the batch, or as soon as that quorum can no longer be reached, or
+// ctx ends. Sends still in flight continue in the background, so a batch that
+// Wait returns an error for can be replicated all the same.
 //
 // It does not matter which send took the batch to a follower. One that was not
 // connected when the batch was queued gets it from the log with a later one,
 // and the publish used to go on waiting for the followers it had been queued
 // for: with one of them being filled again, for as long as that took.
 //
+// Acknowledgements count by themselves only while this leader is in the term
+// that the batch was queued in. In a later one a follower may hold the batch and
+// still be passed over for one with an entry of a term in between, and it is
+// committed together with this term's start record (see QuorumOffset).
+//
 // The leader is counted as holding the batch. A caller that appended it
 // without waiting for its sync (storage.WAL.AppendBatchDeferred) waits for
 // that sync as well before it takes the batch for replicated.
-func (p *PendingReplication) Wait() error {
-	if p.settled {
+func (p *PendingReplication) Wait(ctx context.Context) error {
+	defer p.answered.Store(true)
+	if p.settled || p.minISR <= 1 {
 		return nil
 	}
 	l := p.l
 	check := time.NewTicker(quorumCheckInterval)
 	defer check.Stop()
-	acks := 1 // the leader itself has the data in its WAL
-	for outstanding := p.queued; acks < p.minISR && outstanding > 0 && acks+outstanding >= p.minISR; {
+	var unproven <-chan time.Time // ends the wait of a batch acknowledged in a later term
+	acks := 1                     // the leader itself has the data in its WAL
+	for outstanding := p.queued; ; {
+		if acks >= p.minISR {
+			if l.GetEpoch() == p.epoch {
+				return nil
+			}
+			if unproven == nil {
+				unproven = time.After(l.getReplicateTimeout())
+			}
+		} else if acks+outstanding < p.minISR {
+			break
+		}
 		select {
 		case err := <-p.results:
 			outstanding--
@@ -142,9 +163,13 @@ func (p *PendingReplication) Wait() error {
 				continue
 			}
 		case <-check.C:
-			if l.followersHolding(p.lastSent)+1 >= p.minISR {
+			if l.QuorumOffset() >= p.lastSent {
 				return nil
 			}
+		case <-ctx.Done():
+			return fmt.Errorf("the request ended before %d in-sync replicas had acknowledged offset %d of partition %d: %w", p.minISR, p.lastSent, l.partitionID, ctx.Err())
+		case <-unproven:
+			return fmt.Errorf("offset %d of partition %d is not committed: its leader began term %d meanwhile, and too few replicas have the start of that", p.lastSent, l.partitionID, l.GetEpoch())
 		}
 		if term := l.newerTerm.Load(); term > 0 {
 			// A follower has just answered for a newer leader. The others
@@ -153,31 +178,20 @@ func (p *PendingReplication) Wait() error {
 			return fmt.Errorf("partition %d has a leader of term %d; this one, of term %d, takes no more publishes", l.partitionID, term, l.GetEpoch())
 		}
 	}
-
-	if acks < p.minISR && l.followersHolding(p.lastSent)+1 < p.minISR {
-		return fmt.Errorf("replication quorum not met: %d of %d required in-sync replicas acked (partition %d, offset %d)",
-			acks, p.minISR, l.partitionID, p.lastSent)
+	if l.QuorumOffset() >= p.lastSent {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("replication quorum not met: %d of %d required in-sync replicas acked (partition %d, offset %d)",
+		acks, p.minISR, l.partitionID, p.lastSent)
 }
 
-// followersHolding returns how many followers have acknowledged this log
-// through offset.
-func (l *Leader) followersHolding(offset int64) int {
-	if l.newerTerm.Load() > 0 {
-		return 0 // what the followers hold now is another leader's log
+// Announce sends entries of the log to the followers without anybody waiting for
+// them. The caller serializes it with appends, as StartReplication.
+func (l *Leader) Announce(events []*types.Event) {
+	// Whoever is not reached gets them from the maintenance loop.
+	if pending, err := l.StartReplication(events); err == nil {
+		pending.answered.Store(true)
 	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	holding := 0
-	for _, f := range l.followers {
-		f.mu.Lock()
-		if f.LastAckTS > 0 && f.HighWatermark >= offset {
-			holding++
-		}
-		f.mu.Unlock()
-	}
-	return holding
 }
 
 // termStartAfter returns this term's start record when it comes after offset
@@ -208,8 +222,8 @@ func (l *Leader) termStartAfter(last int64) (*types.Event, error) {
 // outcome on results. When the follower already has maxPendingSendsPerFollower
 // batches outstanding, this one is sent from the log after them. It returns
 // false when nothing will be sent.
-func (l *Leader) queueSend(f *FollowerInfo, events []*types.Event, checksum uint32, results chan<- error) bool {
-	queued := l.queueFollowerWork(f, events, results, func() error {
+func (l *Leader) queueSend(f *FollowerInfo, events []*types.Event, checksum uint32, pending *PendingReplication) bool {
+	queued := l.queueFollowerWork(f, events, pending.results, func() error {
 		batch, batchChecksum := l.takeQueued(f, events, checksum)
 		if batch == nil {
 			return nil // an earlier send carried it
@@ -220,27 +234,24 @@ func (l *Leader) queueSend(f *FollowerInfo, events []*types.Event, checksum uint
 		}
 		return err
 	})
-	return queued || l.queueOwed(f, events[len(events)-1].Offset, results)
+	return queued || l.queueOwed(f, pending)
 }
 
-// owedBatch is a batch that a follower's queue had no room for: the offset of
-// its last event, and where its publish waits for the follower.
-type owedBatch struct {
-	last    int64
-	results chan<- error
-}
+// maxOwedPerFollower bounds the publishes that wait for a follower beyond its
+// queue. The rest are not sent to it, and are refused when it is needed.
+const maxOwedPerFollower = 4096
 
 // queueOwed has a batch that the follower's queue has no room for sent from the
 // log. One send, behind those in the queue, serves all such batches that have
-// come together until it starts, so they take no more memory than their
-// publishes do, and no more requests than it takes to send them.
+// come together until it starts. The leader keeps nothing of them but who waits,
+// and no more of those that another follower has answered than of the others.
 //
 // The follower used to be skipped. With more publishes in flight on a partition
 // than the queue has room for, that was every follower, and the publish failed
 // for want of a quorum although all of them kept up: after a change of leader,
 // with everybody publishing who had waited for it, a publish was refused up to
 // six times in a row.
-func (l *Leader) queueOwed(f *FollowerInfo, last int64, results chan<- error) bool {
+func (l *Leader) queueOwed(f *FollowerInfo, pending *PendingReplication) bool {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	if l.stopped() || l.wal == nil {
@@ -248,8 +259,16 @@ func (l *Leader) queueOwed(f *FollowerInfo, last int64, results chan<- error) bo
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.owed = append(f.owed, owedBatch{last: last, results: results})
-	if len(f.owed) == 1 {
+	first := len(f.owed) == 0
+	if len(f.owed) == cap(f.owed) || len(f.owed) >= maxOwedPerFollower {
+		f.owed = slices.DeleteFunc(f.owed, func(p *PendingReplication) bool { return p.answered.Load() })
+		if len(f.owed) >= maxOwedPerFollower {
+			return false
+		}
+		f.owed = slices.Grow(f.owed, len(f.owed)+1) // so that this is not done for every one
+	}
+	f.owed = append(f.owed, pending)
+	if first {
 		l.startFollowerWorkLocked(f, nil, func() error {
 			l.sendOwed(f)
 			return nil
@@ -265,9 +284,9 @@ func (l *Leader) sendOwed(f *FollowerInfo) {
 	owed := f.owed
 	f.owed = nil
 	f.mu.Unlock()
-	through := owed[0].last
-	for _, batch := range owed {
-		through = max(through, batch.last)
+	through := int64(-1)
+	for _, pending := range owed {
+		through = max(through, pending.lastSent)
 	}
 	// Sending the last event fills the gap before it first.
 	event, err := l.wal.ReadEvent(through)
@@ -287,11 +306,11 @@ func (l *Leader) sendOwed(f *FollowerInfo) {
 	if err == nil && held < through {
 		err = fmt.Errorf("follower %s acknowledged the log through offset %d, not %d", f.ID, held, through)
 	}
-	for _, batch := range owed {
-		if held >= batch.last {
-			batch.results <- nil
+	for _, pending := range owed {
+		if held >= pending.lastSent {
+			pending.results <- nil
 		} else {
-			batch.results <- err
+			pending.results <- err
 		}
 	}
 }

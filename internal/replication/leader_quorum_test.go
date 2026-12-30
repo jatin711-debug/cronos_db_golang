@@ -2,6 +2,7 @@ package replication
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -226,7 +227,7 @@ func TestLeader_PublishesBeyondTheQueueWaitForTheirQuorum(t *testing.T) {
 				outcomes <- err
 				return
 			}
-			outcomes <- pending.Wait()
+			outcomes <- pending.Wait(context.Background())
 		}()
 	}
 	select {
@@ -248,6 +249,90 @@ func TestLeader_PublishesBeyondTheQueueWaitForTheirQuorum(t *testing.T) {
 	offsets, rejected := follower.snapshot()
 	if len(offsets) != publishes || rejected != 0 {
 		t.Fatalf("the follower was sent %d events with %d requests rejected; want each of the %d once", len(offsets), rejected, publishes)
+	}
+}
+
+// A follower is filled from the log for a long time while another keeps up. The
+// leader does not keep a note of every publish that has been answered meanwhile,
+// and with nobody to answer them it does not take any number of publishes on.
+func TestLeader_PublishesOwedToAFollowerAreBounded(t *testing.T) {
+	wal, err := storage.NewWAL(t.TempDir(), 0, &storage.WALConfig{SegmentSizeBytes: 1 << 20, IndexInterval: 100, FsyncMode: "periodic", FlushIntervalMS: 10}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	_, fastAddr := startGatedReplServer(t, true)
+	_, busyAddr := startGatedReplServer(t, false)
+	l := NewLeader(0, 500, time.Hour, wal, 2, "leader", nil)
+	defer l.Stop()
+	l.SetReplicateTimeout(time.Minute)
+	for id, addr := range map[string]string{"fast": fastAddr, "busy": busyAddr} {
+		if err := l.AddFollower(id, addr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := int64(0)
+	start := func() (*PendingReplication, error) {
+		events := batchAt(next, 1)
+		events[0].ScheduleTs = 1
+		if err := wal.AppendBatch(events); err != nil {
+			t.Fatal(err)
+		}
+		next++
+		return l.StartReplication(events)
+	}
+	owed := func() int {
+		l.mu.RLock()
+		f := l.followers["busy"]
+		l.mu.RUnlock()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(f.owed)
+	}
+	for range 3000 {
+		pending, err := start()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := pending.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := owed(); n > 16 {
+		t.Fatalf("the leader keeps %d publishes that have all been answered", n)
+	}
+
+	// Now nobody else can answer.
+	if err := l.RemoveFollower("fast"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var waiting []*PendingReplication
+	for len(waiting) < maxOwedPerFollower+100 {
+		pending, err := start()
+		if err != nil {
+			t.Fatal(err)
+		}
+		waiting = append(waiting, pending)
+	}
+	if n := owed(); n != maxOwedPerFollower {
+		t.Fatalf("%d publishes wait for the follower, want the bound of %d", n, maxOwedPerFollower)
+	}
+	if err := waiting[len(waiting)-1].Wait(ctx); err == nil || ctx.Err() != nil {
+		t.Fatalf("a publish beyond the bound got %v", err)
+	}
+	// A publish does not outlive its request.
+	cancel()
+	for _, pending := range waiting[:maxOwedPerFollower] {
+		if err := pending.Wait(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("a publish whose request has ended got %v", err)
+		}
+	}
+	if pending, err := start(); err != nil || pending.queued != 1 {
+		t.Fatalf("there is no room for another publish after they have ended: %v", err)
+	}
+	if n := owed(); n != 1 {
+		t.Fatalf("%d publishes are kept after their requests have ended", n)
 	}
 }
 
@@ -283,7 +368,7 @@ func TestLeader_PublishCountsAFollowerConnectedAfterwards(t *testing.T) {
 		t.Fatal(err)
 	}
 	answer := make(chan error, 1)
-	go func() { answer <- pending.Wait() }()
+	go func() { answer <- pending.Wait(context.Background()) }()
 	select {
 	case err := <-answer:
 		if err != nil {
