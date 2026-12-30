@@ -226,6 +226,13 @@ func (s diskFullStore) LoadRecoveryPoint() (*dedup.RecoveryPoint, error) { retur
 
 func (s diskFullStore) SaveRecoveryPoint(dedup.RecoveryPoint) error { return syscall.ENOSPC }
 
+func (s diskFullStore) DropRecoveryPoint() error {
+	if s.point != nil {
+		*s.point = dedup.RecoveryPoint{}
+	}
+	return nil
+}
+
 // On a full disk the IDs cannot be written, and removing events is what makes
 // room.
 func TestRetentionMakesRoomOnAFullDisk(t *testing.T) {
@@ -247,5 +254,54 @@ func TestRetentionMakesRoomOnAFullDisk(t *testing.T) {
 	}
 	if n, err := p.PruneWAL(context.Background(), storage.PruneOptions{AllCompleted: true}); err != nil || n != 1 {
 		t.Fatalf("removed %d segments, want 1: %v", n, err)
+	}
+}
+
+// With min-insync-replicas 1 a follower brings back its note of how far the IDs are
+// recorded before it empties its log. On a full disk it cannot write that, and
+// emptying the log is what makes room.
+func TestAFollowerRestartsItsLogOnAFullDisk(t *testing.T) {
+	cfg := replicatedTestConfig(t)
+	cfg.SegmentSizeBytes, cfg.MinInSyncReplicas = 1024, 1
+	pm := NewPartitionManager("node-1", cfg)
+	defer pm.Close()
+	p, err := pm.GetOrCreateInternalPartition(0, "orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.FenceLocalReplica(0, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Wal.AppendReplicatedBatch(segmentEvents(0, 10, 1)); err != nil {
+		t.Fatal(err)
+	}
+	p.ReplicateMu.Lock()
+	defer p.ReplicateMu.Unlock()
+	p.NoteAgreed(10, 9)
+	waitUntil(t, "the IDs to be recorded", func() bool { return p.dedupSettled.Load() == 10 })
+	if err := p.saveDedupPoint(); err != nil {
+		t.Fatal(err)
+	}
+	// Another leader, which has not shown yet that it has these events.
+	if err := p.PersistEpoch(2); err != nil {
+		t.Fatal(err)
+	}
+	point, err := p.DedupStore.LoadRecoveryPoint()
+	if err != nil || point.SettledNext != 10 {
+		t.Fatalf("the durable point is %+v, %v", point, err)
+	}
+	original := p.DedupStore
+	defer original.Close()
+	swapDedupStore(p, dedup.NewManager(diskFullStore{countingStore: countingStore{dedup.NewMemoryStore(), &atomic.Int64{}}, point: point}))
+	if err := p.FollowLogStart(20); err != nil {
+		t.Fatalf("the log stays: %v", err)
+	}
+	if first := p.Wal.GetFirstOffset(); first != 20 || point.SettledNext != 0 {
+		t.Fatalf("the log starts at %d, want 20, and the durable point is %+v, want none", first, point)
+	}
+	p.dedupProgress.mu.Lock()
+	defer p.dedupProgress.mu.Unlock()
+	if missing := p.dedupProgress.missing; missing == nil || *missing != (offsetRange{0, 19}) {
+		t.Fatalf("the replica asks for the IDs of %v, want 0-19", missing)
 	}
 }

@@ -76,24 +76,38 @@ func (p *Partition) HoldUnaccepted(events []*types.Event, claimed bool) {
 	}
 }
 
-// recordAppended records the message ID of an entry of the log as appended, unless
-// it is recorded as that of an accepted publish. stored says that this changed
-// the record.
-func (p *Partition) recordAppended(event *types.Event) (accepted, stored bool, err error) {
-	key, value := dedup.EventKey(event), dedup.AppendedAt(event.Offset)
-	p.heldMu.Lock() // see recordSentIDs
+// recordAppended records the message IDs of entries of the log as appended, except
+// those that are recorded as of an accepted publish. first is the first entry that
+// is only known to be appended, -1 for none, and stored how many records changed.
+//
+// heldMu keeps IDs that another replica sends from being replaced (see
+// recordSentIDs). It is taken once for all entries: whoever takes it for each of
+// them waits for a part of those IDs each time, and a promotion for all of that.
+func (p *Partition) recordAppended(events []*types.Event) (first int64, stored int, err error) {
+	first = -1
+	p.heldMu.Lock()
 	defer p.heldMu.Unlock()
-	known, found, err := p.DedupStore.GetOffset(key)
-	if err != nil {
-		return false, false, err
+	for _, event := range events {
+		key, value := dedup.EventKey(event), dedup.AppendedAt(event.Offset)
+		known, found, err := p.DedupStore.GetOffset(key)
+		if err != nil {
+			return first, stored, fmt.Errorf("dedup recovery lookup %q: %w", event.GetMessageId(), err)
+		}
+		if outcome, _ := dedup.DecodeOffset(known); found && outcome == dedup.Accepted {
+			continue
+		}
+		if first < 0 {
+			first = event.Offset
+		}
+		if found && known == value {
+			continue
+		}
+		if err := p.DedupStore.Put(key, value, event.GetCreatedTs()); err != nil {
+			return first, stored, fmt.Errorf("dedup recovery put %q: %w", event.GetMessageId(), err)
+		}
+		stored++
 	}
-	if outcome, _ := dedup.DecodeOffset(known); found && outcome == dedup.Accepted {
-		return true, false, nil
-	}
-	if found && known == value {
-		return false, false, nil
-	}
-	return false, true, p.DedupStore.Put(key, value, event.GetCreatedTs())
+	return first, stored, nil
 }
 
 // insertHeldLocked adds a range, keeping held ordered by offset and joining it

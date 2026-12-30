@@ -232,7 +232,14 @@ func (p *Partition) lowerDurableIDs(next int64) error {
 	if point != nil && point.SettledNext > next {
 		point.SettledNext = next
 		if err := p.DedupStore.SaveRecoveryPoint(*point); err != nil {
-			return fmt.Errorf("save dedup recovery point: %w", err)
+			// Most likely the disk is full, and the entries that go would make
+			// room. Without a point the replica reads its log after a crash, and
+			// asks for the IDs of all that was before it.
+			if dropErr := p.DedupStore.DropRecoveryPoint(); dropErr != nil {
+				return fmt.Errorf("save dedup recovery point: %w", errors.Join(err, dropErr))
+			}
+			log.Printf("[Partition %d] The note of how far message IDs are recorded was removed, as it could not be changed: %v", p.ID, err)
+			*point, next = dedup.RecoveryPoint{}, 0
 		}
 		p.dedupProgress.saved = *point
 	}

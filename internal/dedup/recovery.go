@@ -30,6 +30,7 @@ type RecoveryPoint struct {
 type recoveryStore interface {
 	LoadRecoveryPoint() (*RecoveryPoint, error)
 	SaveRecoveryPoint(RecoveryPoint) error
+	DropRecoveryPoint() error
 }
 
 func (m *Manager) LoadRecoveryPoint() (*RecoveryPoint, error) {
@@ -44,6 +45,22 @@ func (m *Manager) SaveRecoveryPoint(point RecoveryPoint) error {
 		return store.SaveRecoveryPoint(point)
 	}
 	return nil // memory-only stores must replay the whole retained log
+}
+
+// DropRecoveryPoint removes the durable point, which takes no room on the disk.
+// Without one nothing counts as recorded.
+func (m *Manager) DropRecoveryPoint() error {
+	if store, ok := m.store.(recoveryStore); ok {
+		return store.DropRecoveryPoint()
+	}
+	return nil
+}
+
+func (p *PebbleStore) DropRecoveryPoint() error {
+	if err := os.Remove(filepath.Join(p.dataDir, "recovery.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return utils.SyncDirectory(p.dataDir)
 }
 
 func (p *PebbleStore) LoadRecoveryPoint() (*RecoveryPoint, error) {
@@ -87,3 +104,5 @@ func (s *BloomPebbleStore) LoadRecoveryPoint() (*RecoveryPoint, error) {
 func (s *BloomPebbleStore) SaveRecoveryPoint(point RecoveryPoint) error {
 	return s.pebble.SaveRecoveryPoint(point)
 }
+
+func (s *BloomPebbleStore) DropRecoveryPoint() error { return s.pebble.DropRecoveryPoint() }

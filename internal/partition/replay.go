@@ -10,6 +10,7 @@ import (
 	"github.com/jatin711-debug/cronos_db_golang/internal/lifecycle"
 	"github.com/jatin711-debug/cronos_db_golang/internal/logcontrol"
 	"github.com/jatin711-debug/cronos_db_golang/internal/storage"
+	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 )
 
 // GetReplayError says what this partition could not recover from its log, if
@@ -83,6 +84,7 @@ func (pm *PartitionManager) recoverDedup(partition *Partition) (retErr error) {
 		}
 		last := events[len(events)-1]
 		from = last.Offset + 1
+		published := make([]*types.Event, 0, len(events))
 		for _, ev := range events {
 			if logcontrol.IsTermStart(ev) {
 				if err := logcontrol.ValidateTermStart(ev); err != nil {
@@ -106,28 +108,26 @@ func (pm *PartitionManager) recoverDedup(partition *Partition) (retErr error) {
 				}
 				continue
 			}
-			mid := ev.GetMessageId()
-			if mid == "" {
+			if ev.GetMessageId() == "" {
 				continue
 			}
 			// Skip entries already past the dedup TTL — they carry no dedup value.
 			if minCreatedTS > 0 && ev.GetCreatedTs() > 0 && ev.GetCreatedTs() < minCreatedTS {
 				continue
 			}
-			// The log holds the event, which does not show that its publish
-			// was accepted. Recording where it is lets a retry finish that
-			// publish instead of appending the event a second time.
-			accepted, stored, err := partition.recordAppended(ev)
-			if err != nil {
-				return fmt.Errorf("dedup recovery %q: %w", mid, err)
-			}
-			if !accepted && appended < 0 {
-				appended = ev.Offset
-			}
-			if stored {
-				recovered++
-			}
+			published = append(published, ev)
 		}
+		// The log holds these events, which does not show that their publishes
+		// were accepted. Recording where they are lets a retry finish such a
+		// publish instead of appending the event a second time.
+		first, stored, err := partition.recordAppended(published)
+		if err != nil {
+			return err
+		}
+		if appended < 0 {
+			appended = first
+		}
+		recovered += stored
 		// The last event the walk came by. The one at lastOffset may have been
 		// pruned.
 		if appended >= 0 {
