@@ -300,6 +300,7 @@ func TestPublishRetry_AfterRestartIsAnsweredFromTheLog(t *testing.T) {
 	}
 	p, _ = pm.GetInternalPartition(0)
 	h := NewEventServiceHandler(pm, p.DedupStore, p.ConsumerGroup)
+	waitForTimers(t, p)
 	timers := p.Scheduler.GetTimingWheelDepth()
 
 	retry, err := h.PublishBatch(context.Background(), &types.PublishBatchRequest{Events: orders("order", 4)})

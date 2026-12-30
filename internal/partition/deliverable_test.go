@@ -365,6 +365,7 @@ func TestScheduleIsRebuiltFromTheLogOnEveryPromotion(t *testing.T) {
 	if err := pm.PromoteToLeader(0, 2); err != nil {
 		t.Fatal(err)
 	}
+	waitForTimers(t, p)
 	if got := p.Scheduler.GetTimingWheelDepth(); got != 1 {
 		t.Fatalf("%d timers after leading again, want 1: the log holds one event", got)
 	}
@@ -375,6 +376,7 @@ func TestScheduleIsRebuiltFromTheLogOnEveryPromotion(t *testing.T) {
 	if err := pm.PromoteToLeader(0, 3); err != nil {
 		t.Fatal(err)
 	}
+	waitForTimers(t, p)
 	if got := p.Scheduler.GetTimingWheelDepth(); got != 1 {
 		t.Fatalf("%d timers after leading a third time, want 1", got)
 	}

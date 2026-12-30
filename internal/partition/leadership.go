@@ -313,9 +313,8 @@ func (pm *PartitionManager) promote(partition *Partition, epoch int64) error {
 			return err
 		}
 	}
-	err := pm.replayForPromotion(partition)
-	partition.promotions.note(time.Now(), err)
-	if err != nil {
+	if err := pm.replayForPromotion(partition); err != nil {
+		partition.promotions.note(time.Now(), err)
 		return err
 	}
 	if pm.config.ReplicationFactor <= 1 {
@@ -387,7 +386,8 @@ func (pm *PartitionManager) setReplLeader(partition *Partition, leader *replicat
 }
 
 // replayForPromotion starts a partition that is not running yet, and has one
-// that is about to lead schedule its log and know the message IDs in it.
+// that is about to lead know the message IDs in its log. The timers of the
+// events in it follow in the background (loadTimers).
 func (pm *PartitionManager) replayForPromotion(partition *Partition) error {
 	wasStarted := partition.started
 	if wasStarted && partition.IsLeader() {
@@ -402,20 +402,21 @@ func (pm *PartitionManager) replayForPromotion(partition *Partition) error {
 	if partition.IsLeader() {
 		return nil
 	}
-	// A start has walked the log for its timers, unless the partition is
-	// replicated, and has recovered the dedup store either way: the walk and
-	// the recovery are needed here only for a partition that was running.
-	if wasStarted || partition.replicated {
-		if err := pm.replayWALTimers(partition); err != nil {
-			return err
-		}
-	}
+	// A start has recovered the message IDs, and loads the timers unless the
+	// partition is replicated: both are needed here only for a partition that
+	// was running.
 	if wasStarted {
 		if err := pm.recoverDedupFromWAL(partition); err != nil {
 			return err
 		}
 	}
-	return partition.GetReplayError()
+	if err := partition.GetReplayError(); err != nil {
+		return err
+	}
+	if wasStarted || partition.replicated {
+		return pm.loadTimers(partition)
+	}
+	return nil
 }
 
 // AddFollower adds a follower to a local leader partition.

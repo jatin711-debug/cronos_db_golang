@@ -114,6 +114,7 @@ func TestReplicaFollowsAndLeadsAfterAFailedPromotion(t *testing.T) {
 	if err := pm.PromoteToLeader(0, 6); err != nil {
 		t.Fatalf("promotion after the recovery: %v", err)
 	}
+	waitForTimers(t, p)
 	if timers := p.Scheduler.GetStats().ActiveTimers; timers != 2 {
 		t.Fatalf("%d timers scheduled on the leader, want 2", timers)
 	}
@@ -168,14 +169,17 @@ func TestPromotionsThatKeepFailingAreSpacedOut(t *testing.T) {
 		t.Fatal("read the log again right after two failures")
 	}
 	flaky.failures.Store(0)
-	p.ReplicateMu.Lock()
+	p.promotions.mu.Lock()
 	p.promotions.next = time.Now()
-	p.ReplicateMu.Unlock()
+	p.promotions.mu.Unlock()
 	if err := pm.PromoteToLeader(0, 5); err != nil {
 		t.Fatalf("promotion after the pause: %v", err)
 	}
-	if p.promotions != (promotionPacing{}) {
-		t.Fatalf("a success leaves %+v", p.promotions)
+	waitForTimers(t, p)
+	p.promotions.mu.Lock()
+	defer p.promotions.mu.Unlock()
+	if p.promotions.failures != 0 || !p.promotions.next.IsZero() || p.promotions.last != nil {
+		t.Fatalf("a success leaves %d failures, the next attempt at %v and %v", p.promotions.failures, p.promotions.next, p.promotions.last)
 	}
 }
 

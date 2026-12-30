@@ -389,6 +389,26 @@ func (s *Scheduler) Reset() error {
 	return nil
 }
 
+// Resets returns how many times Reset has been called, for ScheduleUnlessReset.
+func (s *Scheduler) Resets() uint64 {
+	s.tickMu.Lock()
+	defer s.tickMu.Unlock()
+	return s.resets
+}
+
+// ScheduleUnlessReset is ScheduleBatch for events that were read from the log
+// some time ago. It schedules nothing, and returns false, if Reset was called
+// after Resets returned resets: the offsets can name other entries by now, and
+// whoever called Reset schedules what there is to schedule.
+func (s *Scheduler) ScheduleUnlessReset(events []*types.Event, resets uint64) (current bool, err error) {
+	s.tickMu.Lock()
+	defer s.tickMu.Unlock()
+	if s.resets != resets {
+		return false, nil
+	}
+	return true, s.ScheduleBatch(events)
+}
+
 // GetReadyEvents drains and returns events ready for execution.
 // The caller owns the returned slice and its backing array.
 func (s *Scheduler) GetReadyEvents() []*types.Event {
@@ -756,7 +776,7 @@ func (s *Scheduler) recover() error {
 	// boot-sampled startTimeMs and reset currentTick to 0, which also yields
 	// currentAbsoluteMs == now. Either way, delays are computed against real time,
 	// so timers no longer fire spuriously on restart. Events that matured during
-	// downtime are handled separately by WAL replay (see replayWALTimers).
+	// downtime are handled separately by the partition (see timers.go there).
 	//
 	// So does a checkpoint whose origin has not come yet, which a node writes
 	// that started with its clock ahead. The wheel cannot be before its tick 0,

@@ -216,6 +216,7 @@ func TestLifecycleRestartAndBackupRebuild(t *testing.T) {
 			if err = pm.StartPartition(0); err != nil {
 				t.Fatal(err)
 			}
+			waitForTimers(t, p)
 			if p.Scheduler.GetColdStoreCount() != 1 {
 				t.Fatalf("restart restored obsolete timers: %d", p.Scheduler.GetColdStoreCount())
 			}

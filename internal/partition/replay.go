@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"log/slog"
 	"sync/atomic"
 	"time"
 
@@ -161,73 +160,6 @@ const (
 	logWalkBytes  = 16 << 20
 	logWalkEvents = 10_000
 )
-
-// replayWALTimers walks the log and schedules the events that are not due
-// yet, which restores the timers a stopped node lost.
-//
-// Events that are due already are left where they are. A subscription reads
-// what its group has not finished from the log when it starts, at the pace
-// its consumers take it (redriveRetained), and nothing is delivered without
-// one. Queuing them here as well put the whole undelivered backlog in memory
-// at every start, where nothing bounded it: a node with more waiting on disk
-// than it has memory did not come back.
-func (pm *PartitionManager) replayWALTimers(partition *Partition) (retErr error) {
-	defer func() { pm.noteRecovery(partition, &partition.timersErr, retErr) }()
-	// Every event in the log is scheduled below, held or not.
-	partition.dropHeld()
-	// What was scheduled before goes first. It was read from the log as it
-	// was then, and the log may have been cut and written again since.
-	if err := partition.resetSchedule(); err != nil {
-		return err
-	}
-	lastOffset := partition.Wal.GetLastOffset()
-	if lastOffset < 0 {
-		return nil // Empty WAL, nothing to replay
-	}
-
-	startOffset := partition.Wal.GetFirstOffset()
-
-	now := time.Now().UnixMilli()
-	scheduledCount := 0
-	maturedCount := 0
-	lastScheduled := startOffset - 1
-
-	for batchStart := startOffset; batchStart <= lastOffset; {
-		batchEnd := min(batchStart+logWalkEvents-1, lastOffset)
-
-		events, err := partition.Wal.ReadEventsWithin(batchStart, batchEnd, logWalkBytes)
-		if err != nil {
-			err = fmt.Errorf("WAL replay failed at offsets %d-%d: %w", batchStart, batchEnd, err)
-			slog.Warn("WAL replay failed", "partition", partition.ID, "start_offset", batchStart, "end_offset", batchEnd, "error", err)
-			return err
-		}
-		if len(events) == 0 {
-			batchStart = batchEnd + 1 // removed from the log meanwhile
-			continue
-		}
-		batchStart = events[len(events)-1].Offset + 1
-
-		for _, event := range events {
-			lastScheduled = event.Offset
-			if !partition.ActiveEvent(event) {
-				continue
-			}
-			if event.GetScheduleTs() <= now {
-				maturedCount++ // a subscription reads it from the log
-				continue
-			}
-			if err := partition.Scheduler.Schedule(event); err != nil {
-				slog.Warn("WAL replay scheduler error", "partition", partition.ID, "offset", event.Offset, "error", err)
-				continue
-			}
-			scheduledCount++
-		}
-	}
-
-	log.Printf("[Partition %d] WAL replay complete: %d future events re-scheduled, %d already due left in the log for subscriptions (offsets %d-%d)",
-		partition.ID, scheduledCount, maturedCount, startOffset, lastScheduled)
-	return nil
-}
 
 // RunCompaction prunes segments whose events have durable completion records
 // for every matching group (exported for external callers).

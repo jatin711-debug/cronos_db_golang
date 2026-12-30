@@ -47,6 +47,7 @@ func TestAuditSnapshotRestoresPendingTimer(t *testing.T) {
 			t.Fatal(err)
 		}
 		restored, _ := pm2.GetInternalPartition(0)
+		waitForTimers(t, restored)
 		if n := restored.Scheduler.GetTimingWheelDepth(); n != 1 {
 			t.Fatalf("pending timer lost after restart %d: got %d, want 1", restart, n)
 		}
@@ -90,6 +91,7 @@ func TestAuditPromotionSchedulesReplicatedEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.ReplLeader.Stop()
+	waitForTimers(t, p)
 	if n := p.Scheduler.GetTimingWheelDepth(); n != 1 {
 		t.Fatalf("promotion left replicated event unscheduled: got %d timers, want 1", n)
 	}

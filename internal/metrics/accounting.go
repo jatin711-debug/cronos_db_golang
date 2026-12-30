@@ -101,6 +101,11 @@ var (
 		Help: "Offset of the last event the partition's change feed has exported; compare with cronos_wal_high_watermark for its lag",
 	}, []string{"partition"})
 
+	timersLoading = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "cronos_partition_timers_loading",
+		Help: "1 while the node reads the partition's log for the events that are not due yet, after a start or a takeover. The partition takes publishes and subscriptions meanwhile; an event that comes due before it has been read is delivered late",
+	}, []string{"partition"})
+
 	// Memory is measured when it is asked for: it moves faster than the
 	// other gauges are refreshed.
 	_ = promauto.NewGaugeFunc(prometheus.GaugeOpts{
@@ -165,6 +170,16 @@ func AddEventsDeadLettered(partitionID int32, n int) { eventsDeadLettered.add(pa
 
 // AddSegmentsRemoved counts log segments removed by pruning.
 func AddSegmentsRemoved(partitionID int32, n int) { walSegmentsRemoved.add(partitionID, n) }
+
+// SetTimersLoading records whether the partition's log is being read for the
+// timers of its events.
+func SetTimersLoading(partitionID int32, loading bool) {
+	value := 0.0
+	if loading {
+		value = 1
+	}
+	timersLoading.WithLabelValues(strconv.FormatInt(int64(partitionID), 10)).Set(value)
+}
 
 // ObserveDeliveryLateness records how long after its scheduled time, in Unix
 // milliseconds, an event was first sent to a consumer.

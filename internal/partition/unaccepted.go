@@ -180,8 +180,8 @@ func (p *Partition) recordAccepted(events []*types.Event) {
 // events as read from the log, which the caller knows to be replicated as
 // required up to the last of them. Publishes still held are scheduled and
 // accepted with everything before them. The rest were found in the log after
-// a restart or a promotion and are scheduled already, so they are only
-// recorded as accepted.
+// a restart or a promotion, which schedules them (loadTimers), so they are
+// only recorded as accepted.
 func (p *Partition) AcceptAppended(logged []*types.Event) error {
 	last := int64(-1)
 	for _, event := range logged {

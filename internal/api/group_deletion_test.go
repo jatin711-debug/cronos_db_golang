@@ -22,6 +22,13 @@ func (r *replicaLog) hasGroup(group string) bool {
 	return exists
 }
 
+// waitForTimers waits until a partition that was started or promoted has read
+// its log for the events that are not due yet.
+func waitForTimers(t *testing.T, p *partition.Partition) {
+	t.Helper()
+	eventually(t, "the timers to be loaded", func() bool { return !p.TimersLoading() })
+}
+
 func eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
