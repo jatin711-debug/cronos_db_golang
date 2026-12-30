@@ -188,8 +188,58 @@ where the machine running the soak listens on `cdc_listen`. `cert` and `key`
 are a certificate of the same CA that the soak reads the replicas' logs with.
 The soak's other settings (`CRONOS_SOAK_RATE` and the rest) apply as they do
 locally, except the node memory and CPU limits, which are the hosts'.
-`scripts/soak/local-remote-node.sh` is an example that runs the
-nodes as processes on one Linux machine, for trying this mode before hosts are ready.
+`scripts/soak/local-remote-node.sh` runs the nodes as processes on one Linux
+machine, for trying this mode before hosts are ready.
+
+### With three hosts and ssh
+
+`scripts/soak/ssh-nodes.sh` does all of the above: it makes the certificates,
+the file and the nodes' start commands, and starts the soak on the machine it
+runs on. That takes three Linux hosts which `ssh` reaches without a password, on
+one private network, and a fourth machine in the same network with Go, `openssl`
+and a checkout. The nodes run without authentication, on their private addresses
+only.
+
+```bash
+cat > hosts <<EOF
+root@203.0.113.1   10.0.0.1
+root@203.0.113.2   10.0.0.2
+root@203.0.113.3   10.0.0.3
+EOF
+CGO_ENABLED=0 go build -o cronos-api ./cmd/api      # or the binary of a release
+scripts/soak/ssh-nodes.sh setup ./cronos-api hosts 10.0.0.9
+REMOTE_MEMORY_BYTES=4294967296 REMOTE_GOMAXPROCS=4 scripts/soak/ssh-nodes.sh soak 24h
+scripts/soak/ssh-nodes.sh status                    # as often as you like
+scripts/soak/ssh-nodes.sh clean                     # at the end
+```
+
+`setup` prints each host's kernel, boot ID and disk: three different boot IDs
+show that they are three machines. The nodes' data goes below `/var/tmp`; name
+another disk with `CRONOS_REMOTE_DIR` at `setup`. The soak's log and reports
+(`summary.json`, and the samples of memory and disk) are in `~/ssh-soak/latest`.
+
+### Power cuts of real machines
+
+With `CRONOS_REMOTE_POWER` naming a program at `setup`, the soak does not kill a
+node, but has its host switched off, and on again before the node is started: the
+loss of a leader, the loss during a catch-up, the replaced node and the loss of
+the whole cluster, about seven cuts in a run. The program is called with `off` or
+`on`, the node and its address, and returns when that is done:
+
+```bash
+#!/bin/bash
+# The board's own controller; a power strip that can be switched does as well.
+exec ipmitool -I lanplus -H "bmc-$2" -U admin -f ~/.bmc-password chassis power "$1"
+```
+
+The hosts must start by themselves when their power returns, and answer to `ssh`
+within four minutes. `chassis power soft`, `shutdown` and `reboot` write
+everything out first and show nothing. Switching off a virtual machine, or a
+cloud instance with its provider's hard power-off, drops what its kernel had not
+written, but the disk and its cache belong to a host that goes on running.
+
+For more cuts in less time run only the disruptions with one, several times:
+`CRONOS_SOAK_ONLY=1,3,6,7 scripts/soak/ssh-nodes.sh soak 60m`.
 
 `scripts/soak/netem.sh` adds latency, loss and partitions between the hosts
 while it runs, and the chart's metrics and alerts show memory, disk,
