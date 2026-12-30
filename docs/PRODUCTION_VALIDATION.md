@@ -92,7 +92,10 @@ binary). Producers publish all the time.
 Run 52753652748 on `3e1ad77`, where a replica also fetches message IDs, gave
 figures of the same size: every replica in sync 9.1 to 13.3 s after an upgraded
 node was stopped, 5.12 GiB refilled in 22 s, and serving 1 min 56 s after the
-cluster was lost.
+cluster was lost. So did run 52815518586 on `a3c9c16`: 8.5 to 11.8 s, 32 s, and
+2 min 37 s. The slowest publish while the node was refilled took 1.8 s there. In
+run 52791937822 on `e6ec772`, before the next paragraph's fixes, one had taken
+12.6 s.
 
 **Power cuts on a real filesystem.** `TestPowerLoss` with the nodes' data on ext4
 and on XFS, which are shut down (`EXT4_IOC_SHUTDOWN`, `XFS_IOC_GOINGDOWN`) with
@@ -106,6 +109,14 @@ once. The disk's own cache is not cut by this. See
 leader took publishes again after 6.2 and 6.3 s, where v1.0.0-rc.2 needed 8.9 and
 10.1 s and more with a longer log. A dead leader has been noticed sooner since:
 5.6 and 5.7 s with 100,000 events, of which 5 are `--failure-timeout`.
+
+**A leader that is back at once, without its disk.** That one slow publish led to a
+test with a few hundred publishes waiting while it happens:
+`TestLeaderThatIsBackEmptyDoesNotHoldPublishesUp` takes the disk of whichever node
+leads three times in a row. Before the fixes the slowest publish took 35.9 s and
+publishes were refused 6,008 times for want of a quorum, although two nodes held
+the log. With them the slowest took 4.6 to 5.5 s in the nightly, 5.4 to 6.8 s on
+the development machine, and none was refused.
 
 **Message IDs of removed events.** `TestMessageIDsOutliveTheNodesThatRecordedThem`
 replaces the three nodes one after the other and publishes 6000 events again that

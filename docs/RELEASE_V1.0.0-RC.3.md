@@ -120,3 +120,26 @@ image stay on v0.16.0.
   fails in that time.
 - Dead letters that wait to be retried are forgotten when another node becomes
   the partition's leader. They stay in the queue; retry them again.
+
+## Verification
+
+On the source of this release (`a3c9c16`; the commits after it change only
+documentation), on Linux amd64, in nightly run 52815518586:
+
+- The 39 acceptance tests that run as processes on one machine, three times each.
+- Network partitions, and restarts of memory-limited containers with a gigabyte
+  waiting, three times each.
+- Power loss on a simulated disk, and on ext4 and XFS.
+- The rolling upgrade from v1.0.0-rc.2 and the rollback to it, and a cluster
+  restored from the backups of v1.0.0-rc.2.
+- An upgrade, a refill, restarts, backups and a restore with 5 GiB on each node.
+- A soak of 25 minutes with all its disruptions.
+
+The packages for partitions, replication, the cluster and message IDs passed with
+the race detector, and the rolling upgrade from v0.16.0 and the rollback to it
+passed, on the same source.
+
+The [validation record](PRODUCTION_VALIDATION.md) has the figures.
+
+Not done yet, and required before v1.0.0: a soak of 24 to 72 hours with the nodes
+on separate hosts, with their power cut.
