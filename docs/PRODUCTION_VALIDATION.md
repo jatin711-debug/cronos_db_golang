@@ -112,6 +112,25 @@ replaces the three nodes one after the other and publishes 6000 events again tha
 had been delivered and removed. Without the change of this version all 6000 were
 accepted a second time; with it none.
 
+**Five hours of load.** `TestSoak` ran for 4 h 51 min three times at once (run
+52723107812 on `ba19763`): built with cgo as the image is, built without as the
+release binaries are, and with all seven disruptions. 5,758,175 events were
+accepted. Every one was delivered to both groups, or dead-lettered where it was
+meant to be, and exported; none came early, and the replicas' logs were equal at
+the end. With the disruptions 1.4% of the deliveries repeated an event, without
+them fewer than 1 in 30,000. After a killed leader the partitions took publishes
+again within 7.8 and 10.5 s, and after the loss of the whole cluster within 15.1 s.
+
+The run with cgo failed for growing memory, and there was a leak. The resident
+memory of the nodes that led partitions rose for two hours and stayed at 300 MiB
+for the other three, with and without cgo. But with cgo what is held outside the
+Go runtime went on growing, by about 13 MiB with each hourly scan of the duplicate
+stores; the server gives Go less to make up for it. The C library kept what
+Pebble's block cache had freed. With a scan every 20 seconds it rose to 84 MiB
+within seven minutes, and with the fix it goes back to between 6 and 30 MiB. The
+soak now judges the second half of a run, when caches are filled, and has a limit
+for memory outside the Go runtime. A run of five hours with the fix is to follow.
+
 **Nodes on hosts of their own.** `scripts/soak/ssh-nodes.sh` runs `TestSoak` with
 its nodes on three machines and can switch these off and on. It was tried for 20
 minutes with stand-ins on one machine. The gate below, 24 to 72 hours on separate
