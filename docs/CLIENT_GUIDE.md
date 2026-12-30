@@ -300,7 +300,7 @@ documents every field.
 | `Metadata.TTL`, `Metadata.RefreshInterval` | `15s`, `5s` | How long partition and leader information is trusted, and how often it is refreshed. The interval must not exceed the TTL |
 | `Security` | plaintext | `Insecure: false` plus `CACertFile`/`ServerName` for TLS; `ClientCertFile` and `ClientKeyFile` for mutual TLS; `BearerToken` or `PerRPCCredentials` when the server runs with `--auth-enabled`. `InsecureSkipVerify` is for development only |
 | `Hooks` | none | Callbacks for metrics: metadata refreshes (`OnMetadataRefresh`) and every request (`OnRequest`). A value that also implements `ErrorHook` receives errors with their `ErrorKind`, including acknowledgements the server refused |
-| `CircuitBreaker` | 5 failures, 10s, 2 recovery successes | Shared by producers of this client, per node. Pauses publishes after consecutive failures, a node that does not answer within `RequestTimeout` included; probes after the timeout and closes after `SuccessThreshold` successes. `FailureThreshold: 0` disables it. It does not gate lifecycle or consumer calls |
+| `CircuitBreaker` | 5 failures, 1s, 2 recovery successes | Shared by producers of this client, per node. Pauses publishes after consecutive failures, a node that does not answer within `RequestTimeout` included; probes after the timeout and closes after `SuccessThreshold` successes. `Timeout` is also how long publishes can go on failing once a node that was restarted leads its partitions again (10s up to v1.0.0-rc.2). `FailureThreshold: 0` disables it. It does not gate lifecycle or consumer calls |
 
 ### Publishing (`client.ProducerConfig`)
 

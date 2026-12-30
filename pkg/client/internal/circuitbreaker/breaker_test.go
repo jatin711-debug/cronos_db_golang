@@ -13,8 +13,8 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.SuccessThreshold != 2 {
 		t.Errorf("expected SuccessThreshold 2, got %d", cfg.SuccessThreshold)
 	}
-	if cfg.Timeout != 10*time.Second {
-		t.Errorf("expected Timeout 10s, got %v", cfg.Timeout)
+	if cfg.Timeout != time.Second {
+		t.Errorf("expected Timeout 1s, got %v", cfg.Timeout)
 	}
 }
 

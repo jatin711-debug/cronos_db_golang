@@ -17,6 +17,7 @@ import (
 	"github.com/jatin711-debug/cronos_db_golang/pkg/utils"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
@@ -370,6 +371,10 @@ func (c *Client) requestContext(ctx context.Context) (context.Context, context.C
 	return context.WithTimeout(ctx, c.cfg.RequestTimeout)
 }
 
+// maxReconnectDelay is the longest wait between two attempts to connect again
+// to a node that was reached before.
+const maxReconnectDelay = time.Second
+
 func buildDialOptions(cfg Config) ([]grpc.DialOption, error) {
 	transportCreds, err := buildTransportCredentials(cfg.Security)
 	if err != nil {
@@ -378,6 +383,13 @@ func buildDialOptions(cfg Config) ([]grpc.DialOption, error) {
 
 	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(transportCreds),
+		// By itself gRPC waits longer and longer between its attempts to reach
+		// a node that is gone, up to two minutes, and as long goes by after the
+		// node is back.
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff:           backoff.Config{BaseDelay: 100 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: maxReconnectDelay},
+			MinConnectTimeout: cfg.DialTimeout,
+		}),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:                cfg.KeepaliveTime,
 			Timeout:             cfg.KeepaliveTimeout,

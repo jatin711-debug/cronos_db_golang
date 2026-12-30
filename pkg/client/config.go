@@ -14,6 +14,7 @@ const (
 	defaultConnectionsPerNode = 2
 	defaultDialTimeout        = 5 * time.Second
 	defaultRequestTimeout     = 10 * time.Second
+	defaultBreakerTimeout     = 1 * time.Second
 	defaultKeepaliveTime      = 10 * time.Second
 	defaultKeepaliveTimeout   = 5 * time.Second
 	defaultMaxRecvMsgSize     = 16 * 1024 * 1024
@@ -28,6 +29,9 @@ const (
 // FailureThreshold consecutive failures the client stops sending to that node
 // for Timeout, then lets requests through again once SuccessThreshold probes
 // succeed. A FailureThreshold of 0 disables the breaker.
+//
+// Timeout is also how long publishes can go on failing after a node that was
+// restarted is back and leads its partitions again.
 type CircuitBreakerConfig = circuitbreaker.Config
 
 // RetryPolicy controls how often the producer retries a publish that failed
@@ -166,7 +170,7 @@ func DefaultConfig(bootstrapAddresses ...string) Config {
 		CircuitBreaker: circuitbreaker.Config{
 			FailureThreshold: 5,
 			SuccessThreshold: 2,
-			Timeout:          10 * time.Second,
+			Timeout:          defaultBreakerTimeout,
 		},
 	}
 }
@@ -222,7 +226,7 @@ func (c Config) withDefaults() Config {
 		out.Hooks = NopHooks{}
 	}
 	if out.CircuitBreaker.Timeout == 0 {
-		out.CircuitBreaker.Timeout = 10 * time.Second
+		out.CircuitBreaker.Timeout = defaultBreakerTimeout
 	}
 
 	return out
