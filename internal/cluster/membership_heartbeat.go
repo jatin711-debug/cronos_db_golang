@@ -163,9 +163,24 @@ func (m *Membership) sendHeartbeat(node *Node, heard bool) {
 	m.gossipConns[targetAddr] = &gossipConn{conn: newConn, opened: time.Now()}
 }
 
+// failureTimeout is how long a node may be silent before it is suspected.
+func (m *Membership) failureTimeout() time.Duration {
+	if m.config.FailureTimeout > 0 {
+		return m.config.FailureTimeout
+	}
+	return m.config.HeartbeatInterval * 5
+}
+
+// detectInterval is how often the failure detector runs: often enough that a
+// node is suspected soon after its timeout, since the partitions it led take no
+// publishes before that.
+func (m *Membership) detectInterval() time.Duration {
+	return min(m.config.HeartbeatInterval, m.failureTimeout()/5)
+}
+
 // failureDetectorLoop detects failed nodes
 func (m *Membership) failureDetectorLoop(ctx context.Context) {
-	ticker := time.NewTicker(m.config.HeartbeatInterval * 3)
+	ticker := time.NewTicker(m.detectInterval())
 	defer ticker.Stop()
 
 	for {
@@ -185,23 +200,19 @@ func (m *Membership) detectFailures() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	suspectAfter := m.config.FailureTimeout
-	if suspectAfter <= 0 {
-		suspectAfter = m.config.HeartbeatInterval * 5
-	}
+	suspectAfter := m.failureTimeout()
 	deadAfter := suspectAfter * 2
 	if m.config.SuspectTimeout > 0 {
 		deadAfter = suspectAfter + m.config.SuspectTimeout
 	}
 	now := time.Now()
 
-	// This check runs every three heartbeat intervals. When far more time
-	// than that has passed since the last one, this process was not running:
-	// frozen, suspended or starved. What it has on record about when it last
-	// heard from the others is then as old as the pause and says nothing about
-	// them, so they get a full timeout to be heard from before they are
-	// suspected.
-	paused := !m.lastDetect.IsZero() && now.Sub(m.lastDetect) > suspectAfter
+	// This check runs five times in a timeout, or more often. When half of one
+	// has passed since the last check, this process was not running: frozen,
+	// suspended or starved. What it has on record about when it last heard from
+	// the others is then as old as the pause and says nothing about them, so
+	// they get a full timeout to be heard from before they are suspected.
+	paused := !m.lastDetect.IsZero() && now.Sub(m.lastDetect) > suspectAfter/2
 	if paused {
 		log.Printf("[MEMBERSHIP] This node did not run for %v; waiting to hear from the other nodes before judging them", now.Sub(m.lastDetect).Round(time.Millisecond))
 	}

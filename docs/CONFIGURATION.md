@@ -180,7 +180,7 @@ certificates. Changing the replication factor does not create missing nodes.
 | `--raft-join` | `CRONOS_RAFT_JOIN` | empty | Parsed but unused. Join through `--cluster-seeds`; changing this value has no effect. |
 | `--virtual-nodes` | `CRONOS_VIRTUAL_NODES` | `2048` | Hash-ring positions per node. More positions spread partition ownership more evenly; nodes should agree on this value. |
 | `--heartbeat-interval` | `CRONOS_HEARTBEAT_INTERVAL` | `1s` | Time between membership heartbeats. Shorter intervals increase traffic and detect failures sooner. |
-| `--failure-timeout` | `CRONOS_FAILURE_TIMEOUT` | `5s` | Heartbeat silence before failure detection escalates. Allow for expected network pauses to avoid unnecessary leadership changes. |
+| `--failure-timeout` | `CRONOS_FAILURE_TIMEOUT` | `5s` | Silence after which a node is suspected and other nodes are elected to lead its partitions; those take no publishes until then. Allow for expected network pauses to avoid unnecessary leadership changes. |
 | `--suspect-timeout` | `CRONOS_SUSPECT_TIMEOUT` | `3s` | Time a suspected node remains suspect before it is considered dead. |
 | `--use-memberlist` | `CRONOS_USE_MEMBERLIST` | `false` | Unsupported. Setting `true` fails startup; the server uses its own membership protocol. |
 | `--clock-skew-threshold-ms` | `CRONOS_CLOCK_SKEW_THRESHOLD_MS` | `5000` | Parsed but unused; this setting currently enforces no clock-skew limit. Synchronize node clocks operationally. |

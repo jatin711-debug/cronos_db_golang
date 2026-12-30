@@ -459,11 +459,8 @@ func (l *Leader) appendToFollower(f *FollowerInfo, events []*types.Event, checks
 		// would otherwise never send anything that replaces such a tail.
 		req.LeaderLogEnd = max(l.wal.GetNextOffset(), lastSent+1)
 	}
-	// What a follower knows to be committed it can prepare to lead with. Only
-	// term-start mode proves it.
-	if l.termCommit.Load() != nil {
-		req.CommittedEnd = l.QuorumOffset() + 1
-	}
+	// What a follower knows to be committed it can prepare to lead with.
+	req.CommittedEnd = l.committedEnd()
 
 	ctx, cancel := context.WithTimeout(context.Background(), l.getReplicateTimeout())
 	defer cancel()
@@ -560,6 +557,7 @@ func (l *Leader) appendToFollower(f *FollowerInfo, events []*types.Event, checks
 	f.LastAckTS = time.Now().UnixMilli()
 	f.LastError = nil
 	f.logStartSent = max(f.logStartSent, req.GetLogStartOffset())
+	f.committedSent = max(f.committedSent, min(req.GetCommittedEnd(), matched+1))
 	recovered := f.sendFailing
 	f.sendFailing = false
 	f.mu.Unlock()

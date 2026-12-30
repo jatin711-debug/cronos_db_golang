@@ -35,7 +35,8 @@ A new epoch installs a fresh commit generation so a delayed calculation or
 cached acknowledgement cannot act as its predecessor's proof. Quorum checks
 use memory and add no per-event disk reads or fsyncs.
 
-Followers learn the boundary from `committed_end` in every append and probe. They
+Followers learn the boundary from `committed_end` in every append and probe, and
+from a probe of its own when the partition has been idle for two seconds. They
 use it to record message IDs before they lead, and for nothing else: older
 senders leave it 0, older receivers ignore it, and either way a promotion reads
 from the log what has not been recorded.

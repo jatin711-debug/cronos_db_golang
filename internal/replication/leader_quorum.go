@@ -60,6 +60,16 @@ func (l *Leader) QuorumOffset() int64 {
 	return state.next.Load() - 1
 }
 
+// committedEnd is the offset after the last entry that is known to be
+// committed, for followers: 0 when there is none, or the partition is not in
+// term-start mode, without which it is not proven.
+func (l *Leader) committedEnd() int64 {
+	if l.termCommit.Load() == nil {
+		return 0
+	}
+	return l.QuorumOffset() + 1
+}
+
 // replicaCountOffset is replication evidence, not by itself a commit proof for
 // an older-term entry. Legacy partitions retain it during rolling upgrades.
 func (l *Leader) replicaCountOffset() int64 {

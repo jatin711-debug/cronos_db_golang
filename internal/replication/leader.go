@@ -187,6 +187,9 @@ type FollowerInfo struct {
 	// logStartSent is the log start this follower was last told and
 	// acknowledged. Guarded by mu.
 	logStartSent int64
+	// committedSent is the offset through which this follower was told that
+	// the log is committed, plus one. Guarded by mu.
+	committedSent int64
 }
 
 // progressResendInterval bounds how long a follower can go without a fresh

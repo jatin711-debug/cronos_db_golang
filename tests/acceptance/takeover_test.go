@@ -29,7 +29,7 @@ func TestTakeoverDoesNotReadTheLog(t *testing.T) {
 	const (
 		topic   = "takeover"
 		batch   = 500
-		settled = 5 * time.Second  // for the followers to record what they were sent
+		settled = 10 * time.Second // for the followers to hear what is committed, and record it
 		limit   = 60 * time.Second // for a publish; a lost leader is noticed after several seconds
 	)
 	c := newCluster(t, "--segment-size=67108864", "--compaction-interval=10m", "--bloom-capacity=10000000", "--memory-limit=2147483648")

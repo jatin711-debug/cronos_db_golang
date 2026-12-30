@@ -226,7 +226,9 @@ copied the whole log to the system's temporary directory with the lock held.
   when it does not say). The follower records the message IDs of the entries
   before it, as far as its own log is known to be the leader's, so that it does
   not have to read them when it is made leader (see [Deduplication](dedup.md)).
-  Nothing is delivered or acknowledged on the strength of it.
+  Nothing is delivered or acknowledged on the strength of it. A follower that
+  has been sent nothing for two seconds is told on its own what became committed
+  since, for instance the whole log after a change of leader.
 - **Failover.** When the committed leader is dead, the Raft leader asks the
   remaining replicas where their logs end (`ReplicationService.Position`) and
   elects the most complete one. It needs `replicas - minISR + 1` answers to be

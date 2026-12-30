@@ -101,8 +101,8 @@ type Manager struct {
 	alive atomic.Pointer[aliveView]
 	// steppingDown is set once this node is being stopped; see StepDown.
 	steppingDown atomic.Bool
-	// nodeLeft is set when a node has said that it leaves, until the Raft
-	// leader has looked at what that node led.
+	// nodeLeft is set when a node has said that it leaves, or was found to be
+	// gone, until the Raft leader has looked at what that node led.
 	nodeLeft atomic.Bool
 }
 
@@ -362,6 +362,9 @@ func (m *Manager) Start() error {
 	// Signal background syncCh non-blockingly so watchMembershipEvents never
 	// stalls behind slow Raft/RPC calls.
 	rt.SetOnRebalance(func() {
+		// The ring changes when a node is suspected, among others. Another
+		// node has to lead what it led, as when a node says that it leaves.
+		m.nodeLeft.Store(true)
 		select {
 		case m.syncCh <- struct{}{}:
 		default:
@@ -582,7 +585,7 @@ func (m *Manager) performLeaderTasks() {
 }
 
 // replaceDepartedLeaders elects other leaders for the partitions of a node
-// that has said it leaves, once for each time one does.
+// that has said it leaves or was found to be gone, once for each time one does.
 func (m *Manager) replaceDepartedLeaders() {
 	if !m.nodeLeft.Load() || !m.metadataCurrent() {
 		return
