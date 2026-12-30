@@ -94,6 +94,27 @@ reorders its writes or loses those it has confirmed, so a run on the production
 disks with their power pulled remains on the
 [release requirements](PRODUCTION_RELEASE.md).
 
+## Gigabytes on every node
+
+The other tests of upgrades, lost disks and backups use a few hundred small
+events. `TestDataDrill` (`tests/acceptance/data_drill_test.go`) does the same
+with gigabytes on each of three nodes, one after another on one cluster, while
+a producer goes on: a rolling upgrade from an earlier release, a node that lost
+its disk and is filled again, a restart of every node, a backup of every node,
+and the loss of the whole cluster with a restore from those backups. In the end
+a consumer must get every event that was acknowledged before the backups, with
+its payload and not before its time, and none of those its group had finished,
+except the last of them. It reports how long each step took, and the slowest
+publishes meanwhile.
+
+```bash
+CRONOS_DRILL_GIB=4 CRONOS_UPGRADE_FROM_BINARY=/path/to/an/earlier/cronos-api \
+  go test -tags acceptance -run '^TestDataDrill$' -count=1 -v -timeout 3h ./tests/acceptance/
+```
+
+It needs about six times its size on the disk (`TMPDIR`). The nightly workflow
+runs it with 1 GiB; `drill_gib` sets another size for a run on request.
+
 ## Network faults between hosts
 
 `scripts/soak/netem.sh` adds faults on a Linux host, as root. Latency and
