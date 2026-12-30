@@ -247,6 +247,11 @@ func (m *Manager) handoffMayStart(partitionID int32, leader, target string, aliv
 	if !okLeader || !okTarget {
 		return false // one of them is not reachable yet
 	}
+	if m.config.ReplicationFactor > 1 && !leaderPos.AcceptingWrites && moreComplete(targetPos, leaderPos) {
+		// It came back without the log it had, and has nothing to hand over;
+		// replaceLeadersThatDoNotLead has another leader elected.
+		return false
+	}
 	if m.config.ReplicationFactor <= 1 {
 		return m.targetHearsMetadata(partitionID, target, alive, metadataIndex)
 	}

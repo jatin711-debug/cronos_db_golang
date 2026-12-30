@@ -57,6 +57,22 @@ image stay on v0.16.0.
 - A partition could be handed to a node that was not hearing from the cluster.
 - A dead leader was noticed up to three heartbeats late, and replaced up to two
   seconds after that.
+- A leader that lost its disk and was back within a second or two, before the
+  others had missed it, could keep its partitions from taking publishes for 30
+  seconds. The cluster was having it hand its leadership to the node it prefers,
+  which a node without the log cannot do, and elected nobody meanwhile. Now it
+  takes about five seconds, as when the node does not come back.
+- The first publishes of a new leader could wait for a follower that was being
+  filled again, for as long as that took, although another follower had the event
+  at once. A new leader now connects to its followers before it takes publishes,
+  and a publish counts as replicated as soon as enough replicas hold it.
+- With more than 64 publishes on their way to one partition, the others were
+  refused with `replication quorum not met`, although its followers kept up. That
+  happened above all after a takeover, when everybody published who had waited
+  for it. Now they wait for the followers like the rest.
+- For some milliseconds, about ten seconds after a cluster was started for the
+  first time or after the last node of an upgrade, publishes were refused with
+  the same error while the nodes changed the format of the log.
 - `cronos-admin consumer list` and `consumer lag` showed partition 0 only.
 - A leader that had been cut off, and came back after its successor had removed
   the events at the same offsets, could keep its own unaccepted events in its log.
