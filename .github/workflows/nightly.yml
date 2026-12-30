@@ -152,11 +152,11 @@ jobs:
           go build -o build/upgrade/cronos-api ./cmd/api
           git worktree add "$RUNNER_TEMP/baseline" "$baseline"
           (cd "$RUNNER_TEMP/baseline" && go build -o "$GITHUB_WORKSPACE/build/upgrade/cronos-api-baseline" ./cmd/api)
-      - name: Rolling upgrade and rollback
+      - name: Rolling upgrade and rollback, and a restore from the last release's backups
         env:
           CRONOS_BINARY: ${{ github.workspace }}/build/upgrade/cronos-api
           CRONOS_UPGRADE_FROM_BINARY: ${{ github.workspace }}/build/upgrade/cronos-api-baseline
-        run: go test -tags acceptance -count=1 -timeout 20m -v -run '^TestRollingUpgradeAndRollback$' ./tests/acceptance/
+        run: go test -tags acceptance -count=1 -timeout 20m -v -run '^TestRollingUpgradeAndRollback$|^TestClusterRestoredFromBackupsOfAnEarlierRelease$' ./tests/acceptance/
       # It takes about six times its size on the disk.
       - name: Upgrade, lost disk, backup and restore with gigabytes of data
         env:

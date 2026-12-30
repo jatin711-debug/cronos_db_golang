@@ -97,12 +97,36 @@ func backupAfter(t *testing.T, dir string, mark time.Time, within time.Duration)
 // entry. What was acknowledged after the backups is lost with the cluster;
 // that is what a backup means.
 func TestClusterRestoredFromBackups(t *testing.T) {
+	restoreFromBackups(t, "")
+}
+
+// The same, when the nodes that took the backups ran an earlier release: the
+// server CRONOS_UPGRADE_FROM_BINARY names.
+func TestClusterRestoredFromBackupsOfAnEarlierRelease(t *testing.T) {
+	previous := os.Getenv("CRONOS_UPGRADE_FROM_BINARY")
+	if previous == "" {
+		t.Skip("set CRONOS_UPGRADE_FROM_BINARY to the server of an earlier release")
+	}
+	previous, err := filepath.Abs(previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoreFromBackups(t, previous)
+}
+
+// restoreFromBackups loses a cluster that ran the server previous, "" for the
+// one under test, and restores it with the one under test.
+func restoreFromBackups(t *testing.T, previous string) {
 	const (
 		topic = "restored"
 		group = "restored-workers"
 		each  = 60
 	)
 	c := newCluster(t, "--backup-interval=3s")
+	candidate := c.binary
+	if previous != "" {
+		c.binary = previous
+	}
 	c.nodeArgs = func(n *node) []string {
 		return []string{"--backup-dir=" + filepath.Join(c.dir, "backups", n.id)}
 	}
@@ -266,6 +290,7 @@ func TestClusterRestoredFromBackups(t *testing.T) {
 		c.note(n, "restored from %s:\n%s", filepath.Base(chosen[n.id]), out)
 	}
 	step(t, "starting the nodes on the restored data")
+	c.binary = candidate
 	for _, n := range c.nodes {
 		c.start(n)
 	}
