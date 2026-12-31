@@ -17,6 +17,9 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// The tests of this file wait for what nodes do every second or two. They run in
+// parallel, each with nodes of its own, so that they do not wait one after another.
+
 // idReplicas are the replicas of a partition, which know each other's addresses.
 type idReplicas struct {
 	t       *testing.T
@@ -135,8 +138,10 @@ func (r *replicaLog) waitForIDs(what string, ids ...string) {
 // A follower that is made leader refuses it as well: it drops the event only
 // when it has recorded the ID.
 func TestMessageIDs_AFollowerKeepsThoseOfRemovedEvents(t *testing.T) {
+	t.Parallel()
 	for _, minISR := range []int{1, 2} {
 		t.Run(fmt.Sprintf("min-insync-replicas=%d", minISR), func(t *testing.T) {
+			t.Parallel()
 			r := &idReplicas{t: t, minISR: minISR}
 			a, b, c := r.open("a", t.TempDir()), r.open("b", t.TempDir()), r.open("c", t.TempDir())
 			h := r.lead(a, 1, "b", "c")
@@ -155,6 +160,7 @@ func TestMessageIDs_AFollowerKeepsThoseOfRemovedEvents(t *testing.T) {
 // A replica that is new, or lost its disk, gets the leader's log, which begins
 // after the finished events. It asks for their IDs, and refuses them as leader.
 func TestMessageIDs_AReplacedReplicaAsksForThoseOfRemovedEvents(t *testing.T) {
+	t.Parallel()
 	r := &idReplicas{t: t, minISR: 2}
 	a, b := r.open("a", t.TempDir()), r.open("b", t.TempDir())
 	h := r.lead(a, 1, "b")
@@ -186,6 +192,7 @@ func TestMessageIDs_AReplacedReplicaAsksForThoseOfRemovedEvents(t *testing.T) {
 // the others: one that lacks some itself, one that cannot answer, and one that
 // has them.
 func TestMessageIDs_ALeaderThatLacksSomeAsksTheOthers(t *testing.T) {
+	t.Parallel()
 	r := &idReplicas{t: t, minISR: 2}
 	a, b := r.open("a", t.TempDir()), r.open("b", t.TempDir())
 	h := r.lead(a, 1, "b")
@@ -220,10 +227,12 @@ func TestMessageIDs_ALeaderThatLacksSomeAsksTheOthers(t *testing.T) {
 // ID of an entry there must not count as that of a published event: its producer
 // would be told that the event is stored, and no log has it.
 func TestMessageIDs_ATailThatNobodyAcceptedBelowTheLeadersLog(t *testing.T) {
+	t.Parallel()
 	// The log of the one that comes back can be one segment, which is removed as a
 	// whole or not at all.
 	for _, segment := range []int64{1024, 1 << 20} {
 		t.Run(fmt.Sprintf("segments of %d", segment), func(t *testing.T) {
+			t.Parallel()
 			r := &idReplicas{t: t, minISR: 2}
 			a, b := r.open("a", t.TempDir()), r.open("b", t.TempDir())
 			r.segment = segment
@@ -263,6 +272,7 @@ func TestMessageIDs_ATailThatNobodyAcceptedBelowTheLeadersLog(t *testing.T) {
 // removes them. That c has recorded IDs for the offsets does not mean that it has
 // those of a's events.
 func TestMessageIDs_OffsetsThatTheFormerLeaderUsedForOtherEvents(t *testing.T) {
+	t.Parallel()
 	setUp := func(t *testing.T, alone int) (r *idReplicas, a, b, c *replicaLog, dir string) {
 		r = &idReplicas{t: t, minISR: 1}
 		dir = t.TempDir()
@@ -357,8 +367,10 @@ func TestMessageIDs_OffsetsThatTheFormerLeaderUsedForOtherEvents(t *testing.T) {
 // until it has recorded the IDs, also when the leader has nothing left to compare
 // its log with.
 func TestMessageIDs_AFollowerKeepsItsLogWhenTheLeadersIsEmpty(t *testing.T) {
+	t.Parallel()
 	for _, minISR := range []int{1, 2} {
 		t.Run(fmt.Sprintf("min-insync-replicas=%d", minISR), func(t *testing.T) {
+			t.Parallel()
 			r := &idReplicas{t: t, minISR: minISR}
 			a, b := r.open("a", t.TempDir()), r.open("b", t.TempDir())
 			h := r.lead(a, 1, "b")
@@ -375,6 +387,7 @@ func TestMessageIDs_AFollowerKeepsItsLogWhenTheLeadersIsEmpty(t *testing.T) {
 // The followers have dropped what the leader has removed. Then every node loses
 // power, and the leader's disk is lost as well.
 func TestMessageIDs_AreOnDiskBeforeAFollowerDropsTheEvents(t *testing.T) {
+	t.Parallel()
 	r := &idReplicas{t: t, minISR: 2}
 	dirs := map[string]string{"b": t.TempDir(), "c": t.TempDir()}
 	a, b, c := r.open("a", t.TempDir()), r.open("b", dirs["b"]), r.open("c", dirs["c"])
@@ -399,6 +412,7 @@ func TestMessageIDs_AreOnDiskBeforeAFollowerDropsTheEvents(t *testing.T) {
 // the followers do not confirm records where its event is. If the ID has been
 // received from another replica meanwhile, that one stays.
 func TestMessageIDs_AFailedPublishKeepsAReceivedID(t *testing.T) {
+	t.Parallel()
 	r := &idReplicas{t: t, minISR: 1}
 	a := r.open("a", t.TempDir())
 	events := orders("k", 2)
@@ -428,6 +442,7 @@ func TestMessageIDs_AFailedPublishKeepsAReceivedID(t *testing.T) {
 
 // Where no other node holds the partition, there is nobody to wait for.
 func TestMessageIDs_TheOnlyReplicaAsksNobody(t *testing.T) {
+	t.Parallel()
 	r := &idReplicas{t: t, minISR: 1}
 	a := r.open("a", t.TempDir())
 	r.publish(r.lead(a, 1), bigOrders("order", 3))
@@ -448,6 +463,7 @@ func TestMessageIDs_TheOnlyReplicaAsksNobody(t *testing.T) {
 // One stream of IDs reads a whole store, so that a node sends few at a time. The
 // others wait, and hear of it.
 func TestMessageIDs_StreamsTakeTurns(t *testing.T) {
+	t.Parallel()
 	r := &idReplicas{t: t, minISR: 2}
 	a := r.open("a", t.TempDir())
 	for range maxIDLists {

@@ -22,6 +22,7 @@ func (r *replicaLog) wantRecorded(id string, want dedup.Outcome, wantFound bool)
 // that may not have been accepted. Once it knows that they were, they are
 // refused for as long as any other, also when the log has not got them any more.
 func TestTakeover_AnIDIsRefusedAfterItsEventWasRemoved(t *testing.T) {
+	t.Parallel()
 	a, b, c := newPrunableReplica(t, "node-a"), newPrunableReplica(t, "node-b"), newPrunableReplica(t, "node-c")
 	if err := a.pm.PromoteToLeader(0, 1); err != nil {
 		t.Fatal(err)
@@ -116,6 +117,7 @@ func TestSnapshotCopy_DoesNotHoldUpThePartition(t *testing.T) {
 // A follower that has it must not keep its ID as that of an accepted publish: the
 // next leader may not have the event, and then no log has.
 func TestReplication_OneInSyncReplicaCommitsNothing(t *testing.T) {
+	t.Parallel()
 	replica := func(nodeID string) *replicaLog {
 		cfg := &types.Config{DataDir: t.TempDir(), ClusterEnabled: true, PartitionCount: 1, ReplicationFactor: 3, MinInSyncReplicas: 1, TickMS: 10, WheelSize: 100, SegmentSizeBytes: 1 << 20, IndexInterval: 1, FsyncMode: "periodic", FlushIntervalMS: 50, DedupTTLHours: 24, BloomCapacity: 1000}
 		pm := partition.NewPartitionManager(nodeID, cfg)

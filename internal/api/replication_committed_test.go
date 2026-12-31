@@ -12,6 +12,7 @@ import (
 // A follower records the message IDs of entries that the leader says are
 // committed, as far as its log is known to be the leader's.
 func TestReplication_FollowerRecordsCommittedIDs(t *testing.T) {
+	t.Parallel()
 	r := newReplicaLog(t, "node-c")
 	send := func(req *types.ReplicationAppendRequest) *types.ReplicationAppendResponse {
 		t.Helper()
