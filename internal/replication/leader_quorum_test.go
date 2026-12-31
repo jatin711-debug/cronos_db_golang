@@ -2,6 +2,7 @@ package replication
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -130,9 +131,9 @@ func TestLeader_ReplicateReturnsOnQuorumWithSlowFollower(t *testing.T) {
 	}
 }
 
-// A follower that falls further behind than the pending-send bound is skipped,
-// then repaired from the leader's WAL by a later send.
-func TestLeader_SkippedFollowerCatchesUpFromWAL(t *testing.T) {
+// What a follower's queue has no room for is sent from the leader's WAL once the
+// follower has taken the queue, without another publish.
+func TestLeader_SlowFollowerIsSentFromTheWALWhatItsQueueCannotHold(t *testing.T) {
 	wal, err := storage.NewWAL(t.TempDir(), 0, &storage.WALConfig{SegmentSizeBytes: 1 << 20, IndexInterval: 1, FsyncMode: "periodic", FlushIntervalMS: 10}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -169,17 +170,15 @@ func TestLeader_SkippedFollowerCatchesUpFromWAL(t *testing.T) {
 		publish(batch)
 	}
 
-	// The slow follower holds maxPendingSendsPerFollower batches; the rest were
-	// skipped. Once it drains, the next batch must fill the gap from the WAL.
 	close(slow.gate)
-	waitFor(t, "queued sends to drain", func() bool {
+	waitFor(t, "the batches beyond the queue", func() bool {
 		offsets, _ := slow.snapshot()
-		return len(offsets) == maxPendingSendsPerFollower*2
+		return len(offsets) == batches*2
 	})
 	publish(batches)
 
 	total := int((batches + 1) * 2)
-	waitFor(t, "skipped batches to be caught up", func() bool {
+	waitFor(t, "the next batch", func() bool {
 		offsets, _ := slow.snapshot()
 		return len(offsets) == total
 	})
@@ -191,6 +190,192 @@ func TestLeader_SkippedFollowerCatchesUpFromWAL(t *testing.T) {
 	}
 	if rejected != 0 {
 		t.Fatalf("leader should catch a known-behind follower up before appending, got %d rejected appends", rejected)
+	}
+}
+
+// More publishes at once than a follower's queue has room for wait for their
+// quorum like the others. They used to be refused at once, for want of a quorum
+// although the follower kept up.
+func TestLeader_PublishesBeyondTheQueueWaitForTheirQuorum(t *testing.T) {
+	wal, err := storage.NewWAL(t.TempDir(), 0, &storage.WALConfig{SegmentSizeBytes: 1 << 20, IndexInterval: 1, FsyncMode: "periodic", FlushIntervalMS: 10}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	follower, addr := startGatedReplServer(t, false)
+	l := NewLeader(0, 500, time.Hour, wal, 2, "leader", nil)
+	defer l.Stop()
+	if err := l.AddFollower("follower", addr); err != nil {
+		t.Fatal(err)
+	}
+
+	const publishes = maxPendingSendsPerFollower * 4
+	outcomes := make(chan error, publishes)
+	for i := range int64(publishes) {
+		events := batchAt(i, 1)
+		events[0].ScheduleTs = 1
+		durable, err := wal.AppendBatchDeferred(events)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pending, err := l.StartReplication(events)
+		if err != nil {
+			t.Fatalf("publish %d: %v", i, err)
+		}
+		go func() {
+			if err := durable.Wait(); err != nil {
+				outcomes <- err
+				return
+			}
+			outcomes <- pending.Wait(context.Background())
+		}()
+	}
+	select {
+	case err := <-outcomes:
+		t.Fatalf("a publish was answered before any follower had it: %v", err)
+	case <-time.After(3 * quorumCheckInterval):
+	}
+	close(follower.gate)
+	for range publishes {
+		select {
+		case err := <-outcomes:
+			if err != nil {
+				t.Fatalf("a publish failed although its follower took it: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("a publish got no answer")
+		}
+	}
+	offsets, rejected := follower.snapshot()
+	if len(offsets) != publishes || rejected != 0 {
+		t.Fatalf("the follower was sent %d events with %d requests rejected; want each of the %d once", len(offsets), rejected, publishes)
+	}
+}
+
+// A follower is filled from the log for a long time while another keeps up. The
+// leader does not keep a note of every publish that has been answered meanwhile,
+// and with nobody to answer them it does not take any number of publishes on.
+func TestLeader_PublishesOwedToAFollowerAreBounded(t *testing.T) {
+	wal, err := storage.NewWAL(t.TempDir(), 0, &storage.WALConfig{SegmentSizeBytes: 1 << 20, IndexInterval: 100, FsyncMode: "periodic", FlushIntervalMS: 10}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	_, fastAddr := startGatedReplServer(t, true)
+	_, busyAddr := startGatedReplServer(t, false)
+	l := NewLeader(0, 500, time.Hour, wal, 2, "leader", nil)
+	defer l.Stop()
+	l.SetReplicateTimeout(time.Minute)
+	for id, addr := range map[string]string{"fast": fastAddr, "busy": busyAddr} {
+		if err := l.AddFollower(id, addr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := int64(0)
+	start := func() (*PendingReplication, error) {
+		events := batchAt(next, 1)
+		events[0].ScheduleTs = 1
+		if err := wal.AppendBatch(events); err != nil {
+			t.Fatal(err)
+		}
+		next++
+		return l.StartReplication(events)
+	}
+	owed := func() int {
+		l.mu.RLock()
+		f := l.followers["busy"]
+		l.mu.RUnlock()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(f.owed)
+	}
+	for range 3000 {
+		pending, err := start()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := pending.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := owed(); n > 16 {
+		t.Fatalf("the leader keeps %d publishes that have all been answered", n)
+	}
+
+	// Now nobody else can answer.
+	if err := l.RemoveFollower("fast"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var waiting []*PendingReplication
+	for len(waiting) < maxOwedPerFollower+100 {
+		pending, err := start()
+		if err != nil {
+			t.Fatal(err)
+		}
+		waiting = append(waiting, pending)
+	}
+	if n := owed(); n != maxOwedPerFollower {
+		t.Fatalf("%d publishes wait for the follower, want the bound of %d", n, maxOwedPerFollower)
+	}
+	if err := waiting[len(waiting)-1].Wait(ctx); err == nil || ctx.Err() != nil {
+		t.Fatalf("a publish beyond the bound got %v", err)
+	}
+	// A publish does not outlive its request.
+	cancel()
+	for _, pending := range waiting[:maxOwedPerFollower] {
+		if err := pending.Wait(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("a publish whose request has ended got %v", err)
+		}
+	}
+	if pending, err := start(); err != nil || pending.queued != 1 {
+		t.Fatalf("there is no room for another publish after they have ended: %v", err)
+	}
+	if n := owed(); n != 1 {
+		t.Fatalf("%d publishes are kept after their requests have ended", n)
+	}
+}
+
+// A follower that is connected after a publish was sent counts for it as soon as
+// it has the event. The publish used to wait for the followers it had been sent
+// to alone: for the first publishes of a new leader that could be the one node
+// that was being filled again, and they took as long as that.
+func TestLeader_PublishCountsAFollowerConnectedAfterwards(t *testing.T) {
+	wal, err := storage.NewWAL(t.TempDir(), 0, &storage.WALConfig{SegmentSizeBytes: 1 << 20, IndexInterval: 1, FsyncMode: "periodic", FlushIntervalMS: 10}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal.Close()
+	_, stalledAddr := startGatedReplServer(t, false)
+	_, laterAddr := startGatedReplServer(t, true)
+	l := NewLeader(0, 500, 20*time.Millisecond, wal, 2, "leader", nil)
+	l.Start()
+	defer l.Stop()
+	l.SetReplicateTimeout(time.Minute)
+	if err := l.AddFollower("stalled", stalledAddr); err != nil {
+		t.Fatal(err)
+	}
+	events := batchAt(0, 1)
+	events[0].ScheduleTs = 1
+	if err := wal.AppendBatch(events); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := l.StartReplication(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.AddFollower("later", laterAddr); err != nil {
+		t.Fatal(err)
+	}
+	answer := make(chan error, 1)
+	go func() { answer <- pending.Wait(context.Background()) }()
+	select {
+	case err := <-answer:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the publish still waits for the stalled follower")
 	}
 }
 
@@ -208,6 +393,7 @@ func TestLeader_IdleLaggingFollowerIsCaughtUp(t *testing.T) {
 	slow, slowAddr := startGatedReplServer(t, false)
 
 	l := NewLeader(0, 500, 20*time.Millisecond, wal, 2, "leader", nil)
+	l.SetReplicateTimeout(300 * time.Millisecond) // the slow follower's sends fail
 	l.Start()
 	defer l.Stop()
 	if err := l.AddFollower("fast", fastAddr); err != nil {
@@ -230,13 +416,21 @@ func TestLeader_IdleLaggingFollowerIsCaughtUp(t *testing.T) {
 			t.Fatalf("replicate batch %d: %v", batch, err)
 		}
 	}
-	const batches = maxPendingSendsPerFollower + 3
+	const batches = 8
 	for batch := int64(0); batch < batches; batch++ {
 		publish(batch)
 	}
 
 	// With no further publish, only the maintenance loop can deliver the
-	// batches that were skipped while the follower was stalled.
+	// batches whose sends have failed.
+	l.mu.RLock()
+	f := l.followers["slow"]
+	l.mu.RUnlock()
+	waitFor(t, "the slow follower's sends to fail", func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.sendFailing && len(f.queued) == 0 && f.pendingSends == 0
+	})
 	close(slow.gate)
 	waitFor(t, "idle follower to be caught up", func() bool {
 		offsets, _ := slow.snapshot()

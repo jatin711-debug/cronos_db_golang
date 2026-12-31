@@ -4,42 +4,63 @@ package acceptance
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
-// Power cuts, simulated with LazyFS (https://github.com/dsrhaslab/lazyfs), a
-// FUSE filesystem that keeps written data in its own page cache until it is
-// synced and can be told to drop what was not: the data a machine loses when
-// its power goes. Killing a process, which the other tests do, loses nothing
-// the process wrote, synced or not, because the kernel still writes it out.
-// Jepsen found with LazyFS that a power cut of one node, or of all of them
-// at once, loses acknowledged writes in systems whose kill tests pass.
+// Power cuts. Killing a process, which the other tests do, loses nothing the
+// process wrote, synced or not, because the kernel still writes it out. A
+// machine that loses its power loses what was not synced. Jepsen found that a
+// power cut of one node, or of all of them at once, loses acknowledged writes
+// in systems whose kill tests pass.
 //
-// Each node keeps its data on a LazyFS mount. A cut kills a node and drops
-// its unsynced writes; the last round cuts all three at once. With
-// every_event fsync, an event is acknowledged only once a majority of the
-// replicas has synced it, so what must hold is what holds for the other
+// Each node keeps its data on a filesystem of its own that can be cut. A cut
+// kills a node and drops its unsynced writes; the last rounds cut all three at
+// once. With every_event fsync, an event is acknowledged only once a majority
+// of the replicas has synced it, so what must hold is what holds for the other
 // faults: nothing acknowledged is lost, nothing is delivered early, and the
 // replicas end with the same log.
 //
-// It needs Linux, FUSE and a LazyFS build, and is opt-in:
+// The two kinds of filesystem lose different things, and the test runs on
+// either:
+//
+//   - LazyFS (https://github.com/dsrhaslab/lazyfs), a FUSE filesystem that
+//     keeps written data in its own page cache until it is synced. It drops
+//     all data that was not, but keeps files that were created, renamed or
+//     removed without a sync of their directory.
+//   - ext4 or XFS on a loop device, shut down as xfstests does for its power
+//     failure tests: from one moment on nothing reaches the device any more,
+//     neither data nor the journal. The next mount recovers from the journal,
+//     so creations, renames, removals and file lengths can be lost as well.
+//     What the kernel had written back by itself is kept, though.
+//
+// Neither has the disk itself lie about what it has written.
+//
+// It needs Linux, and a LazyFS build with FUSE or root, and is opt-in:
 //
 //	CRONOS_LAZYFS_BIN=/path/to/lazyfs/lazyfs/build/lazyfs \
+//	  go test -tags acceptance -run '^TestPowerLoss$' -count=1 -v -timeout 40m ./tests/acceptance/
+//	sudo env PATH="$PATH" CRONOS_POWERLOSS_FS=ext4 \
 //	  go test -tags acceptance -run '^TestPowerLoss$' -count=1 -v -timeout 40m ./tests/acceptance/
 //
 // Settings (environment):
 //
-//	CRONOS_LAZYFS_BIN          the lazyfs executable (required)
+//	CRONOS_POWERLOSS_FS        ext4 or xfs: use this filesystem, as root
+//	CRONOS_LAZYFS_BIN          use LazyFS: the lazyfs executable
 //	CRONOS_LAZYFS_CONFIG       a LazyFS configuration to use instead of the one
 //	                           written here, with {{FIFO}} where the fault FIFO goes
 //	CRONOS_LAZYFS_UNMOUNT      the unmount command (fusermount3 -u, else fusermount -u)
-//	CRONOS_POWERLOSS_ROUNDS    single-node cuts before the cut of all nodes (6)
+//	CRONOS_POWERLOSS_ROUNDS    cuts of a single node, which come first (6)
+//	CRONOS_POWERLOSS_ALL_ROUNDS  cuts of all nodes at once (3): nothing that a
+//	                           node lost can come back from another
 //	CRONOS_POWERLOSS_FSYNC     the nodes' --fsync-mode (every_event); batch is the
 //	                           production default, and periodic, which acknowledges
 //	                           before it syncs, should fail: a check of the test itself
@@ -47,27 +68,34 @@ import (
 // The configuration written here follows LazyFS 0.2's default.toml; another
 // version may name its settings differently, so give it CRONOS_LAZYFS_CONFIG.
 func TestPowerLoss(t *testing.T) {
-	bin := os.Getenv("CRONOS_LAZYFS_BIN")
-	if bin == "" {
-		t.Skip("set CRONOS_LAZYFS_BIN to a LazyFS executable to run the power-loss test")
+	bin, fsType := os.Getenv("CRONOS_LAZYFS_BIN"), os.Getenv("CRONOS_POWERLOSS_FS")
+	if bin == "" && fsType == "" {
+		t.Skip("set CRONOS_LAZYFS_BIN to a LazyFS executable, or CRONOS_POWERLOSS_FS to ext4 or xfs, to run the power-loss test")
 	}
-	rounds := 6
-	if raw := os.Getenv("CRONOS_POWERLOSS_ROUNDS"); raw != "" {
-		if _, err := fmt.Sscan(raw, &rounds); err != nil || rounds < 1 {
-			t.Fatalf("CRONOS_POWERLOSS_ROUNDS=%q", raw)
+	count := func(name string, fallback int) int {
+		if raw := os.Getenv(name); raw != "" {
+			if _, err := fmt.Sscan(raw, &fallback); err != nil || fallback < 0 {
+				t.Fatalf("%s=%q", name, raw)
+			}
 		}
+		return fallback
 	}
+	rounds, allRounds := count("CRONOS_POWERLOSS_ROUNDS", 6), count("CRONOS_POWERLOSS_ALL_ROUNDS", 3)
 	fsync := "every_event"
 	if mode := os.Getenv("CRONOS_POWERLOSS_FSYNC"); mode != "" {
 		fsync = mode
 	}
 	t.Logf("nodes sync with --fsync-mode=%s", fsync)
 	c := newCluster(t, "--fsync-mode="+fsync)
-	mounts := make(map[string]*lazyMount, len(c.nodes))
+	disks := make(map[string]powerDisk, len(c.nodes))
 	for _, n := range c.nodes {
-		m := mountLazyFS(t, bin, filepath.Join(c.dir, "lazyfs-"+n.id))
-		mounts[n.id] = m
-		n.dataDir = m.dir
+		if fsType != "" {
+			m := mountLoopFS(t, fsType, filepath.Join(c.dir, "disk-"+n.id))
+			disks[n.id], n.dataDir = m, m.dir
+		} else {
+			m := mountLazyFS(t, bin, filepath.Join(c.dir, "lazyfs-"+n.id))
+			disks[n.id], n.dataDir = m, m.dir
+		}
 	}
 	// Cleanups run last first: the nodes stop before their mounts go.
 	t.Cleanup(func() {
@@ -87,11 +115,19 @@ func TestPowerLoss(t *testing.T) {
 	// does, then starts them again.
 	cut := func(nodes ...*node) {
 		t.Helper()
+		// Stopped, a node cannot act on the errors of a disk that is gone.
 		for _, n := range nodes {
-			c.kill(n)
+			c.freeze(n)
 		}
 		for _, n := range nodes {
-			mounts[n.id].dropUnsynced(t)
+			disks[n.id].cutPower(t)
+		}
+		for _, n := range nodes {
+			n.mu.Lock()
+			_ = n.cmd.Process.Kill() // ends it while it is stopped; c.kill continues it first
+			n.mu.Unlock()
+			c.kill(n)
+			disks[n.id].recover(t)
 			c.note(n, "power cut: unsynced writes dropped")
 		}
 		for _, n := range nodes {
@@ -113,14 +149,89 @@ func TestPowerLoss(t *testing.T) {
 		step(t, "power cut %d: %s", round+1, victim.id)
 		cut(victim)
 	}
-	step(t, "power cut of every node at once")
-	cut(c.nodes...)
+	for round := range allRounds {
+		step(t, "power cut of every node at once, %d", round+1)
+		cut(c.nodes...)
+	}
 
 	step(t, "power cuts done; waiting for the remaining deliveries")
 	w.stopPublishers()
 	checkDelivery(t, w)
 	w.stopConsumers()
 	checkLogs(t, c, w.topic, w.ledger, false)
+}
+
+// powerDisk is a filesystem that loses what was not synced to it.
+type powerDisk interface {
+	// cutPower is called while the node is stopped.
+	cutPower(t *testing.T)
+	// recover has the filesystem ready again. The node must have ended.
+	recover(t *testing.T)
+}
+
+// loopMount is a filesystem on a loop device.
+type loopMount struct{ dir, image, fsType string }
+
+func mountLoopFS(t *testing.T, fsType, base string) *loopMount {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Fatal("CRONOS_POWERLOSS_FS needs root, to mount and to shut a filesystem down")
+	}
+	m := &loopMount{dir: filepath.Join(base, "mnt"), image: filepath.Join(base, "image"), fsType: fsType}
+	if err := os.MkdirAll(m.dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(m.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(f.Truncate(2<<30), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	run(t, "mkfs."+fsType, "-q", m.image)
+	m.mount(t)
+	t.Cleanup(func() {
+		if mounted(m.dir) {
+			run(t, "umount", m.dir)
+		}
+	})
+	return m
+}
+
+func run(t *testing.T, name string, args ...string) {
+	t.Helper()
+	if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
+		t.Fatalf("%s %s: %v\n%s", name, strings.Join(args, " "), err, out)
+	}
+}
+
+func (m *loopMount) mount(t *testing.T) {
+	t.Helper()
+	run(t, "mount", "-t", m.fsType, "-o", "loop", m.image, m.dir)
+}
+
+// cutPower shuts the filesystem down without writing its journal out.
+func (m *loopMount) cutPower(t *testing.T) {
+	t.Helper()
+	const (
+		fsIOCShutdown  = 0x8004587d // _IOR('X', 125, __u32), of ext4 and XFS
+		shutdownNoSync = 2          // *_GOING_FLAGS_NOLOGFLUSH
+	)
+	dir, err := os.Open(m.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	flags := uint32(shutdownNoSync)
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, dir.Fd(), fsIOCShutdown, uintptr(unsafe.Pointer(&flags))); errno != 0 {
+		t.Fatalf("shut %s down: %v", m.dir, errno)
+	}
+}
+
+func (m *loopMount) recover(t *testing.T) {
+	t.Helper()
+	run(t, "umount", m.dir)
+	m.mount(t)
 }
 
 // lazyMount is a LazyFS mount: dir is where the node keeps its data, root is
@@ -172,9 +283,10 @@ func mountLazyFS(t *testing.T, bin, base string) *lazyMount {
 	return m
 }
 
-// dropUnsynced tells LazyFS to forget what was written to the mount and not
-// synced. The node must have stopped.
-func (m *lazyMount) dropUnsynced(t *testing.T) {
+func (m *lazyMount) cutPower(*testing.T) {}
+
+// recover tells LazyFS to forget what was written to the mount and not synced.
+func (m *lazyMount) recover(t *testing.T) {
 	t.Helper()
 	f, err := os.OpenFile(m.fifo, os.O_WRONLY, 0)
 	if err != nil {

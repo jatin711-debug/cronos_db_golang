@@ -283,7 +283,7 @@ This section is organized by feature area and tells you where to read first, wha
   - `internal/partition/recovery_snapshot.go`, `internal/recoverystate/file.go`
 - Main flow:
   - Partition creation wires WAL, scheduler, dedup, consumer group, dispatcher, worker.
-  - A partition start replays timers (`replayWALTimers`) only for events whose time has not come. Events already due stay in the log; each subscription reads what its group has not finished at its consumers' pace (`redriveRetained`), so a restart does not load the backlog into memory.
+  - A partition that starts, or is made leader, takes publishes first and then loads its timers in the background (`loadTimers`), only for events whose time has not come. Events already due stay in the log; each subscription reads what its group has not finished at its consumers' pace (`redriveRetained`), so a restart does not load the backlog into memory.
   - Lookup can be lazy in cluster mode via hash-derived partition IDs.
   - Manager also handles leader promotion/demotion and follower registration.
 - Reliability decisions:
@@ -477,7 +477,7 @@ flowchart LR
   - `internal/replication/follower.go` — `Follower.InstallSnapshot`, `Follower.dialCredentials`.
   - `internal/replication/mtls.go` — `MTLSConfig`, `BuildClientTLS` (re-reads certificate, key and CA when their files change), `BuildClientTLSConfig`, `BuildServerTLSConfig`.
   - `internal/replication/region.go` — `CrossRegionReplicator`, per-region batched async push (experimental).
-  - `internal/api/replication_server.go` — `ReplicationServiceHandler.Append`, `.Sync`, `.Snapshot`, `.Position`, `.LeaderReport`, `.SyncConsumerProgress`.
+  - `internal/api/replication_server.go` — `ReplicationServiceHandler.Append`, `.Sync`, `.Snapshot`, `.Position`, `.LeaderReport`, `.SyncConsumerProgress`, `.MessageIDs`.
   - `internal/api/internal_grpc_server.go` — `InternalGRPCServer` on the dedicated internal listener (default `:7947`).
   - `internal/api/crossregion_server.go` — `CrossRegionServiceServer`.
   - `internal/partition/manager.go` (plus `manager_create.go`, `manager_routing.go`, `manager_runtime.go`) — `PartitionManager.SyncPartitionFromLeader` (trigger for bulk install).

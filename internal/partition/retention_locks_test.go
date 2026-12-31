@@ -37,7 +37,7 @@ func TestPruningReadsTheLogWithoutTheLocksOfPublishes(t *testing.T) {
 			cfg.WALRelocationBytes = 1 << 20
 			pm, p := lifecyclePartition(t, cfg)
 			defer pm.Close()
-			p.replicated = replicated
+			setReplicated(p, replicated)
 			p.leader.Store(replicated)
 			if err := p.ConsumerGroup.CreateGroup("g", "a", []int32{0}); err != nil {
 				t.Fatal(err)
@@ -112,7 +112,7 @@ func TestPruningSeesWhatChangedWhileItRead(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			pm, p := lifecyclePartition(t, lifecycleConfig(t))
 			defer pm.Close()
-			p.replicated = true
+			setReplicated(p, true)
 			p.leader.Store(true)
 			if err := p.ConsumerGroup.CreateGroup("g", "a", []int32{0}); err != nil {
 				t.Fatal(err)
@@ -156,7 +156,7 @@ func TestSegmentsAreRemovedUnderTheLocksOfPublishes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			pm, p := lifecyclePartition(t, lifecycleConfig(t))
 			defer pm.Close()
-			p.replicated = true
+			setReplicated(p, true)
 			p.leader.Store(true)
 			if err := p.ConsumerGroup.CreateGroup("g", "a", []int32{0}); err != nil {
 				t.Fatal(err)

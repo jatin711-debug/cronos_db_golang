@@ -27,6 +27,9 @@ func (m *Manager) syncClusterState() {
 	alive := m.aliveNodes()
 	committedAll := store.Partitions()
 	settled := m.membershipSettled()
+	// What a node has to have heard to be given a partition: what is committed
+	// now, not the handoffs that this pass starts.
+	metadataIndex := m.MetadataIndex()
 	unanswered := make(map[string]bool)
 	for partitionID, ring := range rt.DesiredAssignments() {
 		if ring.LeaderID == "" {
@@ -89,7 +92,7 @@ func (m *Manager) syncClusterState() {
 				updated.LeaderID = ringLeader
 				updated.Replicas, updated.ISR = ring.Replicas, ring.ISR
 				placementChanged = true
-			} else if m.handoffMayStart(partitionID, existing.LeaderID, ringLeader, alive) {
+			} else if m.handoffMayStart(partitionID, existing.LeaderID, ringLeader, alive, metadataIndex) {
 				updated.State = PartitionStateRebalancing
 				updated.TransferTo = ringLeader
 				updated.TransferStartedMs = time.Now().UnixMilli()
@@ -141,8 +144,8 @@ func retiringAfter(existing PartitionInfo, replicas []string) []string {
 	return retiring
 }
 
-// electionMembers is who an election asks: the replicas and the retiring
-// former replicas.
+// electionMembers is who an election asks, and who can have message IDs that a
+// replica lacks: the replicas and the retiring former replicas.
 func electionMembers(info PartitionInfo) []string {
 	members := append([]string(nil), info.Replicas...)
 	for _, id := range info.Retiring {
@@ -171,6 +174,10 @@ type retireMark struct {
 // every acknowledged write is on minISR replicas, and the retiring ones may go.
 // The leader's position is taken in one round and compared in a later one, so
 // replicas that trail a busy leader by a little can still get past it.
+//
+// The former replicas can also be the only ones besides the leader that have the
+// message IDs of events which are not in the log any more. So the others have to
+// have those too (see knowsIDs).
 func (m *Manager) releaseRetired(store assignmentStore, alive map[string]string) {
 	need := m.config.MinInSyncReplicas - 1
 	for partitionID, info := range store.Partitions() {
@@ -201,8 +208,9 @@ func (m *Manager) releaseRetired(store assignmentStore, alive map[string]string)
 			}
 		}
 		holding := 0
-		for _, position := range m.replicaPositions(partitionID, nodes) {
-			if position.Found && !moreComplete(mark.through, position) {
+		for id, position := range m.replicaPositions(partitionID, nodes) {
+			if position.Found && !moreComplete(mark.through, position) &&
+				m.knowsIDs(partitionID, id, "the release of former replicas", alive) {
 				holding++
 			}
 		}
@@ -226,7 +234,7 @@ func (m *Manager) releaseRetired(store assignmentStore, alive map[string]string)
 // waits until the target is nearly caught up. Without replication the target
 // can only copy the partition after the leader has stopped, so it starts
 // straight away.
-func (m *Manager) handoffMayStart(partitionID int32, leader, target string, alive map[string]string) bool {
+func (m *Manager) handoffMayStart(partitionID int32, leader, target string, alive map[string]string, metadataIndex int64) bool {
 	m.mu.Lock()
 	retryAt := m.transferRetryAt[partitionID]
 	m.mu.Unlock()
@@ -239,14 +247,21 @@ func (m *Manager) handoffMayStart(partitionID int32, leader, target string, aliv
 	if !okLeader || !okTarget {
 		return false // one of them is not reachable yet
 	}
+	if m.config.ReplicationFactor > 1 && !leaderPos.AcceptingWrites && moreComplete(targetPos, leaderPos) {
+		// It came back without the log it had, and has nothing to hand over;
+		// replaceLeadersThatDoNotLead has another leader elected.
+		return false
+	}
 	if m.config.ReplicationFactor <= 1 {
-		return true
+		return m.targetHearsMetadata(partitionID, target, alive, metadataIndex)
 	}
 	// The target also has to know what the consumer groups have finished
 	// (see targetHoldsProgress). Asked here, before the leader stops taking
 	// publishes, the copy does not lengthen the handoff.
 	return leaderPos.LastOffset-targetPos.LastOffset <= transferStartLag &&
-		m.targetHoldsProgress(partitionID, leader, target, alive)
+		m.targetHoldsProgress(partitionID, leader, target, alive) &&
+		m.targetHearsMetadata(partitionID, target, alive, metadataIndex) &&
+		m.knowsIDs(partitionID, target, "the handoff to it", alive)
 }
 
 // advanceTransfers completes or abandons the handoffs in progress. A handoff

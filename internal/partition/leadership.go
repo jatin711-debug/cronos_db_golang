@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"slices"
 	"time"
@@ -192,6 +193,7 @@ func (pm *PartitionManager) SyncPartitionFromLeader(partitionID int32, leaderAdd
 			}
 			return partition.enableTermStart()
 		})
+		partition.Follower.SetInstallHook(partition.replaceLog)
 	}
 	if partition.LifecycleEnabled() || (pm.lifecycleRequired != nil && pm.lifecycleRequired(partitionID)) {
 		partition.Follower.SetRecoveryHook(recoverystate.Format, partition.applyRecoverySnapshot)
@@ -240,6 +242,15 @@ func (pm *PartitionManager) SyncPartitionFromLeader(partitionID int32, leaderAdd
 
 // PromoteToLeader promotes a local partition to leader and starts replication.
 func (pm *PartitionManager) PromoteToLeader(partitionID int32, epoch int64) error {
+	return pm.PromoteWithFollowers(partitionID, epoch, nil)
+}
+
+// PromoteWithFollowers is PromoteToLeader for a leader whose replicas are known:
+// their addresses by node ID. It is connected to all of them before it takes the
+// first publish. Followers used to be added after that, one after another, and a
+// publish that came in between was refused, or waited for the first of them
+// alone, which could be the one that was being filled again.
+func (pm *PartitionManager) PromoteWithFollowers(partitionID int32, epoch int64, followers map[string]string) error {
 	// Match incoming appends: ReplicateMu precedes the partition's mark and pm.mu.
 	// This also serializes term-start appends with ordinary publishes on an
 	// already-running leader.
@@ -265,13 +276,13 @@ func (pm *PartitionManager) PromoteToLeader(partitionID int32, epoch int64) erro
 	work := pm.settleLocked(partitionID)
 	pm.mu.Unlock()
 	defer pm.settled(partitionID, work)
-	return pm.promote(p, epoch)
+	return pm.promote(p, epoch, followers)
 }
 
 // promote makes this node the leader of a partition. The caller holds the
 // partition's ReplicateMu and has marked it (see settling), and does not hold
 // pm.mu. That is taken here only to change what others read under it.
-func (pm *PartitionManager) promote(partition *Partition, epoch int64) error {
+func (pm *PartitionManager) promote(partition *Partition, epoch int64, followers map[string]string) error {
 	partitionID := partition.ID
 	if pm.TermStartRequired(partitionID) {
 		if err := partition.enableTermStart(); err != nil {
@@ -313,12 +324,12 @@ func (pm *PartitionManager) promote(partition *Partition, epoch int64) error {
 			return err
 		}
 	}
-	err := pm.replayForPromotion(partition)
-	partition.promotions.note(time.Now(), err)
-	if err != nil {
+	if err := pm.replayForPromotion(partition); err != nil {
+		partition.promotions.note(time.Now(), err)
 		return err
 	}
 	if pm.config.ReplicationFactor <= 1 {
+		partition.DedupStore.Wake()
 		partition.leader.Store(true)
 		partition.wakeFeed()
 		return nil
@@ -369,8 +380,15 @@ func (pm *PartitionManager) promote(partition *Partition, epoch int64) error {
 		leader.Stop()
 		return err
 	}
+	for _, id := range slices.Sorted(maps.Keys(followers)) {
+		// It fails only for a leader that is stopped, and nobody else has this one.
+		if err := addFollower(leader, partitionID, id, followers[id]); err != nil {
+			log.Printf("[PARTITION] Partition %d: %v", partitionID, err)
+		}
+	}
 	leader.Start()
 	partition.replQuorum.Store(leader)
+	partition.DedupStore.Wake()
 	partition.leader.Store(true)
 	partition.wakeFeed()
 
@@ -387,7 +405,8 @@ func (pm *PartitionManager) setReplLeader(partition *Partition, leader *replicat
 }
 
 // replayForPromotion starts a partition that is not running yet, and has one
-// that is about to lead schedule its log and know the message IDs in it.
+// that is about to lead know the message IDs in its log. The timers of the
+// events in it follow in the background (loadTimers).
 func (pm *PartitionManager) replayForPromotion(partition *Partition) error {
 	wasStarted := partition.started
 	if wasStarted && partition.IsLeader() {
@@ -402,20 +421,21 @@ func (pm *PartitionManager) replayForPromotion(partition *Partition) error {
 	if partition.IsLeader() {
 		return nil
 	}
-	// A start has walked the log for its timers, unless the partition is
-	// replicated, and has recovered the dedup store either way: the walk and
-	// the recovery are needed here only for a partition that was running.
-	if wasStarted || partition.replicated {
-		if err := pm.replayWALTimers(partition); err != nil {
-			return err
-		}
-	}
+	// A start has recovered the message IDs, and loads the timers unless the
+	// partition is replicated: both are needed here only for a partition that
+	// was running.
 	if wasStarted {
-		if err := pm.recoverDedupFromWAL(partition); err != nil {
+		if err := pm.recoverDedup(partition); err != nil {
 			return err
 		}
 	}
-	return partition.GetReplayError()
+	if err := partition.GetReplayError(); err != nil {
+		return err
+	}
+	if wasStarted || partition.replicated {
+		return pm.loadTimers(partition)
+	}
+	return nil
 }
 
 // AddFollower adds a follower to a local leader partition.
@@ -433,6 +453,10 @@ func (pm *PartitionManager) AddFollower(partitionID int32, followerID string, fo
 		return fmt.Errorf("partition %d is not a leader", partitionID)
 	}
 
+	return addFollower(leader, partitionID, followerID, followerAddr)
+}
+
+func addFollower(leader *replication.Leader, partitionID int32, followerID, followerAddr string) error {
 	// The cluster's reconcile loop calls this every few seconds for every
 	// follower; only one that is new is worth a line in the log.
 	known := slices.Contains(leader.FollowerIDs(), followerID)
@@ -511,6 +535,9 @@ func (pm *PartitionManager) demoteLocked(partition *Partition) {
 	if err := partition.resetSchedule(); err != nil {
 		log.Printf("[PARTITION] Partition %d: clearing the schedule on demotion failed: %v", partition.ID, err)
 	}
+	if partition.replicated {
+		partition.DedupStore.Rest()
+	}
 
 	log.Printf("[PARTITION] Partition %d demoted from leader", partition.ID)
 }
@@ -553,6 +580,51 @@ type ReplicaPosition struct {
 	// replication.Leader.ProgressFollowers).
 	ProgressReported  bool
 	ProgressFollowers []string
+	// MetadataIndex is how far the node has applied the cluster metadata: the
+	// index of the last change, -1 while it knows that it is behind, and 0
+	// from a node that does not report it.
+	MetadataIndex int64
+	// IDsNext is the offset after the last entry whose message ID, with those
+	// before it, the replica has recorded; -1 while it does not know, and 0
+	// from a node that does not report it.
+	IDsNext int64
+	// IDsMissing is above zero while the replica is about to get IDs of entries
+	// that were removed from the log: one more than the number of parts it has
+	// been sent so far.
+	IDsMissing int64
+}
+
+// SetMetadataIndex supplies what position replies say of how far this node has
+// applied the cluster metadata.
+func (pm *PartitionManager) SetMetadataIndex(index func() int64) {
+	pm.mu.Lock()
+	pm.metadataIndex = index
+	pm.mu.Unlock()
+}
+
+// ReplicaMetadataIndex asks the node at addr ("" for this node) how far it has
+// applied the cluster metadata (see ReplicaPosition.MetadataIndex). It is told
+// with the position of a partition, whichever that is.
+func (pm *PartitionManager) ReplicaMetadataIndex(ctx context.Context, addr string, partitionID int32) (int64, error) {
+	if addr == "" {
+		return pm.LocalReplicaPosition(partitionID).MetadataIndex, nil
+	}
+	position, err := pm.RemoteReplicaPosition(ctx, addr, partitionID)
+	return position.MetadataIndex, err
+}
+
+// ReplicaRecordedIDs asks the node at addr ("" for this node) up to which entry
+// of a partition's log it has recorded the message IDs (see
+// ReplicaPosition.IDsNext), which entries its log holds, and whether it waits
+// for IDs of earlier ones (see ReplicaPosition.IDsMissing).
+func (pm *PartitionManager) ReplicaRecordedIDs(ctx context.Context, addr string, partitionID int32) (next, first, last, missing int64, err error) {
+	var position ReplicaPosition
+	if addr == "" {
+		position = pm.LocalReplicaPosition(partitionID)
+	} else if position, err = pm.RemoteReplicaPosition(ctx, addr, partitionID); err != nil {
+		return 0, 0, -1, 0, err
+	}
+	return position.IDsNext, position.LogStart, position.LastOffset, position.IDsMissing, nil
 }
 
 // SetWritableCheck supplies the cluster's view of whether this node may accept
@@ -570,12 +642,17 @@ func (pm *PartitionManager) SetWritableCheck(writable func(partitionID int32) bo
 // taking publishes and none is still in flight. Publishes announce themselves
 // before they check writability, so that answer is final until the node is
 // made writable again, and the position returned with it is where the log
-// ends.
+// ends. Only the start record of a later epoch can still follow, which a leader
+// appends when it hears of that, although it takes no publishes.
 func (pm *PartitionManager) LocalReplicaPosition(partitionID int32) ReplicaPosition {
 	pm.rLockSettled(partitionID)
 	partition, exists := pm.partitions[partitionID]
-	writable := pm.writable
+	writable, metadataIndex := pm.writable, pm.metadataIndex
 	pm.mu.RUnlock()
+	metadata := int64(0)
+	if metadataIndex != nil {
+		metadata = metadataIndex()
+	}
 	if !exists && pm.partitionOnDisk(partitionID) {
 		// After a restart a node holds its partitions on disk until something
 		// uses them. Answering "nothing here" for those would let an election
@@ -589,7 +666,7 @@ func (pm *PartitionManager) LocalReplicaPosition(partitionID int32) ReplicaPosit
 		}
 	}
 	if !exists || partition.Wal == nil {
-		return ReplicaPosition{LastOffset: -1}
+		return ReplicaPosition{LastOffset: -1, MetadataIndex: metadata}
 	}
 	// Order matters: writability first, then publishes in flight.
 	accepting := partition.IsLeader()
@@ -604,6 +681,9 @@ func (pm *PartitionManager) LocalReplicaPosition(partitionID int32) ReplicaPosit
 		Epoch:           partition.Epoch(),
 		AcceptingWrites: accepting,
 		LogStart:        partition.Wal.GetFirstOffset(),
+		MetadataIndex:   metadata,
+		IDsNext:         partition.dedupNext.Load(),
+		IDsMissing:      partition.idsMissing.Load(),
 	}
 	if leader := partition.replQuorum.Load(); leader != nil && partition.IsLeader() {
 		position.ProgressFollowers, position.ProgressReported = leader.ProgressFollowers()
@@ -748,6 +828,9 @@ func (pm *PartitionManager) remoteReplicaPosition(ctx context.Context, addr stri
 
 		ProgressReported:  resp.GetProgressReported(),
 		ProgressFollowers: resp.GetProgressFollowers(),
+		MetadataIndex:     resp.GetMetadataIndex(),
+		IDsNext:           resp.GetMessageIdsNext(),
+		IDsMissing:        resp.GetMessageIdsMissing(),
 	}, nil
 }
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -103,7 +105,7 @@ func TestDedupRecoveryFailureBlocksStartupAndAdmission(t *testing.T) {
 	}
 	original := p.DedupStore
 	defer original.Close()
-	p.DedupStore = dedup.NewManager(brokenRecoveryStore{dedup.NewMemoryStore()})
+	swapDedupStore(p, dedup.NewManager(brokenRecoveryStore{dedup.NewMemoryStore()}))
 	if err := pm.startPartitionInternal(p); err == nil {
 		t.Fatal("startup ignored recovery failure")
 	}
@@ -243,6 +245,14 @@ func TestDedupRecoveryAfterItsCheckpointWasPruned(t *testing.T) {
 	if at := checkpoint(p); at != done.Offset {
 		t.Fatalf("checkpoint at offset %d, want %d", at, done.Offset)
 	}
+	files, err := filepath.Glob(filepath.Join(p.DataDir, "dedup_*", "recovery.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("checkpoint file: %v, %v", files, err)
+	}
+	crashed, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
 	later := appendMaintenanceEvent(t, p, "later", "a", future, 2048)
 	if err := p.ConsumerGroup.CommitDelivery("g", 0, []*types.Event{done}); err != nil {
 		t.Fatal(err)
@@ -257,12 +267,17 @@ func TestDedupRecoveryAfterItsCheckpointWasPruned(t *testing.T) {
 		}
 	}
 	stop(pm)
+	// As if the node had crashed before it wrote another checkpoint.
+	if err := os.WriteFile(files[0], crashed, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	_, p = start()
 	for _, e := range []*types.Event{waiting, later} {
-		stored, exists, err := p.DedupStore.GetOffset(dedup.EventKey(e))
-		if err != nil || !exists || stored != dedup.AppendedAt(e.Offset) {
-			t.Fatalf("claim of %s after a full scan: %d %v %v", e.MessageId, stored, exists, err)
+		// Appended, or accepted if it has been settled since.
+		outcome, offset, found, err := p.DedupStore.Outcome(dedup.EventKey(e))
+		if err != nil || !found || outcome == dedup.Claimed || offset != e.Offset {
+			t.Fatalf("claim of %s after a full scan: %v at %d, %v, %v", e.MessageId, outcome, offset, found, err)
 		}
 	}
 	if at := checkpoint(p); at != later.Offset {

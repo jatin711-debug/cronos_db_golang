@@ -3,6 +3,7 @@ package partition
 import (
 	"fmt"
 	"log"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -132,14 +133,15 @@ const (
 
 // promotionPacing spaces out promotions that fail on the log.
 //
-// A promotion walks the whole log for its timers. The recovery that follows a
-// failed one does not: a replica that does not lead has nothing to schedule, so
-// it is fit to follow again although the log still cannot be read to its end.
-// The cluster asks for the promotion every few seconds as long as this node is
-// the committed leader, and with a record that cannot be read each of them
-// walked the log up to there, while this node took up and gave up no other
-// partition.
+// A leader walks the whole log for its timers. The recovery that follows a
+// failed walk does not: a replica that does not lead has nothing to schedule,
+// so it is fit to follow again although the log still cannot be read to its
+// end. The cluster asks for the promotion every few seconds as long as this
+// node is the committed leader, and with a record that cannot be read each of
+// them walked the log up to there. So a promotion counts as a success only once
+// the timers are loaded.
 type promotionPacing struct {
+	mu       sync.Mutex
 	failures int
 	next     time.Time
 	last     error
@@ -147,6 +149,8 @@ type promotionPacing struct {
 
 // wait returns an error while it is too early for another attempt.
 func (p *promotionPacing) wait(now time.Time) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if left := p.next.Sub(now); left > 0 {
 		return fmt.Errorf("%d promotions in a row failed; the next attempt is in %v: %w", p.failures, left.Round(time.Second), p.last)
 	}
@@ -156,8 +160,10 @@ func (p *promotionPacing) wait(now time.Time) error {
 // note records how reading the log for a promotion ended. The first failure
 // costs no pause: most often one read has failed once.
 func (p *promotionPacing) note(now time.Time, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if err == nil {
-		*p = promotionPacing{}
+		p.failures, p.next, p.last = 0, time.Time{}, nil
 		return
 	}
 	p.failures++

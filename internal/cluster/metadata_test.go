@@ -255,9 +255,12 @@ func TestFSMRestore_ReportsChangesTheSnapshotCarries(t *testing.T) {
 }
 
 type fakeMetadata struct {
+	index   uint64
 	mu      sync.Mutex
 	current bool
 }
+
+func (f *fakeMetadata) MetadataIndex() uint64 { return f.index }
 
 func (f *fakeMetadata) MetadataCurrent() bool {
 	f.mu.Lock()

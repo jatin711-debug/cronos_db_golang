@@ -592,6 +592,14 @@ two that are left. Production mode refuses to start a node without
 `--cluster-seeds`, because such a node creates a cluster whenever it has no
 state.
 
+Before you replace the next one, wait until the new node has the message IDs of
+the events that are not in the logs any more:
+`cronos_dedup_missing_offsets` is 0 for all its partitions. It asks the other
+nodes for them, and until then it can accept such an event a second time if it is
+made leader and the event is published again. A planned handoff waits for it. If
+the value stays above 0 for minutes, another replica of the partition is down:
+start it or remove it from the cluster.
+
 Take the node out of the cluster before you give it an empty disk: stop it,
 run `cronos-admin cluster remove-node <node-id>` as below, and start it with
 the new disk. It joins like a new node. A node that comes back empty without
@@ -801,6 +809,12 @@ node creates it again at its next start, if there is room for it and 256 MiB
 besides. On Linux the space is allocated with `fallocate`; on a filesystem
 that compresses data, a ballast may reserve less than its size.
 
+A node does not start on a disk that something else has filled completely: to
+open its stores it has to write 64 KiB for each partition. It ends with an
+error that says so and names the ballast, if there is one. Nothing is damaged.
+Free any space and start it again: with little of it the node delivers and
+refuses publishes, until the disk is below its limit.
+
 ## Events scheduled far ahead
 
 The log is removed from its start only, so an event that is not due yet keeps
@@ -850,18 +864,20 @@ second; the last column says what they do not show.
 
 | Promise | Checked by | Not shown |
 |---|---|---|
-| A publish that was acknowledged survives the loss of any one node (replication factor 3, two in-sync replicas, fsync `batch` or `every_event`) | `TestFaultCampaign`: a leader killed, a follower killed, a leader frozen and released, every node restarted, a node replaced with an empty one and killed while it is refilled, the whole cluster killed | Two nodes' disks lost together; loss of power on a real machine (the tests kill processes) |
+| A publish that was acknowledged survives the loss of any one node (replication factor 3, two in-sync replicas, fsync `batch` or `every_event`) | `TestFaultCampaign`: a leader killed, a follower killed, a leader frozen and released, every node restarted, a node replaced with an empty one and killed while it is refilled, the whole cluster killed | Two nodes' disks lost together; loss of power on a real machine. `TestPowerLoss` drops what was not synced, on a filesystem of its own and on ext4 and XFS, but not what is in a disk's cache |
 | The same holds when the network between the nodes fails while all of them keep running, and a node that is cut off acknowledges nothing | `TestNetworkPartitions`: links cut between three containers of the image: a leader alone, one link down, each node alone in turn, every link down | Slow or lossy links, as opposed to dead ones; outages longer than a minute; more than one machine |
 | Every acknowledged event is delivered at least once, and never before its time | The ledger of the same test, and of the restore and overload tests | Exactly once: after a failover some events are delivered again |
 | The replicas of a partition hold the same log | `TestFaultCampaign` compares them entry for entry | |
-| A partition takes publishes again within 90 seconds of its leader's death | The bound the campaign enforces | Typical times; behavior under load |
+| A partition takes publishes again within 90 seconds of its leader's death, however long its log is | The bound the campaign enforces; `TestTakeoverDoesNotReadTheLog` checks that the new leader does not read the log first. Measured there: 5 to 6 seconds, of which 5 are `--failure-timeout` | Behavior under load; a replica that is elected before it has recorded the message IDs in its log, because it was filled a moment ago or its leader was older than 1.0, reads them first: about a second for half a million |
 | Any node, the first included, can be replaced with an empty one | `TestFaultCampaign`, `TestFirstNodeReplaced`, the kind job on the chart | Two at once |
+| A message ID is refused for `--dedup-ttl`, whichever node leads by then, also after its event was delivered and removed | `TestMessageIDsOutliveTheNodesThatRecordedThem`: the three nodes are replaced one after the other, then every event is published again | A replica that is elected before it has the IDs it asks the others for (`cronos_dedup_missing_offsets` above 0) |
 | A node that is lost for good is removed, and no longer counts towards a majority (since `v0.6.0-rc.4`) | `TestLostNodeIsRemoved`: one of four nodes lost and removed through `cronos-admin`, then a second node killed | Growing the cluster with connected clients is not covered by this test; `TestClientsFindTheOtherNodesThroughPartitionMetadata` shows a client given one node publishing to the leaders of every partition through the addresses metadata gives it |
 | Dead letters survive the loss of the partition's leader, can be delivered again by the next one, and do not come back; nor does a consumer group that was deleted | `TestDeadLettersAreRetriedAfterAFailover`: a consumer fails its events, the leader is killed, `cronos-admin` retries them and deletes the group, and leadership moves once more. `TestFailedEventsAreNotLostWhenTheirLeaderDiesAtOnce`: the leader is killed before the others have its dead letters, and the next one delivers those events again | |
 | A cluster that is lost entirely comes back from its nodes' backups with everything acknowledged before the earliest of them | `TestClusterRestoredFromBackups` | Restore to a point between backups; getting backups off the node, which is the operator's to arrange |
 | Producers that outrun the cluster are refused, and no node dies of it | `TestOverloadIsRefusedAndSurvived` | Load at production sizes |
 | A node comes back with more waiting for consumers than it has memory, and delivers it (since `v0.6.0-rc.4`) | `TestRestartWithABacklogLargerThanMemory`; `TestRestartInContainersWithABacklogLargerThanTheirMemory`, with a limit of 384 MiB that the kernel enforces and a backlog of 1 GiB | Backlogs beyond a gigabyte; future events under production load. `v0.7.0` adds a separate scheduler payload budget for future events |
 | Traffic between nodes is encrypted and only nodes that hold the cluster's certificate take part | `TestTransportTLS_*`, the kind job | |
+| A rolling upgrade, a lost disk, and a restore from backups also work with gigabytes on every node | `TestDataDrill`, every night with 1 GiB on each node, from the last release | More than was run (see the [validation record](PRODUCTION_VALIDATION.md)); machines of their own |
 | Certificates and their CA are replaced without a restart, and the HTTP port is served over TLS (since `v0.6.0-rc.4`) | `TestCertificatesAndTheirCAReplacedWhileRunning` on three running nodes; `TestNodes_ReplaceCertificatesAndTheirCAWhileRunning`, `TestCredentials_VerifyAgainstTheCAOfTheMoment`, `TestBuildHTTPTLSConfig_ServesTheHTTPPortOverTLS`; the kind job asks the HTTP port over TLS and checks that it does not answer without | The certificate of the client port and of the HTTP port replaced under load; a certificate that expires while a connection is open |
 | One tenant cannot read, replay or acknowledge another's events | `TestIsolation_*` | |
 

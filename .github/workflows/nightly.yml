@@ -3,7 +3,9 @@ name: nightly-acceptance
 # Every night, on the default branch: the acceptance tests several times over.
 # A fault that shows once in a few runs is not found by the one run a change
 # gets, and the faults these tests make are of that kind. With them run a
-# rolling upgrade from the last release and back, and power cuts on LazyFS.
+# rolling upgrade from the last release and back, the data drill (upgrade, lost
+# disk, backup and restore with a gigabyte on each node), and power cuts on
+# LazyFS, ext4 and XFS.
 # It also runs on request, for any branch:
 #   gh workflow run nightly.yml --ref <branch>
 #
@@ -12,6 +14,11 @@ name: nightly-acceptance
 # v0.13.1 compressed soak, once with the baseline release's server and once
 # with the branch's, on the same runner, and a table of how each did:
 #   gh workflow run nightly.yml --ref <branch> -f catchup_ab=true
+#
+# With long_soak it runs only the long soak: nearly five hours, as long as a
+# hosted runner allows, on three runners at once. It is too long for every
+# night and is run for a release:
+#   gh workflow run nightly.yml --ref <branch> -f long_soak=true
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -42,19 +49,31 @@ on:
         required: false
         default: false
         type: boolean
+      long_soak:
+        description: Run only the long soak (nearly five hours)
+        required: false
+        default: false
+        type: boolean
+
+      drill_gib:
+        description: Payload each node holds in the data drill, in GiB
+        required: false
+        default: "1"
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: nightly-acceptance-${{ github.ref }}
+  # A push or a night does not stop a long soak.
+  group: nightly-acceptance-${{ github.ref }}${{ inputs.long_soak && '-long-soak' || '' }}
   cancel-in-progress: true
 
 jobs:
   # Three server processes: killed, frozen, restarted, restored from backups,
   # flooded, and restarted with a backlog larger than their memory.
   processes:
-    if: ${{ !inputs.catchup_ab }}
+    if: ${{ !inputs.catchup_ab && !inputs.long_soak }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -82,7 +101,7 @@ jobs:
   # Three containers of the image: links cut between them, and a memory limit
   # that the kernel enforces.
   containers:
-    if: ${{ !inputs.catchup_ab }}
+    if: ${{ !inputs.catchup_ab && !inputs.long_soak }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -110,9 +129,9 @@ jobs:
   # A rolling upgrade from the last release to this commit, a rollback to it
   # on data this commit has written, and an upgrade again, under load.
   upgrade:
-    if: ${{ !inputs.catchup_ab }}
+    if: ${{ !inputs.catchup_ab && !inputs.long_soak }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
       CGO_ENABLED: "0"
       CRONOS_ACCEPTANCE_ARTIFACTS: ${{ github.workspace }}/build/upgrade-logs
@@ -133,11 +152,26 @@ jobs:
           go build -o build/upgrade/cronos-api ./cmd/api
           git worktree add "$RUNNER_TEMP/baseline" "$baseline"
           (cd "$RUNNER_TEMP/baseline" && go build -o "$GITHUB_WORKSPACE/build/upgrade/cronos-api-baseline" ./cmd/api)
-      - name: Rolling upgrade and rollback
+      - name: Rolling upgrade and rollback, and a restore from the last release's backups
         env:
           CRONOS_BINARY: ${{ github.workspace }}/build/upgrade/cronos-api
           CRONOS_UPGRADE_FROM_BINARY: ${{ github.workspace }}/build/upgrade/cronos-api-baseline
-        run: go test -tags acceptance -count=1 -timeout 50m -v -run '^TestRollingUpgradeAndRollback$' ./tests/acceptance/
+        run: go test -tags acceptance -count=1 -timeout 20m -v -run '^TestRollingUpgradeAndRollback$|^TestClusterRestoredFromBackupsOfAnEarlierRelease$' ./tests/acceptance/
+      # It takes about six times its size on the disk.
+      - name: Upgrade, lost disk, backup and restore with gigabytes of data
+        env:
+          CRONOS_BINARY: ${{ github.workspace }}/build/upgrade/cronos-api
+          CRONOS_UPGRADE_FROM_BINARY: ${{ github.workspace }}/build/upgrade/cronos-api-baseline
+          CRONOS_DRILL_GIB: ${{ inputs.drill_gib || '1' }}
+        run: |
+          set -euo pipefail
+          df -h / /mnt
+          # The runner's second disk, where it has one, is the roomier.
+          if mountpoint -q /mnt; then
+            sudo install -d -o "$(id -u)" /mnt/drill
+            export TMPDIR=/mnt/drill
+          fi
+          go test -tags acceptance -count=1 -timeout 80m -v -run '^TestDataDrill$' ./tests/acceptance/
       - name: Keep the node logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -150,7 +184,7 @@ jobs:
   # Power cuts: each node's data on LazyFS, which drops what was not synced
   # (docs/FAULT_TESTING.md), with both durable fsync modes.
   power-loss:
-    if: ${{ !inputs.catchup_ab }}
+    if: ${{ !inputs.catchup_ab && !inputs.long_soak }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -192,13 +226,59 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  # Power cuts again, with each node's data on ext4 or XFS: these lose the
+  # creations, renames and lengths of files as well, which LazyFS keeps, and
+  # recover from their journals.
+  power-loss-disk:
+    if: ${{ !inputs.catchup_ab && !inputs.long_soak }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CGO_ENABLED: "0"
+      CRONOS_BINARY: ${{ github.workspace }}/build/power-loss-disk/cronos-api
+      CRONOS_ACCEPTANCE_ARTIFACTS: ${{ github.workspace }}/build/power-loss-disk-logs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build the server and the test
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends xfsprogs
+          mkdir -p "$(dirname "$CRONOS_BINARY")"
+          go build -o "$CRONOS_BINARY" ./cmd/api
+          go test -c -tags acceptance -o build/power-loss-disk/acceptance.test ./tests/acceptance
+      - name: Power cuts of ext4 and XFS, with every_event and batch fsync
+        working-directory: tests/acceptance
+        run: |
+          set -euo pipefail
+          for fs in ext4 xfs; do
+            for mode in every_event batch; do
+              # Mounting a filesystem and shutting it down takes root. The
+              # runner's sudo passes on no environment, not even with -E.
+              sudo env CRONOS_BINARY="$CRONOS_BINARY" CRONOS_ACCEPTANCE_ARTIFACTS="$CRONOS_ACCEPTANCE_ARTIFACTS" \
+                CRONOS_POWERLOSS_FS=$fs CRONOS_POWERLOSS_FSYNC=$mode \
+                ../../build/power-loss-disk/acceptance.test -test.run '^TestPowerLoss$' -test.v -test.timeout 25m
+            done
+          done
+      - name: Keep the node logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-power-loss-disk-node-logs
+          path: build/power-loss-disk-logs
+          retention-days: 14
+          if-no-files-found: ignore
+
   # The soak's remote mode (CRONOS_SOAK_REMOTE), against three nodes that
   # scripts/soak/local-remote-node.sh runs as processes of this runner: a
   # short, light run of the disruptions that act on nodes by command (lost,
   # frozen, replaced), so that the driver for a soak on separate hosts keeps
   # working.
   remote-soak:
-    if: ${{ !inputs.catchup_ab }}
+    if: ${{ !inputs.catchup_ab && !inputs.long_soak }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -349,3 +429,88 @@ jobs:
             build/catchup-ab/cronos-api-*
           retention-days: 14
           if-no-files-found: warn
+
+  # The long soak. Memory that grows shows only in a process that lives for
+  # hours: the soak fails a node whose resident memory climbs by more than
+  # 16 MiB an hour over a lifetime of at least four. So the steady legs leave
+  # out the disruptions that end a process, one for each build of the
+  # duplicate check (the image has the Rust one, the binaries the Go one), and
+  # the third leg does all seven. The load is that of the separate-host soak
+  # of 2026-12-01. The nodes share the runner, so this does not replace a run
+  # on separate hosts.
+  long-soak:
+    name: long-soak (${{ matrix.leg }})
+    if: ${{ inputs.long_soak }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: steady-rust
+            cgo: "1"
+            only: "2,4,5"
+          - leg: steady-go
+            cgo: "0"
+            only: "2,4,5"
+          - leg: disruptions
+            cgo: "1"
+            only: ""
+    env:
+      LD_LIBRARY_PATH: ${{ github.workspace }}/internal/dedup/rust/target/release
+      CRONOS_BINARY: ${{ github.workspace }}/build/long-soak/cronos-api
+      CRONOS_ACCEPTANCE_ARTIFACTS: ${{ github.workspace }}/build/long-soak/logs
+      CRONOS_SOAK_OUT: ${{ github.workspace }}/build/long-soak/report
+      CRONOS_SOAK_DURATION: 285m
+      CRONOS_SOAK_ONLY: ${{ matrix.only }}
+      CRONOS_SOAK_WARMUP: 30m
+      CRONOS_SOAK_WINDOW: 15m
+      CRONOS_SOAK_RATE: "100"
+      CRONOS_SOAK_BURST_RATE: "500"
+      CRONOS_SOAK_SEED: "100000"
+      CRONOS_SOAK_SEGMENT_MIB: "8"
+      CRONOS_SOAK_NODE_MEMORY_MIB: "384"
+      CRONOS_SOAK_PPROF: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build the server and the soak
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path internal/dedup/rust/Cargo.toml
+          mkdir -p "$(dirname "$CRONOS_BINARY")"
+          CGO_ENABLED=${{ matrix.cgo }} go build -o "$CRONOS_BINARY" ./cmd/api
+          CGO_ENABLED=0 go test -c -tags acceptance -o build/long-soak/acceptance.test ./tests/acceptance
+          # The nodes' data goes on the runner's larger disk.
+          sudo mkdir -p /mnt/long-soak && sudo chown "$(id -u):$(id -g)" /mnt/long-soak
+          nproc; free -m; df -h / /mnt
+      - name: Soak
+        working-directory: tests/acceptance
+        env:
+          TMPDIR: /mnt/long-soak
+        run: |
+          set -o pipefail
+          ../../build/long-soak/acceptance.test -test.run '^TestSoak$' -test.v -test.timeout 345m 2>&1 | tee ../../build/long-soak/soak.log
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Long soak, ${{ matrix.leg }} ($(git rev-parse --short HEAD))"
+            echo '```'
+            grep -E 'soak_test.go|remote_test.go|^--- |^(PASS|FAIL)' build/long-soak/soak.log | cut -c1-400 | tail -60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          df -h / /mnt
+      - name: Keep the report, the profiles and the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: long-soak-${{ matrix.leg }}
+          path: |
+            build/long-soak/soak.log
+            build/long-soak/report
+            build/long-soak/logs
+          retention-days: 30
+          if-no-files-found: ignore

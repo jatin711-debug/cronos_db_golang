@@ -25,13 +25,9 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 	// not before. Until then it delivers nothing, the log may still change,
 	// and a timer holds its event: scheduled on every replica, the events that
 	// wait to come due were held in memory once for each of them.
-	if !partition.replicated {
-		if err := pm.replayWALTimers(partition); err != nil {
-			return err
-		}
-	} else {
+	if partition.replicated {
 		// Replicated partitions only schedule timers once promoted to leader
-		// (which runs replayWALTimers). Clear any pre-crash cold-store entries
+		// (which runs loadTimers). Clear any pre-crash cold-store entries
 		// left on disk so a follower's hydrator never loops over stale or
 		// compacted offsets.
 		if err := pm.clearSchedule(partition); err != nil {
@@ -46,6 +42,11 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 	}
 	if err := partition.GetReplayError(); err != nil {
 		return err // what was read has failed the log
+	}
+	if !partition.replicated {
+		if err := pm.loadTimers(partition); err != nil {
+			return err
+		}
 	}
 	partition.started = true
 
@@ -102,30 +103,6 @@ func (pm *PartitionManager) startPartitionInternal(partition *Partition) error {
 					pm.backpressureMgr.PaceRuntime()
 				}
 				partition.runCompaction()
-			case <-partition.deliveryQuit:
-				return
-			}
-		}
-	})
-
-	// Start dedup pruning loop (runs every hour)
-	partition.background.Add(1)
-	utils.GoSafe("partition-dedup-prune-loop", func() {
-		defer partition.background.Done()
-		ticker := time.NewTicker(1 * time.Hour)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ticker.C:
-				if partition.DedupStore != nil {
-					pruned, err := partition.DedupStore.PruneExpired()
-					if err != nil {
-						log.Printf("[Partition %d] Dedup prune error: %v", partition.ID, err)
-					} else if pruned > 0 {
-						log.Printf("[Partition %d] Pruned %d expired dedup entries", partition.ID, pruned)
-					}
-				}
 			case <-partition.deliveryQuit:
 				return
 			}

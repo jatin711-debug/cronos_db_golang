@@ -319,7 +319,7 @@ become two events — and must never be silently swallowed either.
   touching the disk. Only a "maybe seen" is looked up in the exact store
   (Pebble), because a bloom filter can be wrong in that direction and never in
   the other. The filter is derived data: it is rebuilt from the store at
-  startup and when it has really filled up, and until a rebuild finishes every
+  startup, when a node is made leader, and when it has really filled up, and until a rebuild finishes every
   check goes to the store. See [`bloom_store.go`](../../internal/dedup/bloom_store.go).
 - **IDs are scoped to a topic.** The key that is stored is the topic and the
   message ID together ([`key.go`](../../internal/dedup/key.go)), so the same ID
@@ -343,7 +343,7 @@ or follower catch-up shows that the required replicas have it.
 
 | Decision | You gain | You pay |
 |---|---|---|
-| Bloom filter in front of the exact store | Most publishes need no disk read | About 120 MB of memory per partition at the default capacity of 100 million IDs (allocated on first use); under 1 % of new IDs take the slow path |
+| Bloom filter in front of the exact store | Most publishes need no disk read | About 120 MB of memory for each partition a node leads, at the default capacity of 100 million IDs (allocated on first use; a follower keeps none); under 1 % of new IDs take the slow path |
 | Dedup records expire (7 days) | The store stays bounded | A retry after the TTL is a new event |
 | Server-side dedup at all | Producers can retry blindly | A write to the dedup store on every publish; producers that guarantee unique sends can opt out per request with `AllowDuplicate` |
 | Bloom filter in Rust through cgo | A lock-free filter with fast batch hashing | Two toolchains, a shared library to ship, a pure-Go fallback to maintain. In the recorded three-node runs the pure-Go build was not slower end to end ([numbers](../CLUSTER_PERFORMANCE_VALIDATION_2026-09-29.md)) |

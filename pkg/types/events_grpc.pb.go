@@ -963,6 +963,7 @@ const (
 	ReplicationService_Sync_FullMethodName                 = "/cronos_db.ReplicationService/Sync"
 	ReplicationService_Snapshot_FullMethodName             = "/cronos_db.ReplicationService/Snapshot"
 	ReplicationService_Position_FullMethodName             = "/cronos_db.ReplicationService/Position"
+	ReplicationService_MessageIDs_FullMethodName           = "/cronos_db.ReplicationService/MessageIDs"
 	ReplicationService_LeaderReport_FullMethodName         = "/cronos_db.ReplicationService/LeaderReport"
 	ReplicationService_SyncConsumerProgress_FullMethodName = "/cronos_db.ReplicationService/SyncConsumerProgress"
 )
@@ -985,6 +986,8 @@ type ReplicationServiceClient interface {
 	Snapshot(ctx context.Context, in *ReplicationSnapshotRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ReplicationSnapshotChunk], error)
 	// Internal: Report the end of this replica's log
 	Position(ctx context.Context, in *ReplicationPositionRequest, opts ...grpc.CallOption) (*ReplicationPositionResponse, error)
+	// Internal: Send the message IDs of entries that are not in the log any more
+	MessageIDs(ctx context.Context, in *ReplicationMessageIDsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ReplicationMessageIDs], error)
 	// Internal: Report the in-sync replicas and offsets of the partitions this node leads
 	LeaderReport(ctx context.Context, in *ReplicationLeaderReportRequest, opts ...grpc.CallOption) (*ReplicationLeaderReportResponse, error)
 	// Internal: Apply the leader's consumer progress
@@ -1077,6 +1080,25 @@ func (c *replicationServiceClient) Position(ctx context.Context, in *Replication
 	return out, nil
 }
 
+func (c *replicationServiceClient) MessageIDs(ctx context.Context, in *ReplicationMessageIDsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ReplicationMessageIDs], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &ReplicationService_ServiceDesc.Streams[2], ReplicationService_MessageIDs_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ReplicationMessageIDsRequest, ReplicationMessageIDs]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type ReplicationService_MessageIDsClient = grpc.ServerStreamingClient[ReplicationMessageIDs]
+
 func (c *replicationServiceClient) LeaderReport(ctx context.Context, in *ReplicationLeaderReportRequest, opts ...grpc.CallOption) (*ReplicationLeaderReportResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ReplicationLeaderReportResponse)
@@ -1115,6 +1137,8 @@ type ReplicationServiceServer interface {
 	Snapshot(*ReplicationSnapshotRequest, grpc.ServerStreamingServer[ReplicationSnapshotChunk]) error
 	// Internal: Report the end of this replica's log
 	Position(context.Context, *ReplicationPositionRequest) (*ReplicationPositionResponse, error)
+	// Internal: Send the message IDs of entries that are not in the log any more
+	MessageIDs(*ReplicationMessageIDsRequest, grpc.ServerStreamingServer[ReplicationMessageIDs]) error
 	// Internal: Report the in-sync replicas and offsets of the partitions this node leads
 	LeaderReport(context.Context, *ReplicationLeaderReportRequest) (*ReplicationLeaderReportResponse, error)
 	// Internal: Apply the leader's consumer progress
@@ -1146,6 +1170,9 @@ func (UnimplementedReplicationServiceServer) Snapshot(*ReplicationSnapshotReques
 }
 func (UnimplementedReplicationServiceServer) Position(context.Context, *ReplicationPositionRequest) (*ReplicationPositionResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Position not implemented")
+}
+func (UnimplementedReplicationServiceServer) MessageIDs(*ReplicationMessageIDsRequest, grpc.ServerStreamingServer[ReplicationMessageIDs]) error {
+	return status.Errorf(codes.Unimplemented, "method MessageIDs not implemented")
 }
 func (UnimplementedReplicationServiceServer) LeaderReport(context.Context, *ReplicationLeaderReportRequest) (*ReplicationLeaderReportResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method LeaderReport not implemented")
@@ -1268,6 +1295,17 @@ func _ReplicationService_Position_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ReplicationService_MessageIDs_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ReplicationMessageIDsRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(ReplicationServiceServer).MessageIDs(m, &grpc.GenericServerStream[ReplicationMessageIDsRequest, ReplicationMessageIDs]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type ReplicationService_MessageIDsServer = grpc.ServerStreamingServer[ReplicationMessageIDs]
+
 func _ReplicationService_LeaderReport_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ReplicationLeaderReportRequest)
 	if err := dec(in); err != nil {
@@ -1345,6 +1383,11 @@ var ReplicationService_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "Snapshot",
 			Handler:       _ReplicationService_Snapshot_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "MessageIDs",
+			Handler:       _ReplicationService_MessageIDs_Handler,
 			ServerStreams: true,
 		},
 	},

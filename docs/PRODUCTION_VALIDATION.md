@@ -70,6 +70,102 @@ the two hours and the other two stayed flat, which only a longer run can tell
 apart from growth that levels off. The gate asks for 24 to 72 hours; this was
 two, in one data center, over SSH tunnels.
 
+## Towards v1.0.0-rc.3 — 2026-12-30
+
+Measured on the changes since v1.0.0-rc.2, most of it on GitHub's shared runners:
+one machine with 4 CPUs, three nodes as processes or containers on it.
+
+**Gigabytes on every node** (`TestDataDrill`, nightly run 52744671525 on
+`51d23af`, 1.3 million events of 4 KiB, upgraded from the v1.0.0-rc.2 release
+binary). Producers publish all the time.
+
+| Step | Measured |
+|---|---|
+| Data on each node | 5.25 GiB |
+| Upgrade, one node after the other | every replica in sync 6.9, 8.2 and 10.3 s after the node was stopped; slowest publish 121 ms |
+| A node loses its disk and is refilled | 5.12 GiB in 33 s, 159 MiB/s; slowest publish 5.3 s, while its partitions got new leaders |
+| Every node restarted in turn | slowest publish 1.5 s |
+| Every node backed up | 5.13 GiB in 78 to 108 s; slowest publish 1.1 s |
+| Cluster lost and restored from the backups | serving after 2 min 23 s, of which 1 min 45 s copied the backups |
+| The 1,182,758 events that were owed | all delivered, none twice; 256,000 a second once due |
+
+Run 52753652748 on `3e1ad77`, where a replica also fetches message IDs, gave
+figures of the same size: every replica in sync 9.1 to 13.3 s after an upgraded
+node was stopped, 5.12 GiB refilled in 22 s, and serving 1 min 56 s after the
+cluster was lost. So did run 52815518586 on `a3c9c16`: 8.5 to 11.8 s, 32 s, and
+2 min 37 s. The slowest publish while the node was refilled took 1.8 s there. In
+run 52791937822 on `e6ec772`, before the next paragraph's fixes, one had taken
+12.6 s.
+
+**Power cuts on a real filesystem.** `TestPowerLoss` with the nodes' data on ext4
+and on XFS, which are shut down (`EXT4_IOC_SHUTDOWN`, `XFS_IOC_GOINGDOWN`) with
+what is in memory dropped. With `every_event` and `batch` nothing acknowledged was
+lost. With `periodic`, which does not promise it, 99 events were lost on ext4 and
+109 on XFS. It runs every night, with six cuts of one node and three of all at
+once. The disk's own cache is not cut by this. See
+[Fault testing](FAULT_TESTING.md).
+
+**Takeover.** With 2 million events in 4 partitions, the partitions of a killed
+leader took publishes again after 6.2 and 6.3 s, where v1.0.0-rc.2 needed 8.9 and
+10.1 s and more with a longer log. A dead leader has been noticed sooner since:
+5.6 and 5.7 s with 100,000 events, of which 5 are `--failure-timeout`.
+
+**A leader that is back at once, without its disk.** That one slow publish led to a
+test with a few hundred publishes waiting while it happens:
+`TestLeaderThatIsBackEmptyDoesNotHoldPublishesUp` takes the disk of whichever node
+leads three times in a row. Before the fixes the slowest publish took 35.9 s and
+publishes were refused 6,008 times for want of a quorum, although two nodes held
+the log. With them the slowest took 4.6 to 5.5 s in the nightly, 5.4 to 6.8 s on
+the development machine, and none was refused.
+
+**Message IDs of removed events.** `TestMessageIDsOutliveTheNodesThatRecordedThem`
+replaces the three nodes one after the other and publishes 6000 events again that
+had been delivered and removed. Without the change of this version all 6000 were
+accepted a second time; with it none.
+
+**Five hours of load.** `TestSoak` ran for 4 h 51 min three times at once (run
+52723107812 on `ba19763`): built with cgo as the image is, built without as the
+release binaries are, and with all seven disruptions. 5,758,175 events were
+accepted. Every one was delivered to both groups, or dead-lettered where it was
+meant to be, and exported; none came early, and the replicas' logs were equal at
+the end. With the disruptions 1.4% of the deliveries repeated an event, without
+them fewer than 1 in 30,000. After a killed leader the partitions took publishes
+again within 7.8 and 10.5 s, and after the loss of the whole cluster within 15.1 s.
+
+The run with cgo failed for growing memory, and there was a leak. The resident
+memory of the nodes that led partitions rose for two hours and stayed at 300 MiB
+for the other three; without cgo it stayed at 260 MiB after the first hour. But
+with cgo what is held outside the Go runtime went on growing, by about 13 MiB with
+each hourly scan of the duplicate stores; the server gives Go less to make up for
+it. The C library kept what
+Pebble's block cache had freed. With a scan every 20 seconds it rose to 84 MiB
+within seven minutes, and with the fix it goes back to between 6 and 30 MiB. The
+soak now judges the second half of a run, when caches are filled, and has a limit
+for memory outside the Go runtime.
+
+**The same five hours with the fix.** All three passed (run 52780677233 on
+`a9bd293`, before the changes to publishes and takeovers described above).
+5,781,214 events were accepted; each was delivered to both groups or dead-lettered
+as intended, and exported, and none came early. After a killed leader the
+partitions took publishes again within 5.1 and 8.0 s, after the loss of the whole
+cluster within 11.9 s.
+
+| Built with cgo, memory outside the Go runtime | Without the fix | With it |
+|---|---|---|
+| node2, median of the last half hour | 64 MiB | 15 MiB |
+| node3, median of the last half hour | 60 MiB | 2 MiB |
+| Over the last two hours | rising with each scan | node2 between 0 and 19 MiB |
+
+The resident memory of the nodes that led partitions stayed between 285 and 302 MiB
+from the third hour on, with a limit of 384 MiB, and around 265 MiB without cgo.
+Whether anything grows more slowly than these runs can show is for the long run
+below.
+
+**Nodes on hosts of their own.** `scripts/soak/ssh-nodes.sh` runs `TestSoak` with
+its nodes on three machines and can switch these off and on. It was tried for 20
+minutes with stand-ins on one machine. The gate below, 24 to 72 hours on separate
+hosts with power cuts, is open.
+
 ## v1.0.0-rc.2 — 2026-12-29
 
 CI (`production-checks`, run 52533657367 on `3f2fcf5`) passed all 5 jobs.

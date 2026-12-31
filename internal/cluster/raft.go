@@ -131,7 +131,12 @@ func NewRaftNode(config *ClusterConfig) (*RaftNode, error) {
 
 	raftConfig.HeartbeatTimeout = heartbeatTimeout
 	raftConfig.ElectionTimeout = electionTimeout
-	raftConfig.CommitTimeout = 500 * time.Millisecond
+	// A follower learns that an entry is committed with the next message, and
+	// when nothing follows, that is one the leader sends after this long, up
+	// to twice of it. A node takes up a partition it was given only then, so
+	// this is part of every handoff and every election: at 500 ms, which it
+	// used to be, most of it.
+	raftConfig.CommitTimeout = 50 * time.Millisecond
 	raftConfig.SnapshotInterval = metadataSnapshotInterval
 	raftConfig.SnapshotThreshold = metadataSnapshotThreshold
 	raftConfig.TrailingLogs = metadataTrailingLogs
@@ -178,6 +183,10 @@ func (n *RaftNode) MetadataCurrent() bool {
 	}
 	return n.followerCurrent(n.raft)
 }
+
+// MetadataIndex returns the index of the last change of the cluster metadata
+// that this node has applied.
+func (n *RaftNode) MetadataIndex() uint64 { return n.fsm.AppliedIndex() }
 
 // raftProgress is what a follower reads of Raft to tell whether it has caught
 // up; *raft.Raft has it.

@@ -95,26 +95,29 @@ func (m *Manager) reconcileLocalLeadership() {
 				continue
 			}
 		}
+		if transferTo != "" {
+			followers = append(append([]string(nil), followers...), transferTo)
+		}
+		connect := make(map[string]string, len(followers)) // those that are alive
+		for _, replicaID := range followers {
+			if addr := alive[replicaID]; replicated && replicaID != nodeID && addr != "" {
+				connect[replicaID] = addr
+			}
+		}
 		// Idempotent: once the local replication leader exists this only
 		// refreshes its epoch.
-		if err := pa.PromoteToLeader(partitionID, epoch); err != nil {
+		var err error
+		if promoter, ok := pa.(followerPromoter); ok {
+			err = promoter.PromoteWithFollowers(partitionID, epoch, connect)
+		} else {
+			err = pa.PromoteToLeader(partitionID, epoch)
+		}
+		if err != nil {
 			log.Printf("[CLUSTER] reconcile: promote partition %d failed: %v", partitionID, err)
 			continue
 		}
 		m.noteTakenUp(partitionID, epoch)
-		if !replicated {
-			continue
-		}
-		if transferTo != "" {
-			followers = append(append([]string(nil), followers...), transferTo)
-		}
-		added := make(map[string]bool, len(followers))
-		for _, replicaID := range followers {
-			addr := alive[replicaID]
-			if replicaID == nodeID || addr == "" || added[replicaID] {
-				continue // itself, not currently alive, or already handled
-			}
-			added[replicaID] = true
+		for replicaID, addr := range connect {
 			if err := pa.AddFollower(partitionID, replicaID, addr); err != nil {
 				log.Printf("[CLUSTER] reconcile: add follower %s to partition %d failed: %v", replicaID, partitionID, err)
 			}

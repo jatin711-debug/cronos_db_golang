@@ -1737,9 +1737,13 @@ func (s *soak) checkFinalLogs() {
 	}
 }
 
-// growth fits a line through a node's resident memory over each lifetime of
-// its process of at least an hour, leaving out its first 15 minutes, and
-// returns the steepest slope in MiB per hour with the span it was fitted on.
+// growth fits a line through what a node held over the second half of each
+// lifetime of its process, without the first 15 minutes, where that is at least
+// an hour. It returns the steepest slope, an hour, with the span it was fitted on.
+//
+// In the first half caches and filters fill, and the timers of the seeded events
+// are loaded. A line through all of a run of five hours climbed by 20 MiB an hour
+// at a node whose memory had not changed for the last three. What leaks goes on.
 func growth(samples []nodeSample, value func(nodeSample) float64) (slope float64, span time.Duration) {
 	lifetimes := map[float64][]nodeSample{}
 	for _, sm := range samples {
@@ -1749,6 +1753,9 @@ func growth(samples []nodeSample, value func(nodeSample) float64) (slope float64
 	}
 	for started, list := range lifetimes {
 		from := time.Unix(int64(started), 0).Add(15 * time.Minute)
+		if middle := list[0].at.Add(list[len(list)-1].at.Sub(list[0].at) / 2); middle.After(from) {
+			from = middle
+		}
 		var xs, ys []float64
 		for _, sm := range list {
 			if sm.at.After(from) {
@@ -1810,10 +1817,17 @@ func (s *soak) report(early, unknown int) {
 			"heap_inuse_slope_mib_per_hour": heapSlope, "outside_go_slope_mib_per_hour": outsideGoSlope,
 			"goroutine_slope_per_hour": goSlope,
 		}
-		// A lifetime of four hours or more whose memory climbs by more than
-		// 16 MiB an hour is growth this soak cannot explain.
-		if rssSpan >= 4*time.Hour && rssSlope > 16 {
+		// Memory that climbs by more than 16 MiB an hour in the second half of
+		// a lifetime of four hours or more is growth this soak cannot explain.
+		if rssSpan >= 2*time.Hour && rssSlope > 16 {
 			s.t.Errorf("%s: resident memory grew by %.1f MiB an hour over %s", id, rssSlope, rssSpan.Round(time.Minute))
+		}
+		// A node gives the Go runtime less as more is held outside it, so that a
+		// leak there does not show in the resident memory at first. Pebble's
+		// block cache takes an eighth of the limit, its memtables included; twice
+		// that leaves room for the filters and the C allocator.
+		if peakOutsideGo > float64(s.cfg.nodeMemory)/4 {
+			s.t.Errorf("%s: %.0f MiB were held outside the Go runtime, more than a quarter of the limit of %d MiB", id, peakOutsideGo/(1<<20), s.cfg.nodeMemory>>20)
 		}
 		if peakRSS > 1.5*float64(s.cfg.nodeMemory) {
 			s.t.Errorf("%s: resident memory reached %.0f MiB against a limit of %d MiB", id, peakRSS/(1<<20), s.cfg.nodeMemory>>20)

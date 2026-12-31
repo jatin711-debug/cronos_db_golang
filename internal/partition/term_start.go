@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 
 	"github.com/jatin711-debug/cronos_db_golang/internal/logcontrol"
+	"github.com/jatin711-debug/cronos_db_golang/pkg/types"
 	"github.com/jatin711-debug/cronos_db_golang/pkg/utils"
 )
 
@@ -82,5 +83,8 @@ func (p *Partition) ensureTermStart(epoch int64) error {
 	p.termStartEpoch = epoch
 	p.termStartOffset = e.Offset
 	p.ReplLeader.SetTermStartOffset(e.Offset, epoch)
+	// Publishes that were on their way when the term changed wait for a quorum to
+	// hold it.
+	p.ReplLeader.Announce([]*types.Event{e})
 	return nil
 }

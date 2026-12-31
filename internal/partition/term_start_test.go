@@ -103,6 +103,7 @@ func TestTermStartReadPathsRetentionBackupAndRecovery(t *testing.T) {
 	if err := pm.PromoteToLeader(0, 3); err != nil {
 		t.Fatal(err)
 	}
+	waitForTimers(t, p)
 	if p.Scheduler.GetColdStoreCount() != 1 {
 		t.Fatal("restart scheduled control records")
 	}
@@ -129,6 +130,7 @@ func TestTermStartReadPathsRetentionBackupAndRecovery(t *testing.T) {
 	if err := pm.PromoteToLeader(0, 3); err != nil {
 		t.Fatal(err)
 	}
+	waitForTimers(t, p)
 	if p.Scheduler.GetColdStoreCount() != 1 {
 		t.Fatal("restored internal record became pending work")
 	}

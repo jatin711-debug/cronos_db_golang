@@ -51,6 +51,7 @@ func TestRestartTimesFutureEventsAndLeavesDueOnesInTheLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	waitForTimers(t, p)
 	if got := p.Scheduler.GetReadyQueueDepth(); got != 0 {
 		t.Errorf("%d due events queued at restart, want none: a subscription reads them from the log", got)
 	}

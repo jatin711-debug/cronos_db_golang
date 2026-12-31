@@ -24,9 +24,11 @@ subsystem docs independently.
 - **DLQ wired per partition** at create time (`NewDispatcherWithDLQ`).
 - **Dedup crash recovery** reseeds claims from the log on partition start
   (from a saved recovery point when it matches, otherwise the retained log).
+  A follower records the IDs of committed entries as it follows, so a takeover
+  reads the last moments of the log only.
   Message IDs are unique per topic (`dedup.Key`), and the bloom filter is rebuilt
   from the store, at start and when it is too full, never merely emptied.
-- **Restart does not load the backlog**: timer replay schedules only events
+- **Restart does not load the backlog**: timers are loaded in the background, only for events
   whose time has not come; events already due stay in the log and each
   subscription reads them at its consumers' pace (`redriveRetained`).
 - **Scheduler wheel follows the clock** (v0.10.0): on each tick fire the wheel

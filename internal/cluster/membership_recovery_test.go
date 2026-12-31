@@ -116,3 +116,22 @@ func TestMembership_APauseIsNotTakenForEveryoneElseFailing(t *testing.T) {
 		t.Fatal("a node that stayed silent was not suspected")
 	}
 }
+
+// A node that has gone silent is suspected soon after its timeout: nobody can
+// publish to the partitions it led before. The check used to run every three
+// heartbeats only. It runs often enough for a pause of this node to be told
+// from an ordinary interval, whatever the heartbeats and the timeout are.
+func TestMembership_FailuresAreLookedForOftenEnough(t *testing.T) {
+	for _, c := range []struct{ heartbeat, timeout, want time.Duration }{
+		{time.Second, 5 * time.Second, time.Second},
+		{time.Second, 0, time.Second},
+		{time.Second, 30 * time.Second, time.Second},
+		{5 * time.Second, 5 * time.Second, time.Second},
+		{4 * time.Second, 10 * time.Second, 2 * time.Second},
+	} {
+		m := &Membership{config: &ClusterConfig{HeartbeatInterval: c.heartbeat, FailureTimeout: c.timeout}}
+		if got := m.detectInterval(); got != c.want {
+			t.Errorf("heartbeats every %s with a timeout of %s: checked every %s, want %s", c.heartbeat, c.timeout, got, c.want)
+		}
+	}
+}

@@ -48,8 +48,11 @@ type Follower struct {
 	rebuildLifecycle func() error
 	termStartFormat  uint32
 	prepareTermStart func() error
-	recoveryFormat   uint32
-	applyRecovery    func() error
+	// aroundInstall calls the function that puts a received log in the place of
+	// this replica's.
+	aroundInstall  func(epoch int64, install func() error) error
+	recoveryFormat uint32
+	applyRecovery  func() error
 }
 
 // NewFollower creates a new follower. tlsConfig may be nil for plaintext dev mode.
@@ -90,6 +93,15 @@ func (f *Follower) SetTermStartHook(format uint32, prepare func() error) {
 	f.termStartFormat, f.prepareTermStart = format, prepare
 }
 
+// SetInstallHook has around called with the function that replaces this
+// replica's log, once a snapshot has been received, which can take minutes.
+// epoch is that of the node which sent it. around must call the function.
+func (f *Follower) SetInstallHook(around func(epoch int64, install func() error) error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.aroundInstall = around
+}
+
 func (f *Follower) SetRecoveryHook(format uint32, apply func() error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -117,6 +129,7 @@ func (f *Follower) InstallSnapshot(ctx context.Context, leaderAddr string, parti
 	lifecycleFormat, prepareLifecycle, rebuildLifecycle := f.lifecycleFormat, f.prepareLifecycle, f.rebuildLifecycle
 	termFormat, prepareTerm := f.termStartFormat, f.prepareTermStart
 	recoveryFormat, applyRecovery := f.recoveryFormat, f.applyRecovery
+	aroundInstall := f.aroundInstall
 	f.mu.Unlock()
 
 	defer func() {
@@ -359,17 +372,26 @@ func (f *Follower) InstallSnapshot(ctx context.Context, leaderAddr string, parti
 			return fmt.Errorf("switch to lifecycle mode before installing the snapshot: %w", err)
 		}
 	}
-	f.mu.Lock()
-	if err := f.wal.InstallCheckpoint(stagingDir, trailer.LastOffset); err != nil {
-		f.mu.Unlock()
+	install := func() error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if err := f.wal.InstallCheckpoint(stagingDir, trailer.LastOffset); err != nil {
+			return err
+		}
+		f.nextOffset = f.wal.GetNextOffset()
+		if trailer.GetEpoch() > f.epoch {
+			f.epoch = trailer.GetEpoch()
+		}
+		return nil
+	}
+	if aroundInstall != nil {
+		err = aroundInstall(trailer.GetEpoch(), install)
+	} else {
+		err = install()
+	}
+	if err != nil {
 		return err
 	}
-
-	f.nextOffset = f.wal.GetNextOffset()
-	if trailer.GetEpoch() > f.epoch {
-		f.epoch = trailer.GetEpoch()
-	}
-	f.mu.Unlock()
 	if trailer.GetRecoveryFormat() > 0 {
 		if err := applyRecovery(); err != nil {
 			f.wal.Fail(err)

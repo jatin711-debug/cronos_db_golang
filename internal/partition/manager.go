@@ -107,20 +107,47 @@ type Partition struct {
 	replayErr atomic.Pointer[error]
 	timersErr atomic.Pointer[error]
 	dedupErr  atomic.Pointer[error]
+	// dedupProgress is how far into the log the dedup store has the message IDs.
+	// dedupNext is the offset after that, -1 while it is not known.
+	// dedupSettled is dedupProgress.settledNext, and dedupDurable what that was
+	// when it was last made durable.
+	dedupProgress dedupProgress
+	dedupNext     atomic.Int64
+	dedupSettled  atomic.Int64
+	dedupDurable  atomic.Int64
+	// idsMissing is 0 while this replica waits for no IDs of removed entries, and
+	// otherwise 1 more than the number of parts it has been sent of them.
+	idsMissing atomic.Int64
+	// committedNext is one past the last entry of the log that a leader said is
+	// committed, 0 while none has. See NoteCommitted.
+	committedNext atomic.Int64
+	// agreedNext is one past the last entry of the log that the leader of
+	// agreedEpoch has shown to be in its own too. Guarded by ReplicateMu.
+	agreedEpoch, agreedNext int64
 	// recovering says that recoverAgain is at work on this partition.
 	recovering atomic.Bool
-	// promotions paces the attempts to make this replica the leader. Guarded by
-	// ReplicateMu.
+	// promotions paces the attempts to make this replica the leader.
 	promotions promotionPacing
+	// timers is the walk through the log that loads its timers, nil when there
+	// is none. Guarded by timersMu.
+	timers   *timerWalk
+	timersMu sync.Mutex
 	// replicated is true for a partition of a cluster or with more than one
 	// replica. Its log is pruned from the start only, by its leader, and the
 	// other replicas follow (see retention.go). Immutable.
 	replicated bool
+	// committedStays says that a committed entry is in the log of every later
+	// leader. With min-insync-replicas 1 a leader commits what only it has, and
+	// the next one can use the offset for another event. Immutable.
+	committedStays bool
 	// expectedFollowers includes replicas not yet connected after promotion.
 	// Dropping removal records must wait for them too. Immutable.
 	expectedFollowers int
-	// logStartSeen is the highest log start a leader has told this replica.
-	logStartSeen atomic.Int64
+	// logStartSeen is the highest log start a leader has told this replica, and
+	// logStartFollowed the one up to which it has dropped its entries. The one
+	// comes after the other while the message IDs are recorded.
+	logStartSeen     atomic.Int64
+	logStartFollowed atomic.Int64
 	// pruneMu lets one pruning pass run at a time. pruneWaitsAt, which it
 	// guards, is the offset of the entry that stopped the last attempt to prune
 	// from the start of the log, or -1.
@@ -132,6 +159,13 @@ type Partition struct {
 	persistedLeader string
 	// publishing counts publishes between BeginPublish and EndPublish.
 	publishing atomic.Int64
+	// publishPhase is counted up to find out when the publishes of a moment have
+	// ended: inPhase counts those in flight that began in an even or an odd
+	// phase (see recordedWhileLeading). idsUnrecorded is set when one ended
+	// without its message IDs in the dedup store.
+	publishPhase  atomic.Uint64
+	inPhase       [2]atomic.Int64
+	idsUnrecorded atomic.Bool
 	// held lists, in offset order, the events that are in the log but whose
 	// publish was not accepted (see unaccepted.go). heldCount mirrors its
 	// length for the publish path.
@@ -211,6 +245,12 @@ type PartitionManager struct {
 	// writable is the cluster's view of whether this node may accept publishes
 	// for a partition; nil means every led partition is writable.
 	writable func(partitionID int32) bool
+	// otherReplicas gives the internal addresses of the other nodes that hold a
+	// partition (see SetOtherReplicas); nil without a cluster.
+	otherReplicas func(partitionID int32) (addresses []string, all bool)
+	// metadataIndex is how far this node has applied the cluster metadata (see
+	// SetMetadataIndex); nil without a cluster.
+	metadataIndex func() int64
 	// changeFeed receives the accepted events of every partition; nil when
 	// nothing consumes them.
 	changeFeed FeedFunc
@@ -226,6 +266,13 @@ type PartitionManager struct {
 	// that is reading its log.
 	settling map[int32]*settling
 	logWalks chan struct{}
+	// timerWalks holds an entry for the partition whose log is being read for
+	// its timers in the background (see timers.go).
+	timerWalks chan struct{}
+	// dedupWalks holds an entry for the partition whose log is being read for
+	// the message IDs in it while this node follows (see dedup_progress.go).
+	dedupWalks     chan struct{}
+	timerWalkPause time.Duration // timerWalkPause, but in tests
 	// snapshotThreshold and snapshotRequest are set by SetSnapshotCatchUp.
 	// Guarded by mu.
 	snapshotThreshold int64
@@ -257,6 +304,9 @@ func NewPartitionManager(nodeID string, config *types.Config) *PartitionManager 
 		partitions:      make(map[int32]*Partition),
 		settling:        make(map[int32]*settling),
 		logWalks:        make(chan struct{}, maxLogWalks),
+		timerWalks:      make(chan struct{}, 1),
+		dedupWalks:      make(chan struct{}, 1),
+		timerWalkPause:  timerWalkPause,
 		nodeID:          nodeID,
 		config:          config,
 		splitting:       make(map[int32]bool),

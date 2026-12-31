@@ -79,7 +79,7 @@ func TestLeader_QueuedSendsGoTogether(t *testing.T) {
 		pending = append(pending, p)
 	}
 	for i, p := range pending {
-		if err := p.Wait(); err != nil {
+		if err := p.Wait(context.Background()); err != nil {
 			t.Fatalf("publish %d: %v", i, err)
 		}
 	}
@@ -180,7 +180,7 @@ func TestLeader_ACarriedBatchDoesNotWaitForLaterSends(t *testing.T) {
 	settles := func(p *PendingReplication, what string) {
 		t.Helper()
 		done := make(chan error, 1)
-		go func() { done <- p.Wait() }()
+		go func() { done <- p.Wait(context.Background()) }()
 		select {
 		case err := <-done:
 			if err != nil {

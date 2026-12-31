@@ -35,6 +35,14 @@ A new epoch installs a fresh commit generation so a delayed calculation or
 cached acknowledgement cannot act as its predecessor's proof. Quorum checks
 use memory and add no per-event disk reads or fsyncs.
 
+Followers learn the boundary from `committed_end` in every append and probe, and
+from a probe of its own when the partition has been idle for two seconds, and
+every 30 seconds while it stays so. With `--min-insync-replicas=1` the leader
+does not send it: what it alone has acknowledged is not certain to stay. They
+use it to record message IDs before they lead, and for nothing else: older
+senders leave it 0, older receivers ignore it, and either way a promotion reads
+from the log what has not been recorded.
+
 Repeated reconciliation of one running leader writes no extra marker. A new
 epoch, or a restart that reactivates leadership, writes one. The record consumes
 a physical WAL offset but does not represent a user publish or consumer ACK.

@@ -363,6 +363,14 @@ func (s *Segment) ReadEventsByOffsetRange(startOffset, endOffset int64) ([]*type
 // readOffsetRange reads the events of an inclusive offset range. With
 // maxBytes above zero it stops, after at least one event, once the records
 // it has read come to that many bytes; size is what they came to.
+//
+// The segment holds every offset from its first to its last. If the file has
+// none of those in the range, or not all of them, it is damaged, and that is an
+// error. It is most often found by the checksum of a record. But damage to the
+// length of a record looks like the end of the data, and damage to its offset
+// like the end of the range, and reads used to return the events before it as
+// if there were no others: a reader that goes through the log took those that
+// were missing for pruned ones and passed over them.
 func (s *Segment) readOffsetRange(startOffset, endOffset, maxBytes int64) (result []*types.Event, size int64, err error) {
 	if s.buffered.Load() {
 		if err := s.WriteOut(); err != nil {
@@ -388,8 +396,22 @@ func (s *Segment) readOffsetRange(startOffset, endOffset, maxBytes int64) (resul
 	}
 	// want is the first offset of the range that the segment holds. A scan
 	// that does not begin with it started in the wrong place.
-	want := max(startOffset, s.firstOffset)
-	expected := want <= endOffset && want <= s.lastOffset.Load()
+	want, last := max(startOffset, s.firstOffset), min(endOffset, s.lastOffset.Load())
+	expected := want <= last
+	defer func() {
+		if err != nil || !expected {
+			return
+		}
+		next, found := want, 0
+		for found < len(result) && result[found].Offset == next {
+			next, found = next+1, found+1
+		}
+		full := maxBytes > 0 && size >= maxBytes
+		if found < len(result) || (next <= last && !full) {
+			result, size, err = nil, 0, fmt.Errorf("%w: segment %s holds offsets %d to %d, and the record of offset %d is not found",
+				ErrLogDamaged, s.filename, s.firstOffset, s.lastOffset.Load(), next)
+		}
+	}()
 	begins := func() bool { return err == nil && len(result) > 0 && result[0].Offset == want }
 
 	// Each record holds one offset, and offsets follow one another within a

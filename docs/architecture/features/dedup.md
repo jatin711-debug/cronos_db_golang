@@ -42,6 +42,68 @@ Deduplication prevents duplicate message processing while keeping publish latenc
   rebuild needs a larger `--bloom-capacity`.
 - The Rust bloom filter is used only in cgo builds. Any build without cgo, on any system, uses the pure-Go bloom filter (`rust_bloom_nocgo.go` returns nil and callers fall back to `GoBloomFilter`); the release binaries are built this way. The Docker image is built with cgo and ships `libcronos_dedup.so`, so it uses the Rust filter.
 - Publish path **claims** IDs before WAL append and **`RollbackBatch`** on definite pre-append failure so retries are not spurious duplicates. A check that itself fails, for one ID or partway through a batch, leaves no claim behind.
+- **Followers record IDs behind the log.** A leader must know the message IDs
+  in its log before it takes a publish. Until v1.0.0-rc.2 a node read them from
+  the log when it was made leader, from where it had last started or led:
+  seconds for each million events, without a publish taken meanwhile. A
+  follower now records the IDs of committed entries every two seconds
+  (`followDedup` in [dedup_progress.go](../../../internal/partition/dedup_progress.go)),
+  so a promotion reads the entries of the last moments only. Requests name the
+  end of what is committed (`committed_end`, see
+  [Replication](replication.md)); with a leader that does not send it, without
+  term-start records, or with `--min-insync-replicas=1`, where no entry is
+  certain to stay, the promotion reads the log as before. Every replica's dedup
+  store therefore holds the partition's IDs on disk.
+- **IDs read from the log are settled later.** What a promotion or a start reads
+  may belong to a publish that was never accepted, so it is recorded as
+  *appended*, and a retry finishes that publish by its entry in the log. When the
+  entries may be delivered, or the leader says that they are committed, their IDs
+  become *accepted* (`settleAppended`). Up to v1.0.0-rc.2 they stayed as they
+  were, and once retention had removed the event, a retry was taken for a new
+  publish although its ID had not expired.
+- **A leader knows how far the IDs are recorded** without reading its log.
+  Publishes record their IDs before they end, in any order. The leader takes
+  note of the last committed entry and starts a new *phase*; once every publish
+  that began in the phase before has ended, all IDs up to that entry are recorded
+  (`recordedWhileLeading`). A standalone partition does the same. The point is
+  made durable once a minute and when the partition closes, after the log, so a
+  node that is restarted reads the last minute of its log at most, not
+  everything since it was started the last time. If the store refuses an ID, the
+  point stays where it is until the log has been read again.
+- **A handoff waits for the IDs.** A replica that has just been filled, or was
+  upgraded, may have millions to record. The cluster hands it a partition once it
+  lacks 50,000 at most (`message_ids_next` in the position a replica reports), and
+  the present leader goes on taking publishes meanwhile. If the replica gets no
+  further for a minute, because its leader does not say what is committed, it is
+  handed the partition anyway. With `--min-insync-replicas=1` a follower records
+  only IDs of events that the leader has removed, and a handoff does not wait for
+  the rest.
+- **An ID outlives its event.** An event often leaves the log within minutes, and
+  its ID is refused for `--dedup-ttl`. So retention removes an entry only when its
+  ID is on disk as *accepted* (`Partition.idsDurable`), and a follower keeps what
+  its leader has removed until it has recorded the IDs
+  (`Partition.FollowLogStart`, `dropReleased`).
+- **A replica that never had the events asks for their IDs**
+  ([missing_ids.go](../../../internal/partition/missing_ids.go)). One that is new,
+  lost its disk or was down for long gets a log that begins after them. It notes
+  the range of offsets in `recovery.json` and asks the other replicas, the leader
+  first, for the unexpired IDs of that range (`ReplicationService.MessageIDs`).
+  A replica that lacks some itself says so, and then the next one is asked. Where
+  placement has moved a partition to other nodes, the former replicas are asked
+  too, and are kept until the new ones have the IDs (`Manager.releaseRetired`). A
+  planned handoff waits until the target has asked every node it can reach
+  (`message_ids_missing`). A replica that is elected earlier goes on asking as
+  leader, and until it has the IDs it can accept such an event again.
+  `cronos_dedup_missing_offsets` is above 0 meanwhile, also while no replica that
+  runs has them all and another is down. On a full disk retention
+  does not wait for the IDs, which cannot be written then: it is what makes room,
+  and after a crash the node asks the others for them. Up to v1.0.0-rc.2 replicas
+  never asked, and a cluster whose nodes had been replaced one after the other
+  accepted every such event again.
+- **Only a leader keeps the filter in memory.** The store of a follower *rests*
+  (`Manager.Rest`): it has no filter, and its few checks go to Pebble. It wakes
+  when the node is made leader. The partition takes publishes at once and
+  checks IDs in Pebble until the filter has been filled.
 - **Crash recovery:** on partition start, `recoverDedupFromWAL` re-seeds claims from the WAL tail, because the dedup Pebble store writes with `DisableWAL` + `NoSync` and can lose recent claims in a crash. Recovery walks the retained log in bounded byte pages from a validated `(offset, term, message ID)` checkpoint, skipping events older than the dedup TTL. The checkpoint is saved only after pending IDs and Pebble tables are flushed. Without a valid checkpoint, which includes one whose event retention has removed, every retained entry is examined; a recovery error blocks startup or promotion.
 - TTL pruning bounds store growth (default 7 days).
 - Deduplication concerns publish retries, not end-to-end processing exactly

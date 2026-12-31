@@ -47,6 +47,7 @@ func TestSnapshot_InstalledReplicaCanTakeOver(t *testing.T) {
 	if err := replica.pm.PromoteToLeader(0, 5); err != nil {
 		t.Fatal(err)
 	}
+	waitForTimers(t, replica.p)
 	if got := replica.p.Scheduler.GetTimingWheelDepth(); got != 12 {
 		t.Fatalf("%d timers on the promoted replica, want 12", got)
 	}

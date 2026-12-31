@@ -2,8 +2,10 @@ package partition
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"math"
 	"path/filepath"
 	"time"
 
@@ -16,8 +18,9 @@ import (
 //
 // A segment may go when nothing needs any entry in it any more: every entry
 // is due, at least one consumer group takes it and every group that does has
-// finished it, and the change feed has exported it. That holds for a partition
-// with one replica and with several.
+// finished it, the change feed has exported it, and its message ID is on disk
+// as that of an accepted publish (idsDurable). That holds for a partition with
+// one replica and with several.
 //
 // With several replicas two more things are settled here.
 //
@@ -26,7 +29,8 @@ import (
 // itself would keep entries the leader has dropped, and the logs of a
 // partition would start at different places for no reason. A follower removes
 // what the leader tells it to: every append names the offset the leader's log
-// starts at (FollowLogStart).
+// starts at (FollowLogStart). It does that once it has recorded the message IDs
+// of those entries.
 //
 // What may go. Only the oldest segments, so that the log stays one unbroken
 // range of offsets. Replicas are compared, caught up and elected by where a
@@ -146,6 +150,10 @@ func (p *Partition) pruneLog(ctx context.Context, opts storage.PruneOptions) (in
 	// Nothing above the accepted watermark goes: a replicated entry is only
 	// known to be the partition's once it is on enough replicas.
 	accepted := p.acceptedAndIndexed()
+	idsDurable, err := p.idsDurable()
+	if err != nil {
+		return 0, err
+	}
 	terminal := func(event *types.Event) bool {
 		if p.eventIndex() == nil {
 			return p.terminalEvent(event, accepted)
@@ -205,6 +213,9 @@ func (p *Partition) pruneLog(ctx context.Context, opts storage.PruneOptions) (in
 			case !eligible(event):
 				reason = "consumer_completion"
 			}
+			if reason == "" && event.Offset >= idsDurable {
+				reason = "message_ids"
+			}
 			if reason != "" && (blocker == nil || event.Offset < blocker.Offset) {
 				blocker, blockerReason = event, reason
 			}
@@ -254,6 +265,31 @@ func (p *Partition) pruneLog(ctx context.Context, opts storage.PruneOptions) (in
 		err = p.Wal.Failure()
 	}
 	return deleted, err
+}
+
+// idsDurable returns the offset before which the message IDs of the log are on
+// disk as those of accepted publishes, which retention goes by: from an entry
+// that is gone, nobody can read its ID again after a crash. It first brings that
+// up to the closed segments as far as it can. What was published in the last
+// moments, or read from the log by a recovery and not settled yet, is left for
+// the next pass.
+func (p *Partition) idsDurable() (int64, error) {
+	if p.DedupStore == nil {
+		return math.MaxInt64, nil
+	}
+	segments := p.Wal.GetSegments()
+	if len(segments) == 0 {
+		return 0, nil
+	}
+	if next := p.idsDurableTo(); next >= segments[len(segments)-1].GetFirstOffset() {
+		return next, nil
+	}
+	// The first call takes note of an entry, the second finds that the publishes
+	// before have ended, unless there are some all the time.
+	if err := errors.Join(p.recordedWhileLeading(), p.recordedWhileLeading(), p.saveSettledIDs()); err != nil {
+		return 0, err
+	}
+	return p.idsDurableTo(), nil
 }
 
 // lockForPruning keeps publishes, mutations, deliveries and requests of another
@@ -346,12 +382,26 @@ func (p *Partition) deadLettersSafeToPrune() bool {
 // FollowLogStart brings this replica's log in line with where its leader's
 // starts. The caller holds ReplicateMu and has accepted the sender as leader.
 //
-// Entries below start are removed, whole segments at a time. If this log ends
-// before start, it is emptied and restarted there: the entries in between
-// cannot be had any more, and were finished before the leader removed them.
-// Either way they count as complete for every consumer group from here on,
-// which is what keeps this replica from looking for them if it leads next.
-func (p *Partition) FollowLogStart(start int64) (followErr error) {
+// Entries below start are removed, whole segments at a time, once their message
+// IDs are on disk: until then this replica is the one it can read them from (see
+// dropReleased). If this log ends before start, it is emptied and restarted
+// there: the entries in between cannot be had any more, and were finished before
+// the leader removed them. Either way they count as complete for every consumer
+// group from here on, which is what keeps this replica from looking for them if
+// it leads next.
+func (p *Partition) FollowLogStart(start int64) error { return p.followLogStart(start, false) }
+
+// RestartLogAt empties this replica's log, which ends before start, and restarts
+// it there, where the leader's starts. The caller holds ReplicateMu and has
+// accepted the sender as leader.
+func (p *Partition) RestartLogAt(start int64) error {
+	if next := p.Wal.GetNextOffset(); next > start {
+		return fmt.Errorf("the log ends at offset %d and cannot restart at %d", next-1, start)
+	}
+	return p.followLogStart(start, true)
+}
+
+func (p *Partition) followLogStart(start int64, restart bool) (followErr error) {
 	if p.eventIndex() != nil {
 		p.lifecycleMu.Lock()
 		defer p.lifecycleMu.Unlock()
@@ -361,23 +411,40 @@ func (p *Partition) FollowLogStart(start int64) (followErr error) {
 			}
 		}()
 	}
-	if start <= 0 || start <= p.logStartSeen.Load() || p.Wal == nil {
+	if start <= 0 || (start <= p.logStartFollowed.Load() && !restart) || p.Wal == nil {
 		return nil
 	}
 	if p.IsLeader() {
 		return nil // a leader answers to nobody about its own log
 	}
-	if next := p.Wal.GetNextOffset(); next < start {
+	next := p.Wal.GetNextOffset()
+	restart = restart || next < start
+	waits := !restart && p.DedupStore != nil && p.idsDurableTo() < start
+	if !restart && !p.committedStays && p.agreedEnd() < start {
+		// The IDs can be those of entries that only this replica had. The rest of
+		// the request shows it, or else the log is restarted.
+		waits = true
+	}
+	switch {
+	case restart:
 		log.Printf("[Partition %d] This replica's log ends at offset %d and the leader's starts at %d; restarting it there", p.ID, next-1, start)
-		if err := p.Wal.ResetTo(start); err != nil {
+		if err := p.replaceLog(p.Epoch(), func() error { return p.Wal.ResetTo(start) }); err != nil {
 			return err
 		}
 		p.dropHeld()
-	} else if dropped, err := p.Wal.DropBelow(start); err != nil {
-		return err
-	} else if dropped > 0 {
-		metrics.AddSegmentsRemoved(p.ID, dropped)
-		log.Printf("[Partition %d] Removed %d log segments below offset %d, which the leader has released", p.ID, dropped, start)
+	case waits:
+		if start <= p.logStartSeen.Load() {
+			return nil // all but the dropping is done
+		}
+	default:
+		dropped, err := p.Wal.DropBelow(start)
+		if err != nil {
+			return err
+		}
+		if dropped > 0 {
+			metrics.AddSegmentsRemoved(p.ID, dropped)
+			log.Printf("[Partition %d] Removed %d log segments below offset %d, which the leader has released", p.ID, dropped, start)
+		}
 	}
 	if p.eventIndex() != nil {
 		if err := p.eventIndex().DropBefore(p.Wal.GetFirstOffset()); err != nil {
@@ -389,8 +456,30 @@ func (p *Partition) FollowLogStart(start int64) (followErr error) {
 			return err
 		}
 	}
-	p.logStartSeen.Store(start)
+	p.logStartSeen.Store(max(start, p.logStartSeen.Load()))
+	if !waits {
+		p.logStartFollowed.Store(start)
+	}
 	return nil
+}
+
+// dropReleased removes what the leader has released and this replica kept for
+// the message IDs, once these are recorded.
+func (p *Partition) dropReleased() error {
+	start := p.logStartSeen.Load()
+	if start <= p.logStartFollowed.Load() || p.dedupSettled.Load() < start {
+		return nil // nothing to do, or not yet
+	}
+	if p.idsDurableTo() < start {
+		if err := p.saveSettledIDs(); err != nil {
+			return err
+		}
+	}
+	if !p.ReplicateMu.TryLock() {
+		return nil // an append or a copy is at work: the next pass will
+	}
+	defer p.ReplicateMu.Unlock()
+	return p.FollowLogStart(start)
 }
 
 // RemoveRetainedSegment lets the policy planner request deletion without ever

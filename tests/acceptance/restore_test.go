@@ -49,9 +49,9 @@ func adminBinary(t *testing.T) string {
 
 // backupAfter waits until the node has a backup whose logs were cut after
 // mark, and returns its directory and the instant of the cut.
-func backupAfter(t *testing.T, dir string, mark time.Time) (string, time.Time) {
+func backupAfter(t *testing.T, dir string, mark time.Time, within time.Duration) (string, time.Time) {
 	t.Helper()
-	deadline := time.Now().Add(60 * time.Second)
+	deadline := time.Now().Add(within)
 	for {
 		entries, _ := os.ReadDir(dir)
 		for _, entry := range entries {
@@ -97,12 +97,36 @@ func backupAfter(t *testing.T, dir string, mark time.Time) (string, time.Time) {
 // entry. What was acknowledged after the backups is lost with the cluster;
 // that is what a backup means.
 func TestClusterRestoredFromBackups(t *testing.T) {
+	restoreFromBackups(t, "")
+}
+
+// The same, when the nodes that took the backups ran an earlier release: the
+// server CRONOS_UPGRADE_FROM_BINARY names.
+func TestClusterRestoredFromBackupsOfAnEarlierRelease(t *testing.T) {
+	previous := os.Getenv("CRONOS_UPGRADE_FROM_BINARY")
+	if previous == "" {
+		t.Skip("set CRONOS_UPGRADE_FROM_BINARY to the server of an earlier release")
+	}
+	previous, err := filepath.Abs(previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoreFromBackups(t, previous)
+}
+
+// restoreFromBackups loses a cluster that ran the server previous, "" for the
+// one under test, and restores it with the one under test.
+func restoreFromBackups(t *testing.T, previous string) {
 	const (
 		topic = "restored"
 		group = "restored-workers"
 		each  = 60
 	)
 	c := newCluster(t, "--backup-interval=3s")
+	candidate := c.binary
+	if previous != "" {
+		c.binary = previous
+	}
 	c.nodeArgs = func(n *node) []string {
 		return []string{"--backup-dir=" + filepath.Join(c.dir, "backups", n.id)}
 	}
@@ -235,12 +259,26 @@ func TestClusterRestoredFromBackups(t *testing.T) {
 		}
 	}()
 
+	// The backups that count come after some of these publishes. The first can
+	// wait for a second: a cluster that has just formed still moves partitions to
+	// other leaders, and a backup keeps publishes waiting while it is cut.
+	for giveUp := time.Now().Add(45 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		events.mu.Lock()
+		count := len(acknowledged)
+		events.mu.Unlock()
+		if count >= 10 {
+			break
+		}
+		if time.Now().After(giveUp) {
+			t.Fatalf("%d publishes were acknowledged within 45 seconds", count)
+		}
+	}
 	step(t, "waiting for every node to take a backup")
 	mark := time.Now().Add(time.Second) // the acknowledgements have a moment to be recorded
 	chosen := make(map[string]string)
 	var firstCut time.Time
 	for _, n := range c.nodes {
-		dir, cut := backupAfter(t, filepath.Join(c.dir, "backups", n.id), mark)
+		dir, cut := backupAfter(t, filepath.Join(c.dir, "backups", n.id), mark, time.Minute)
 		chosen[n.id] = dir
 		if firstCut.IsZero() || cut.Before(firstCut) {
 			firstCut = cut
@@ -266,6 +304,7 @@ func TestClusterRestoredFromBackups(t *testing.T) {
 		c.note(n, "restored from %s:\n%s", filepath.Base(chosen[n.id]), out)
 	}
 	step(t, "starting the nodes on the restored data")
+	c.binary = candidate
 	for _, n := range c.nodes {
 		c.start(n)
 	}

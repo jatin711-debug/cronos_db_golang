@@ -2,22 +2,9 @@ package cluster
 
 import (
 	"context"
-	"net"
 	"testing"
 	"time"
 )
-
-// freeAddr reserves a loopback address and releases it for the test to use.
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	l.Close()
-	return addr
-}
 
 func seedMember(t *testing.T, id, addr string, seeds []string) *Membership {
 	t.Helper()

@@ -49,8 +49,6 @@ var (
 	client types.EventServiceClient
 	// partClient is the PartitionService client after dial.
 	partClient types.PartitionServiceClient
-	// cgClient is the ConsumerGroupService client after dial.
-	cgClient types.ConsumerGroupServiceClient
 	// adminClient is the AdminService client after dial.
 	adminClient types.AdminServiceClient
 	// raftClient is the client of the service the nodes use with each other,
@@ -106,7 +104,6 @@ func dial() error {
 	}
 	client = types.NewEventServiceClient(conn)
 	partClient = types.NewPartitionServiceClient(conn)
-	cgClient = types.NewConsumerGroupServiceClient(conn)
 	adminClient = types.NewAdminServiceClient(conn)
 	raftClient = types.NewRaftServiceClient(conn)
 	return nil
@@ -269,43 +266,7 @@ func consumerCmd() *cobra.Command {
 		Short: "Consumer group commands",
 	}
 
-	lagCmd := &cobra.Command{
-		Use:   "lag [group-id]",
-		Short: "Show consumer group lag (approximate)",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			resp, err := cgClient.GetConsumerGroup(ctx, &types.GetConsumerGroupRequest{GroupId: args[0]})
-			if err != nil {
-				return err
-			}
-			fmt.Printf("Group: %s\nTopic: %s\nPartitions: %v\n", resp.GetGroupId(), resp.GetTopic(), resp.GetPartitions())
-			for pid, off := range resp.GetCommittedOffsets() {
-				fmt.Printf("  Partition %d -> Offset %d\n", pid, off)
-			}
-			return nil
-		},
-	}
-
-	listGroupsCmd := &cobra.Command{
-		Use:   "list",
-		Short: "List consumer groups",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			resp, err := cgClient.ListConsumerGroups(ctx, &types.ListConsumerGroupsRequest{})
-			if err != nil {
-				return err
-			}
-			for _, g := range resp.Groups {
-				fmt.Printf("%s topic=%s partitions=%v\n", g.GetGroupId(), g.GetTopic(), g.GetPartitions())
-			}
-			return nil
-		},
-	}
-
-	cmd.AddCommand(lagCmd, listGroupsCmd, consumerDeleteCmd())
+	cmd.AddCommand(consumerLagCmd(), consumerListCmd(), consumerDeleteCmd())
 	return cmd
 }
 

@@ -375,7 +375,15 @@ func (m *Manager) checkPartitionHealth() {
 // log it had: it does not take the leadership up (see mayTakeUp), and nothing
 // else would move it on, since checkPartitionHealth elects only in place of a
 // leader that is dead. A leader that is still taking a partition up is left
-// alone: no replica holds more than it does, which is why it was chosen.
+// alone: no replica holds more than it does, which is why it was chosen. So is
+// one that hands its leadership over: it has stopped taking publishes, and the
+// target gets what it holds from it.
+//
+// The election also ends a handoff that such a leader was to make. That could
+// not complete, the leader having nothing to hand over, and nobody else was
+// elected while it was under way: a leader that lost its disk and was back
+// before it was missed kept its partitions from taking publishes for the thirty
+// seconds until the handoff was abandoned.
 func (m *Manager) replaceLeadersThatDoNotLead() {
 	m.mu.RLock()
 	store, hasPositions := m.assignments, m.positions != nil
@@ -397,7 +405,7 @@ func (m *Manager) replaceLeadersThatDoNotLead() {
 	)
 	for partitionID, info := range store.Partitions() {
 		leaderAddr, leaderAlive := alive[info.LeaderID]
-		if info.LeaderID == "" || !leaderAlive || info.TransferTo != "" || info.Epoch <= 0 {
+		if info.LeaderID == "" || !leaderAlive || info.Epoch <= 0 {
 			continue
 		}
 		others := make(map[string]string)
@@ -412,11 +420,22 @@ func (m *Manager) replaceLeadersThatDoNotLead() {
 		wg.Add(1)
 		go func(partitionID int32, info PartitionInfo, leaderAddr string, others map[string]string) {
 			defer wg.Done()
-			leader, ok := m.replicaPositions(partitionID, map[string]string{info.LeaderID: leaderAddr})[info.LeaderID]
-			if !ok || leader.AcceptingWrites {
+			ask := func() (ReplicaPosition, bool) {
+				position, ok := m.replicaPositions(partitionID, map[string]string{info.LeaderID: leaderAddr})[info.LeaderID]
+				return position, ok && !position.AcceptingWrites
+			}
+			if _, ok := ask(); !ok {
 				return
 			}
-			for id, position := range m.replicaPositions(partitionID, others) {
+			// The leader is asked again after the others: one that hands over
+			// still appends the start record of its new epoch, and its followers
+			// would seem to hold more than it does.
+			held := m.replicaPositions(partitionID, others)
+			leader, ok := ask()
+			if !ok {
+				return
+			}
+			for id, position := range held {
 				if moreComplete(position, leader) {
 					mu.Lock()
 					found[partitionID] = stuck{leader: info.LeaderID, epoch: info.Epoch, detail: fmt.Sprintf(
@@ -437,7 +456,7 @@ func (m *Manager) replaceLeadersThatDoNotLead() {
 	defer m.leadershipMu.Unlock()
 	for partitionID, s := range found {
 		info, ok := store.Partition(partitionID)
-		if !ok || info.LeaderID != s.leader || info.Epoch != s.epoch || info.TransferTo != "" {
+		if !ok || info.LeaderID != s.leader || info.Epoch != s.epoch {
 			continue // the assignment changed meanwhile
 		}
 		log.Printf("[CLUSTER] Partition %d: %s; electing another leader", partitionID, s.detail)

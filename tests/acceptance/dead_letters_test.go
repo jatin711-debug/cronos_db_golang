@@ -73,6 +73,24 @@ func TestDeadLettersAreRetriedAfterAFailover(t *testing.T) {
 		t.Errorf("delivered: %v", handled)
 	}
 
+	// A consumer registers its group on every partition, and they have three
+	// leaders or two. Any node gives all of them.
+	if out, err := d.admin("consumer", "list"); err != nil || out != fmt.Sprintf("%s topic=%s partitions=[0 1 2 3]", d.group, d.topic) {
+		t.Errorf("consumer list: %v\n%s", err, out)
+	}
+	out, err := d.admin("consumer", "lag", d.group)
+	done := int64(-1)
+	for _, line := range strings.Split(out, "\n") {
+		var id int32
+		var offset, lag int64
+		if n, _ := fmt.Sscanf(strings.TrimSpace(line), "Partition %d -> Offset %d, lag %d", &id, &offset, &lag); n == 3 && id == d.partitionID {
+			done = offset
+		}
+	}
+	if err != nil || strings.Count(out, " -> Offset ") != partitionCount || done < count {
+		t.Errorf("consumer lag: %v\n%s", err, out)
+	}
+
 	step(t, "%s comes back, and the group is deleted", first.id)
 	c.start(first)
 	c.waitReady(first)

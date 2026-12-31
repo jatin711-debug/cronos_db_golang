@@ -25,7 +25,7 @@ exist:
 - [internal/replication/follower.go](../../../internal/replication/follower.go) — `Follower.InstallSnapshot`, `Follower.dialCredentials`, follower-side state.
 - [internal/replication/mtls.go](../../../internal/replication/mtls.go) — `MTLSConfig`, `BuildClientTLS` (client configuration that re-reads the certificate, key and CA when their files change), `BuildClientTLSConfig`, `BuildServerTLSConfig`.
 - [internal/replication/region.go](../../../internal/replication/region.go) — `CrossRegionReplicator`, per-region batched async push.
-- [internal/api/replication_server.go](../../../internal/api/replication_server.go) — `ReplicationServiceHandler.Append`, `.Sync`, `.Snapshot`, `.Position` (where a replica's log ends; fences for elections), `.LeaderReport` (in-sync replicas and offsets of the partitions a node leads; the source of the admin topology), `.SyncConsumerProgress` (consumer progress and change-feed position from the leader).
+- [internal/api/replication_server.go](../../../internal/api/replication_server.go) — `ReplicationServiceHandler.Append`, `.Sync`, `.Snapshot`, `.Position` (where a replica's log ends; fences for elections), `.LeaderReport` (in-sync replicas and offsets of the partitions a node leads; the source of the admin topology), `.SyncConsumerProgress` (consumer progress and change-feed position from the leader), `.MessageIDs` (message IDs of events that are not in the log any more, for a replica that never had them).
 - [internal/api/internal_grpc_server.go](../../../internal/api/internal_grpc_server.go) — `InternalGRPCServer`, registers `ReplicationServiceServer` and `RaftServiceServer` on a separate gRPC listener (default `:7947`).
 - [internal/api/crossregion_server.go](../../../internal/api/crossregion_server.go) — `CrossRegionServiceServer` handler.
 - [internal/partition/leadership.go](../../../internal/partition/leadership.go) — `PartitionManager.SyncPartitionFromLeader` (the trigger path for bulk snapshot install during node join).
@@ -221,6 +221,16 @@ copied the whole log to the system's temporary directory with the lock held.
   logs to be equal and refuses publishes while it waits, could not finish.
   An entry of the leader's own term at that offset stays: it came with a
   later request, and the one that says the log ends there arrived late.
+- **What is committed.** In term-start mode every request also names the offset
+  after the last entry that the leader knows is committed (`committed_end`; 0
+  when it does not say, as with `--min-insync-replicas=1`: what only the leader
+  has acknowledged can be missing from the next one). The follower records the message IDs of the entries
+  before it, as far as its own log is known to be the leader's, so that it does
+  not have to read them when it is made leader (see [Deduplication](dedup.md)).
+  Nothing is delivered or acknowledged on the strength of it. A follower that
+  has been sent nothing for two seconds is told on its own what became committed
+  since, for instance the whole log after a change of leader, and every 30
+  seconds after that, in case it was restarted.
 - **Failover.** When the committed leader is dead, the Raft leader asks the
   remaining replicas where their logs end (`ReplicationService.Position`) and
   elects the most complete one. It needs `replicas - minISR + 1` answers to be
@@ -329,16 +339,26 @@ when a partition is idle, names the offset the leader's log starts at
 (`log_start_offset`), and a follower follows it
 (`Partition.FollowLogStart`):
 
-- It removes the segments of its own log that lie wholly below that offset.
-  Its segments need not end where the leader's do, so its log may start a
-  little earlier than the leader's.
+- It removes the segments of its own log that lie wholly below that offset, once
+  it has the message IDs of their entries on disk ([dedup.md](dedup.md)), which
+  takes a few seconds. Its segments need not end where the leader's do, so its log
+  may start a little earlier than the leader's.
 - If its log **ends** before that offset, it empties its log and restarts it
   there. The entries in between cannot be sent any more, and nobody needs
   them: they were finished before the leader removed them. This is how a
   replica with an empty disk joins a partition that has already removed
   entries, and how one that was away for long comes back, without a snapshot.
+  It asks the other replicas for the message IDs of those entries.
   It must durably receive the leader's dead-letter journal before skipping
   that prefix; an older follower that cannot acknowledge it is refused.
+- The same if it cannot be told whether what it holds below that offset is the
+  leader's. The leader no longer knows in which term the entry before its first
+  one was written, and a former leader can hold appends there that nobody
+  accepted (`dropUnknownPrefix`). What this leader has shown to be equal, or is
+  known to be committed, is kept until its IDs are recorded. With
+  `--min-insync-replicas 1` only the former counts: a leader commits what only it
+  has, and the next one can use the offset for another event. A replica then asks
+  for the IDs of all removed entries that this leader has not shown to be equal.
 - Either way the entries below that offset count as complete for every
   consumer group on that replica, so that it does not look for them if it
   leads next.

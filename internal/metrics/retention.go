@@ -23,7 +23,7 @@ var retentionPinBytes = promauto.NewGaugeVec(prometheus.GaugeOpts{
 // nothing blocked.
 func SetRetentionBlocker(partition int32, offset int64, reason string, ageSeconds float64, blockedBytes int64) {
 	id := strconv.FormatInt(int64(partition), 10)
-	for _, known := range []string{"unaccepted", "change_feed", "future_schedule", "consumer_completion", "dead_letter_replication"} {
+	for _, known := range []string{"unaccepted", "change_feed", "future_schedule", "consumer_completion", "dead_letter_replication", "message_ids"} {
 		value, age, bytes := float64(-1), float64(0), float64(0)
 		if known == reason {
 			value, age, bytes = float64(offset), max(ageSeconds, 0), float64(max(blockedBytes, 0))

@@ -225,6 +225,23 @@ func run() int {
 		"dedup_memtable_bytes", pebbleMem.MemTableSize(pebblemem.Dedup),
 		"cold_memtable_bytes", pebbleMem.MemTableSize(pebblemem.Cold))
 
+	// Without this a node built with cgo holds more after every scan of its
+	// duplicate stores (see ReleaseFree).
+	releaseCtx, stopReleasing := context.WithCancel(context.Background())
+	defer stopReleasing()
+	utils.GoSafe("release-free-memory", func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-releaseCtx.Done():
+				return
+			case <-ticker.C:
+				sysmem.ReleaseFree()
+			}
+		}
+	})
+
 	pm := partition.NewPartitionManagerWithCache(cfg.NodeID, cfg, pebbleMem)
 
 	// Change data capture and replication to other regions read the change
@@ -278,6 +295,10 @@ func run() int {
 	defer diskMonitor.Stop()
 	// The ballast first: the guard then judges the disk with it in place.
 	partition.EnsureBallast(cfg.DataDir, cfg.DiskBallastBytes)
+	if err := partition.CheckStartSpace(cfg.DataDir, cfg.PartitionCount); err != nil {
+		slog.Error("Not starting", "error", err)
+		return 1
+	}
 	if cfg.MaxDiskUsage > 0 || cfg.MinFreeDiskBytes > 0 {
 		diskGuard := partition.NewDiskGuard(cfg.DataDir, cfg.MaxDiskUsage)
 		diskGuard.SetMinFree(cfg.MinFreeDiskBytes)
@@ -404,6 +425,11 @@ func run() int {
 		// Position replies tell the cluster whether this node still takes
 		// publishes for a partition, which a leadership handoff waits on.
 		pm.SetWritableCheck(clusterMgr.IsPartitionWritable)
+		// They also say how far this node has applied the cluster metadata:
+		// it is not given a partition to lead before it would hear of it.
+		pm.SetMetadataIndex(clusterMgr.MetadataIndex)
+		// A replica that has missed message IDs asks the others for them.
+		pm.SetOtherReplicas(clusterMgr.OtherReplicas)
 		// Lifecycle and term-start records, in appends and in snapshots, are
 		// taken only for partitions the cluster has committed to require the
 		// format. This is set before the node joins: a copy made while it

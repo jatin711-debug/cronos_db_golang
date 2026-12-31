@@ -104,6 +104,35 @@ func (m *Manager) committed(partitionID int32) (PartitionInfo, bool) {
 	return info, true
 }
 
+// OtherReplicas returns the internal addresses of the nodes other than this one
+// that hold a partition and are alive: its leader, the other replicas, and the
+// former ones that are not released yet. all is false when there are more, or
+// this node is not known to be one of them.
+func (m *Manager) OtherReplicas(partitionID int32) (addresses []string, all bool) {
+	info, ok := m.committedRaw(partitionID)
+	if !ok {
+		return nil, false
+	}
+	alive := m.aliveNodes()
+	members := electionMembers(info)
+	all = slices.Contains(members, m.config.NodeID)
+	for _, nodeID := range members {
+		if nodeID == m.config.NodeID {
+			continue
+		}
+		address := alive[nodeID]
+		switch {
+		case address == "":
+			all = false
+		case nodeID == info.LeaderID:
+			addresses = append([]string{address}, addresses...)
+		default:
+			addresses = append(addresses, address)
+		}
+	}
+	return addresses, all
+}
+
 // IsPartitionWritable reports whether this node may accept publishes for a
 // partition right now: it is the committed leader, no handoff is under way, it
 // is not being stopped, and it counts enough of the partition's replicas as
@@ -313,6 +342,15 @@ func (m *Manager) aliveNodes() map[string]string {
 // partition this node no longer holds.
 type partitionReleaser interface {
 	ReleasePartition(partitionID int32) error
+}
+
+// followerPromoter is implemented by a partition accessor that can take up a
+// leadership with its followers already connected (see
+// partition.PartitionManager.PromoteWithFollowers).
+type followerPromoter interface {
+	// PromoteWithFollowers is PromoteToLeader with the replicas to replicate
+	// to: their internal addresses by node ID.
+	PromoteWithFollowers(partitionID int32, epoch int64, followers map[string]string) error
 }
 
 // followerPruner is implemented by a partition accessor that can stop a

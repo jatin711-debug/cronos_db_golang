@@ -75,6 +75,10 @@ func (b *lazyBloom) MemoryUsageBytes() uint64 {
 	return 0
 }
 
+// Release frees the filter. The next key that is added gets a new one. As with
+// Reset, the owner keeps every other call away meanwhile.
+func (b *lazyBloom) Release() { b.Close() }
+
 func (b *lazyBloom) Close() {
 	b.allocMu.Lock()
 	defer b.allocMu.Unlock()

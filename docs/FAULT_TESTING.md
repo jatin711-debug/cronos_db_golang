@@ -63,10 +63,57 @@ LazyFS itself has had bugs (Jepsen found one that zeroed a file extended
 after a dropped write), so a failure needs a look at the node logs before it
 is blamed on CronosDB.
 
-A real power cut is still a separate gate. LazyFS models a volatile page
-cache, not a disk that reorders or loses its own writes, so a run on the
-production disks with their power pulled remains on the
+## Power cuts of ext4 and XFS
+
+LazyFS drops data that was not synced, but keeps files that were created,
+renamed or removed without a sync of their directory. A machine that loses
+power can lose those as well. With `CRONOS_POWERLOSS_FS`, `TestPowerLoss` keeps
+each node's data on an ext4 or XFS filesystem of its own, on a loop device, and
+cuts it with the shutdown ioctl that xfstests uses for power failures: the node
+is stopped, from then on nothing reaches the device any more, neither data nor
+the journal, and the next mount recovers from the journal. It needs root, and
+`mkfs.ext4` or `mkfs.xfs`:
+
+```bash
+sudo env PATH="$PATH" CRONOS_POWERLOSS_FS=xfs \
+  go test -tags acceptance -run '^TestPowerLoss$' -count=1 -v -timeout 40m ./tests/acceptance/
+```
+
+`CRONOS_POWERLOSS_ROUNDS` (6) and `CRONOS_POWERLOSS_ALL_ROUNDS` (3) are the
+cuts of one node and of all three at once. The nightly workflow runs it on
+both filesystems, with `every_event` and with `batch`.
+
+**Results (2026-12-30, Linux 6.18, three nodes on one machine):** with
+`every_event` (six cuts of one node, one of all) and `batch` (two and six)
+nothing acknowledged was lost on either filesystem, and the replicas' logs were
+equal. With `periodic`, which acknowledges before it syncs, 99 events were lost
+on ext4 and 109 on XFS: the test finds what it is meant to find.
+
+A real power cut is still a separate gate. Neither kind has a disk that
+reorders its writes or loses those it has confirmed, so a run on the production
+disks with their power pulled remains on the
 [release requirements](PRODUCTION_RELEASE.md).
+
+## Gigabytes on every node
+
+The other tests of upgrades, lost disks and backups use a few hundred small
+events. `TestDataDrill` (`tests/acceptance/data_drill_test.go`) does the same
+with gigabytes on each of three nodes, one after another on one cluster, while
+a producer goes on: a rolling upgrade from an earlier release, a node that lost
+its disk and is filled again, a restart of every node, a backup of every node,
+and the loss of the whole cluster with a restore from those backups. In the end
+a consumer must get every event that was acknowledged before the backups, with
+its payload and not before its time, and none of those its group had finished,
+except the last of them. It reports how long each step took, and the slowest
+publishes meanwhile.
+
+```bash
+CRONOS_DRILL_GIB=4 CRONOS_UPGRADE_FROM_BINARY=/path/to/an/earlier/cronos-api \
+  go test -tags acceptance -run '^TestDataDrill$' -count=1 -v -timeout 3h ./tests/acceptance/
+```
+
+It needs about six times its size on the disk (`TMPDIR`). The nightly workflow
+runs it with 1 GiB; `drill_gib` sets another size for a run on request.
 
 ## Network faults between hosts
 
@@ -141,8 +188,58 @@ where the machine running the soak listens on `cdc_listen`. `cert` and `key`
 are a certificate of the same CA that the soak reads the replicas' logs with.
 The soak's other settings (`CRONOS_SOAK_RATE` and the rest) apply as they do
 locally, except the node memory and CPU limits, which are the hosts'.
-`scripts/soak/local-remote-node.sh` is an example that runs the
-nodes as processes on one Linux machine, for trying this mode before hosts are ready.
+`scripts/soak/local-remote-node.sh` runs the nodes as processes on one Linux
+machine, for trying this mode before hosts are ready.
+
+### With three hosts and ssh
+
+`scripts/soak/ssh-nodes.sh` does all of the above: it makes the certificates,
+the file and the nodes' start commands, and starts the soak on the machine it
+runs on. That takes three Linux hosts which `ssh` reaches without a password, on
+one private network, and a fourth machine in the same network with Go, `openssl`
+and a checkout. The nodes run without authentication, on their private addresses
+only.
+
+```bash
+cat > hosts <<EOF
+root@203.0.113.1   10.0.0.1
+root@203.0.113.2   10.0.0.2
+root@203.0.113.3   10.0.0.3
+EOF
+CGO_ENABLED=0 go build -o cronos-api ./cmd/api      # or the binary of a release
+scripts/soak/ssh-nodes.sh setup ./cronos-api hosts 10.0.0.9
+REMOTE_MEMORY_BYTES=4294967296 REMOTE_GOMAXPROCS=4 scripts/soak/ssh-nodes.sh soak 24h
+scripts/soak/ssh-nodes.sh status                    # as often as you like
+scripts/soak/ssh-nodes.sh clean                     # at the end
+```
+
+`setup` prints each host's kernel, boot ID and disk: three different boot IDs
+show that they are three machines. The nodes' data goes below `/var/tmp`; name
+another disk with `CRONOS_REMOTE_DIR` at `setup`. The soak's log and reports
+(`summary.json`, and the samples of memory and disk) are in `~/ssh-soak/latest`.
+
+### Power cuts of real machines
+
+With `CRONOS_REMOTE_POWER` naming a program at `setup`, the soak does not kill a
+node, but has its host switched off, and on again before the node is started: the
+loss of a leader, the loss during a catch-up, the replaced node and the loss of
+the whole cluster, about seven cuts in a run. The program is called with `off` or
+`on`, the node and its address, and returns when that is done:
+
+```bash
+#!/bin/bash
+# The board's own controller; a power strip that can be switched does as well.
+exec ipmitool -I lanplus -H "bmc-$2" -U admin -f ~/.bmc-password chassis power "$1"
+```
+
+The hosts must start by themselves when their power returns, and answer to `ssh`
+within four minutes. `chassis power soft`, `shutdown` and `reboot` write
+everything out first and show nothing. Switching off a virtual machine, or a
+cloud instance with its provider's hard power-off, drops what its kernel had not
+written, but the disk and its cache belong to a host that goes on running.
+
+For more cuts in less time run only the disruptions with one, several times:
+`CRONOS_SOAK_ONLY=1,3,6,7 scripts/soak/ssh-nodes.sh soak 60m`.
 
 `scripts/soak/netem.sh` adds latency, loss and partitions between the hosts
 while it runs, and the chart's metrics and alerts show memory, disk,

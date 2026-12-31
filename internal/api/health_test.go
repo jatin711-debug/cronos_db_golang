@@ -298,6 +298,9 @@ func TestHealthChecker_ReadyAfterRetentionRemovedEveryEvent(t *testing.T) {
 		}
 	}
 
+	if err := pm.StartPartition(0); err != nil {
+		t.Fatal(err)
+	}
 	event := &types.Event{MessageId: "only", Topic: "t", Payload: make([]byte, 2048), ScheduleTs: 1} // fills a segment
 	if err := p.Wal.AppendEvent(event); err != nil {
 		t.Fatal(err)

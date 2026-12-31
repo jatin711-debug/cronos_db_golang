@@ -89,6 +89,7 @@ func TestPublish_FarFutureWALReplay(t *testing.T) {
 	if err := pm.StartPartition(0); err != nil {
 		t.Fatal(err)
 	}
+	waitForTimers(t, p)
 	if n := p.Scheduler.GetTimingWheelDepth(); n != 1 {
 		t.Fatalf("replayed timers: %d, want one far-future timer", n)
 	}

@@ -30,6 +30,7 @@ import (
 type ReplicationServiceHandler struct {
 	types.UnimplementedReplicationServiceServer
 	partitionManager *partition.PartitionManager
+	idLists          chan struct{} // holds an entry for each MessageIDs under way
 }
 
 // acceptLeader applies the fencing rules for a request from leaderID at term.
@@ -50,7 +51,7 @@ func (h *ReplicationServiceHandler) acceptLeader(p *partition.Partition, term in
 
 // NewReplicationServiceHandler creates a replication service handler.
 func NewReplicationServiceHandler(pm *partition.PartitionManager) *ReplicationServiceHandler {
-	return &ReplicationServiceHandler{partitionManager: pm}
+	return &ReplicationServiceHandler{partitionManager: pm, idLists: make(chan struct{}, maxIDLists)}
 }
 
 // Append appends a leader-provided batch into the local follower WAL.
@@ -248,6 +249,7 @@ func (h *ReplicationServiceHandler) appendBatch(req *types.ReplicationAppendRequ
 	if len(events) > 0 && events[0].Offset > p.Wal.GetNextOffset() {
 		return reject("log gap: catch-up required")
 	}
+	consumed := 0
 	if len(events) > 0 {
 		// Entries this replica already holds are compared with the leader's. The
 		// same offset and term is the same entry: a retry, skipped. A different
@@ -256,7 +258,6 @@ func (h *ReplicationServiceHandler) appendBatch(req *types.ReplicationAppendRequ
 		// removed and replaced. Only the accepted leader of the current term gets
 		// this far, and elections pick the most complete replica, so such a tail
 		// was never acknowledged by a quorum.
-		consumed := 0
 		for _, e := range events {
 			if e.Offset >= p.Wal.GetNextOffset() {
 				break
@@ -280,6 +281,11 @@ func (h *ReplicationServiceHandler) appendBatch(req *types.ReplicationAppendRequ
 			consumed++
 		}
 		events = events[consumed:]
+		if consumed == 0 {
+			if err := dropUnknownPrefix(p, req); err != nil {
+				return reject(err.Error())
+			}
+		}
 	}
 	if len(events) > 0 {
 		if err := h.partitionManager.DiskAdmission(); err != nil {
@@ -303,6 +309,21 @@ func (h *ReplicationServiceHandler) appendBatch(req *types.ReplicationAppendRequ
 
 	if err := dropForeignTail(p, req); err != nil {
 		return reject(err.Error())
+	}
+	if len(req.GetEvents()) == 0 {
+		if err := dropUnknownPrefix(p, req); err != nil {
+			return reject(err.Error())
+		}
+	}
+
+	// The logs agree up to the last entry of the request, or without one up to
+	// the entry it follows. What the leader has removed was accepted and
+	// delivered, also where it does not say what is committed.
+	committed := max(req.GetCommittedEnd(), req.GetLogStartOffset())
+	if sent := req.GetEvents(); len(sent) > 0 {
+		p.NoteAgreed(committed, sent[len(sent)-1].GetOffset())
+	} else if prev := req.GetPrevLogOffset(); req.GetHasPrevLog() && prev < p.Wal.GetNextOffset() {
+		p.NoteAgreed(committed, prev)
 	}
 
 	return &types.ReplicationAppendResponse{
@@ -350,6 +371,33 @@ func dropForeignTail(p *partition.Partition, req *types.ReplicationAppendRequest
 	slog.Warn("Removed log tail beyond the end of the leader's log, written under another leader",
 		"partition", p.ID, "from_offset", end, "local_term", localTerm, "leader_term", req.GetTerm(), "entries", removed)
 	return nil
+}
+
+// dropUnknownPrefix removes what this replica holds below the start of the
+// leader's log, unless it is known to be the leader's as well.
+//
+// The leader cannot say in which term the entry before its first one was
+// written, once it has removed that. A replica may hold entries of another
+// leader there: appends that nobody accepted, at offsets which this leader has
+// used for others since, and finished and removed. As long as they are in the
+// log their message IDs count as those of published events, and a retry of one
+// would be told that the event is stored. An event of this leader that the
+// replica does not have either would be taken for a new one. So the replica
+// restarts its log at the leader's start, and asks for the IDs of what lies
+// before, as one does whose log ends before that.
+func dropUnknownPrefix(p *partition.Partition, req *types.ReplicationAppendRequest) error {
+	prev := req.GetPrevLogOffset()
+	if !req.GetHasPrevLog() || req.GetPrevLogTerm() > 0 || prev < p.Wal.GetFirstOffset() || prev != p.Wal.GetLastOffset() || p.AgreesThrough(prev) {
+		return nil
+	}
+	if term, err := p.Wal.GetTermForOffset(prev); err != nil || term <= 0 {
+		return err // term 0: written before terms were kept, here as on the leader
+	}
+	if req.GetLogStartOffset() != prev+1 {
+		// It does not say so yet while this replica lacks its dead letters.
+		return fmt.Errorf("the leader does not know the entry at offset %d any more, and has not said that its log starts after it", prev)
+	}
+	return p.RestartLogAt(prev + 1)
 }
 
 // logMismatch checks that this replica's log agrees with the leader's at the
@@ -418,6 +466,9 @@ func (h *ReplicationServiceHandler) Position(ctx context.Context, req *types.Rep
 
 		ProgressReported:  position.ProgressReported,
 		ProgressFollowers: position.ProgressFollowers,
+		MetadataIndex:     position.MetadataIndex,
+		MessageIdsNext:    position.IDsNext,
+		MessageIdsMissing: position.IDsMissing,
 	}, nil
 }
 

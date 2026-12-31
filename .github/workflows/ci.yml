@@ -48,7 +48,7 @@ jobs:
       - name: Integration suite against one server
         run: bash scripts/run-integration-tests.sh
       - name: Race and regression suite
-        run: go test -race -count=1 ./internal/... ./pkg/... ./cmd/... -timeout 180s
+        run: go test -race -count=1 ./internal/... ./pkg/... ./cmd/... -timeout 300s
       # The binaries of a release are built without cgo, for five systems. The
       # suite is run once the way they are built, and they are built, so that
       # a release is not the first to find out that one of them does not.

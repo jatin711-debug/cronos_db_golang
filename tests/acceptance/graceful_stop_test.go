@@ -3,9 +3,13 @@
 package acceptance
 
 import (
+	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/jatin711-debug/cronos_db_golang/pkg/client"
 )
 
 // gracefulExit is how long a node may take to stop when it is asked to. It is
@@ -84,4 +88,95 @@ func TestPlannedRestartHandsOverLeadership(t *testing.T) {
 	checkDelivery(t, w)
 	w.stopConsumers()
 	checkLogs(t, c, w.topic, w.ledger, false)
+}
+
+// A node that is restarted leaves its partitions to the others, and gets them
+// back a moment after its return. Neither may keep publishes waiting: the
+// cluster gives a node nothing to lead before it would hear of it, and a client
+// goes back to a node it could not reach as soon as it can.
+//
+// With nodes that were away for three seconds, publishes used to wait up to
+// eleven, most of it because the client stayed away from a node for ten seconds
+// after it had last failed to connect. The rest was the cluster's: Raft tries
+// to reach a node that was away again only after some time, up to ten seconds
+// when it was away for long, and until then the node did not know that it led
+// (TestHandoff_WaitsForTheTargetToHearOfTheClusterMetadata).
+func TestPlannedRestartsDoNotKeepPublishesWaiting(t *testing.T) {
+	if !canTerminate {
+		t.Skip("a process cannot be asked to stop on this platform")
+	}
+	const (
+		away  = 3 * time.Second
+		limit = 5 * time.Second // about one is usual
+	)
+	c := newCluster(t)
+	c.startAll()
+	c.waitPlacement(c.nodes, "before the restarts", readyTimeout)
+	producer, err := c.dial().NewProducer(client.DefaultProducerConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer producer.Close()
+
+	var (
+		mu       sync.Mutex
+		slowest  time.Duration
+		tooSlow  []string
+		publish  sync.WaitGroup
+		stop     = make(chan struct{})
+		finished = make(chan int)
+	)
+	send := func(id string) {
+		start := time.Now()
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			_, err := producer.Send(ctx, client.Message{MessageID: id, Topic: "restarts", Payload: []byte(id), ScheduleTS: start.UnixMilli()})
+			cancel()
+			if err == nil || acceptedEarlier(err) {
+				break
+			}
+			if time.Since(start) > time.Minute {
+				t.Errorf("%s was not accepted within a minute: %v", id, err)
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		took := time.Since(start)
+		mu.Lock()
+		defer mu.Unlock()
+		slowest = max(slowest, took)
+		if took > limit {
+			tooSlow = append(tooSlow, fmt.Sprintf("%s, sent %s, took %s", id, start.Format("15:04:05.000"), took.Round(time.Millisecond)))
+		}
+	}
+	go func() {
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				publish.Wait()
+				finished <- i
+				return
+			case <-tick.C:
+				publish.Go(func() { send(fmt.Sprintf("event-%05d", i)) })
+			}
+		}
+	}()
+
+	for _, n := range c.nodes {
+		step(t, "restarting %s, which is away for %s", n.id, away)
+		c.stop(n)
+		time.Sleep(away)
+		c.start(n)
+		c.waitReady(n)
+		c.waitPlacement(c.nodes, "after the restart of "+n.id, readyTimeout)
+	}
+	time.Sleep(5 * time.Second) // the last of them gets its partitions back
+	close(stop)
+	count := <-finished
+	t.Logf("%d events were published during the restarts; the slowest took %s", count, slowest.Round(time.Millisecond))
+	if len(tooSlow) > 0 {
+		t.Errorf("%d publishes took longer than %s:\n  %s", len(tooSlow), limit, sample(tooSlow, 10))
+	}
 }

@@ -138,7 +138,7 @@ func (h *EventServiceHandler) Publish(ctx context.Context, req *types.PublishReq
 			case kind == duplicateAppended:
 				// The earlier attempt reached the log and then failed. Finish
 				// it; appending again would deliver the event twice.
-				if err := h.finishPriorPublishes(partitionInternal, []*types.Event{logged}, durableAckEnabled(event)); err != nil {
+				if err := h.finishPriorPublishes(ctx, partitionInternal, []*types.Event{logged}, durableAckEnabled(event)); err != nil {
 					return &types.PublishResponse{
 						ErrorCode: int32(codes.Internal),
 						Success:   false,
@@ -172,7 +172,7 @@ func (h *EventServiceHandler) Publish(ctx context.Context, req *types.PublishReq
 		tagPublishTenant(event, tenantID)
 	}
 
-	if err := h.publishNew(partitionInternal, events, !req.AllowDuplicate, reservation); err != nil {
+	if err := h.publishNew(ctx, partitionInternal, events, !req.AllowDuplicate, reservation); err != nil {
 		code := codes.Internal
 		switch {
 		case errors.Is(err, errRecordPublish):
@@ -459,7 +459,7 @@ func (h *EventServiceHandler) PublishBatch(ctx context.Context, req *types.Publi
 			partitionInternal := partitionInternals[pid]
 			err := h.ensurePublishAllowed(pid)
 			if err == nil {
-				err = h.finishPriorPublishes(partitionInternal, logged, durableRetry)
+				err = h.finishPriorPublishes(ctx, partitionInternal, logged, durableRetry)
 			}
 			if err != nil {
 				setError(int32(len(logged)), fmt.Sprintf("finishing earlier publish for partition %d: %v", pid, err))
@@ -486,7 +486,7 @@ func (h *EventServiceHandler) PublishBatch(ctx context.Context, req *types.Publi
 				setError(int32(len(evts)), err.Error())
 				return
 			}
-			if err := h.publishNew(partitionInternal, evts, !req.AllowDuplicate, batchReservation); err != nil {
+			if err := h.publishNew(ctx, partitionInternal, evts, !req.AllowDuplicate, batchReservation); err != nil {
 				setError(int32(len(evts)), fmt.Sprintf("partition %d: %v", pid, err))
 				return
 			}

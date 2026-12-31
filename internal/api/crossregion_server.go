@@ -66,6 +66,11 @@ func (s *CrossRegionServer) ReplicateEvents(ctx context.Context, req *types.Regi
 	if p.Wal == nil {
 		return nil, status.Errorf(codes.Internal, "partition %d WAL not initialized", req.PartitionId)
 	}
+	token, err := s.pm.RegisterPublish(p)
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+	defer p.EndPublish(token)
 	if p.LifecycleEnabled() {
 		return nil, status.Error(codes.FailedPrecondition, "cross-region replication is not supported with event-lifecycle")
 	}
@@ -155,6 +160,7 @@ func (s *CrossRegionServer) ReplicateEvents(ctx context.Context, req *types.Regi
 				incomingTS = event.CreatedTs * 1_000_000
 			}
 			if err := p.DedupStore.Put(dedup.EventKey(event), event.Offset, incomingTS); err != nil {
+				p.NoteUnrecordedIDs()
 				slog.Warn("Failed to update dedup store after append", "message_id", event.MessageId, "error", err)
 			}
 		}

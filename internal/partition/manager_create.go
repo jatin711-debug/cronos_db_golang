@@ -137,10 +137,14 @@ func (pm *PartitionManager) createPartition(work *settling, partitionID int32, t
 		sched.SetHydratorIntervals(pm.config.HydratorMinIntervalMs, pm.config.HydratorMaxIntervalMs)
 	}
 
-	// Create dedup store with bloom filter for high performance
-	// Expected items per partition with 1% false positive rate
-	// Uses ~10MB memory per partition for bloom filter (at 10M items)
-	dedupStore, err := dedup.NewBloomPebbleStore(dataDir, partitionID, int32(pm.config.DedupTTLHours), pm.config.BloomCapacity, 0.01, pm.pebbleMem)
+	// The dedup store's filter is sized for BloomCapacity IDs at 1% false
+	// positives. The store of a partition of a cluster does without it until
+	// this node leads the partition (see promote).
+	openDedup := dedup.NewBloomPebbleStore
+	if pm.config.ClusterEnabled || pm.config.ReplicationFactor > 1 {
+		openDedup = dedup.NewRestingBloomPebbleStore
+	}
+	dedupStore, err := openDedup(dataDir, partitionID, int32(pm.config.DedupTTLHours), pm.config.BloomCapacity, 0.01, pm.pebbleMem)
 	if err != nil {
 		return fmt.Errorf("create dedup store: %w", err)
 	}
@@ -215,6 +219,7 @@ func (pm *PartitionManager) createPartition(work *settling, partitionID int32, t
 		relocationBytes:   pm.config.WALRelocationBytes,
 		diskAdmission:     pm.DiskAdmission,
 		replicated:        pm.config.ClusterEnabled || pm.config.ReplicationFactor > 1,
+		committedStays:    pm.config.MinInSyncReplicas > 1,
 		expectedFollowers: max(0, pm.config.ReplicationFactor-1),
 		pruneWaitsAt:      -1,
 		ID:                partitionID,
@@ -328,6 +333,8 @@ func (pm *PartitionManager) createPartition(work *settling, partitionID int32, t
 		pm.backpressureMgr.SetRateLimiter(partitionID, pm.config.MaxIngestRatePerPartition, pm.config.IngestRateBurstSize)
 	}
 
+	partition.dedupNext.Store(-1)
+	pm.maintainDedup(partition)
 	return nil
 }
 

@@ -2,6 +2,7 @@ package partition
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -52,18 +53,61 @@ func (p *Partition) HoldUnaccepted(events []*types.Event, claimed bool) {
 	if !claimed || p.DedupStore == nil {
 		return
 	}
-	ids := make([]string, len(events))
-	stored := make([]int64, len(events))
-	createdTS := make([]int64, len(events))
-	for i, event := range events {
-		ids[i], stored[i], createdTS[i] = dedup.EventKey(event), dedup.AppendedAt(event.Offset), event.CreatedTs
+	ids := make([]string, 0, len(events))
+	stored := make([]int64, 0, len(events))
+	createdTS := make([]int64, 0, len(events))
+	for _, event := range events {
+		key := dedup.EventKey(event)
+		known, found, err := p.DedupStore.GetOffset(key)
+		if outcome, _ := dedup.DecodeOffset(known); err == nil && found && outcome == dedup.Accepted {
+			// Another replica has sent the ID meanwhile, as that of an event that
+			// was accepted long ago (see recordSentIDs). This one can still be cut
+			// from the log, and must not take the record along.
+			continue
+		}
+		ids, stored, createdTS = append(ids, key), append(stored, dedup.AppendedAt(event.Offset)), append(createdTS, event.CreatedTs)
 	}
 	if err := p.DedupStore.PutBatch(ids, stored, createdTS); err != nil {
-		// The IDs stay claimed, so retries are refused until the next restart
-		// rebuilds these records from the log.
+		// The IDs stay claimed, so retries are refused until these records are
+		// rebuilt from the log, at the next restart or promotion.
+		p.NoteUnrecordedIDs()
 		log.Printf("[Partition %d] Recording %d unaccepted events at offsets %d-%d failed: %v",
 			p.ID, len(events), events[0].Offset, events[len(events)-1].Offset, err)
 	}
+}
+
+// recordAppended records the message IDs of entries of the log as appended, except
+// those that are recorded as of an accepted publish. first is the first entry that
+// is only known to be appended, -1 for none, and stored how many records changed.
+//
+// heldMu keeps IDs that another replica sends from being replaced (see
+// recordSentIDs). It is taken once for all entries: whoever takes it for each of
+// them waits for a part of those IDs each time, and a promotion for all of that.
+func (p *Partition) recordAppended(events []*types.Event) (first int64, stored int, err error) {
+	first = -1
+	p.heldMu.Lock()
+	defer p.heldMu.Unlock()
+	for _, event := range events {
+		key, value := dedup.EventKey(event), dedup.AppendedAt(event.Offset)
+		known, found, err := p.DedupStore.GetOffset(key)
+		if err != nil {
+			return first, stored, fmt.Errorf("dedup recovery lookup %q: %w", event.GetMessageId(), err)
+		}
+		if outcome, _ := dedup.DecodeOffset(known); found && outcome == dedup.Accepted {
+			continue
+		}
+		if first < 0 {
+			first = event.Offset
+		}
+		if found && known == value {
+			continue
+		}
+		if err := p.DedupStore.Put(key, value, event.GetCreatedTs()); err != nil {
+			return first, stored, fmt.Errorf("dedup recovery put %q: %w", event.GetMessageId(), err)
+		}
+		stored++
+	}
+	return first, stored, nil
 }
 
 // insertHeldLocked adds a range, keeping held ordered by offset and joining it
@@ -180,8 +224,8 @@ func (p *Partition) recordAccepted(events []*types.Event) {
 // events as read from the log, which the caller knows to be replicated as
 // required up to the last of them. Publishes still held are scheduled and
 // accepted with everything before them. The rest were found in the log after
-// a restart or a promotion and are scheduled already, so they are only
-// recorded as accepted.
+// a restart or a promotion, which schedules them (loadTimers), so they are
+// only recorded as accepted.
 func (p *Partition) AcceptAppended(logged []*types.Event) error {
 	last := int64(-1)
 	for _, event := range logged {
@@ -261,7 +305,19 @@ func (p *Partition) CutLog(offset int64) (int, error) {
 	if err := p.forgetBeyondLog(offset, "the leader's log replaces what this replica held there"); err != nil {
 		return 0, err
 	}
+	if !p.committedStays { // or else no entry that goes was committed
+		p.dedupProgress.saveMu.Lock()
+		defer p.dedupProgress.saveMu.Unlock()
+	}
+	p.dedupProgress.mu.Lock()
+	defer p.dedupProgress.mu.Unlock()
+	if !p.committedStays {
+		if err := errors.Join(p.loadDedupState(), p.lowerDurableIDs(offset)); err != nil {
+			return 0, err
+		}
+	}
 	removed, err := p.Wal.TruncateToOffset(offset)
+	p.dedupLogCut(offset)
 	if p.ConsumerGroup != nil {
 		// A read of the log made between the forgetting above and the cut
 		// saw the entries that went.

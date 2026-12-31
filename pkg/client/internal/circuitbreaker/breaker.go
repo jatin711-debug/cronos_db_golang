@@ -45,7 +45,7 @@ func DefaultConfig() Config {
 	return Config{
 		FailureThreshold: 5,
 		SuccessThreshold: 2,
-		Timeout:          10 * time.Second,
+		Timeout:          1 * time.Second,
 	}
 }
 

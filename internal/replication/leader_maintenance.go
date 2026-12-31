@@ -54,7 +54,7 @@ func (l *Leader) maintenanceLoop() {
 			l.reconnectDeadFollowers()
 			l.probeNewFollowers()
 			l.catchUpIdleFollowers()
-			l.announceLogStart()
+			l.announceToIdle()
 			l.shipConsumerProgress()
 			l.reportQuorumOffset()
 		case <-l.quit:
@@ -191,18 +191,26 @@ func (l *Leader) catchUpIdleFollowers() {
 	}
 }
 
-// announceLogStart tells followers that have nothing else coming to them where
-// the log starts now. Every append says it, so a partition that takes
-// publishes needs nothing more; on an idle one the followers would keep what
-// the leader has removed until somebody published.
-func (l *Leader) announceLogStart() {
+// announceIdleAfter is how long a follower has to have been sent nothing before
+// it is told what else there is to know of the log.
+const announceIdleAfter = 2 * time.Second
+
+// announceAgainAfter is how long an idle follower goes without a request. It may
+// have been restarted, and does not know then what is committed.
+const announceAgainAfter = 30 * time.Second
+
+// announceToIdle tells followers that have nothing else coming to them where
+// the log starts now, and how far it is committed. Every append says both, so a
+// partition that takes publishes needs nothing more. On an idle one the
+// followers would keep what the leader has removed until somebody published,
+// and one of them that is made leader would read the log for message IDs it
+// could have recorded: the last entries are committed only after they were
+// sent, and after a change of leader that is so for all of them.
+func (l *Leader) announceToIdle() {
 	if l.wal == nil {
 		return
 	}
-	start := l.wal.GetFirstOffset()
-	if start <= 0 {
-		return
-	}
+	start, committed := l.wal.GetFirstOffset(), l.CommittedEnd()
 
 	l.mu.RLock()
 	followers := make([]*FollowerInfo, 0, len(l.followers))
@@ -213,7 +221,9 @@ func (l *Leader) announceLogStart() {
 
 	for _, f := range followers {
 		f.mu.Lock()
-		due := f.client != nil && f.pendingSends == 0 && f.LastAckTS > 0 && f.logStartSent < start
+		idle := time.Since(time.UnixMilli(f.LastAckTS))
+		due := f.client != nil && f.pendingSends == 0 && f.LastAckTS > 0 &&
+			(f.logStartSent < start || (f.committedSent < committed && idle >= announceIdleAfter) || (committed > 0 && idle >= announceAgainAfter))
 		f.mu.Unlock()
 		if !due {
 			continue
@@ -221,7 +231,7 @@ func (l *Leader) announceLogStart() {
 		l.queueFollowerWork(f, nil, nil, func() error {
 			err := l.appendToFollower(f, nil, 0)
 			if err != nil {
-				l.logSendFailure(f, "Log start for", err)
+				l.logSendFailure(f, "Announcement to", err)
 			}
 			return err
 		})

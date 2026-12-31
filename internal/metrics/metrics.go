@@ -6,6 +6,7 @@
 package metrics
 
 import (
+	"strconv"
 	"sync"
 	"time"
 
@@ -185,6 +186,13 @@ var (
 		},
 		[]string{"partition"},
 	)
+	dedupMissingOffsets = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "cronos_dedup_missing_offsets",
+			Help: "Offsets of events, removed from the log since, whose message IDs this replica lacks and asks the other replicas for",
+		},
+		[]string{"partition"},
+	)
 	dedupPebbleHits = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "cronos_dedup_pebble_hits_total",
@@ -306,6 +314,12 @@ func SetDedupMetrics(partitionID string, bloomMemoryBytes uint64, falsePositiveR
 	dedupBloomMemoryBytes.WithLabelValues(partitionID).Set(float64(bloomMemoryBytes))
 	dedupBloomFalsePositiveRate.WithLabelValues(partitionID).Set(falsePositiveRate)
 	dedupPebbleHits.WithLabelValues(partitionID).Set(float64(pebbleHits))
+}
+
+// SetDedupMissingOffsets reports for how many events that are not in the log any
+// more this node lacks the message IDs.
+func SetDedupMissingOffsets(partition int32, offsets int64) {
+	dedupMissingOffsets.WithLabelValues(strconv.FormatInt(int64(partition), 10)).Set(float64(offsets))
 }
 
 // SetClusterMetrics sets cluster-level metrics.

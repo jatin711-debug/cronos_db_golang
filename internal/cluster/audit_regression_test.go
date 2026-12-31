@@ -44,6 +44,7 @@ func TestAudit_HashRingSameRackFallbackPreservesReplicationFactor(t *testing.T) 
 type staticMetadataCurrent struct{ current bool }
 
 func (s staticMetadataCurrent) MetadataCurrent() bool { return s.current }
+func (s staticMetadataCurrent) MetadataIndex() uint64 { return 0 }
 
 func TestAudit_IsPartitionWritableBlocksWhenMetadataNotCurrentOrHeldBack(t *testing.T) {
 	f := newLeadershipFixture(t, "node-1", "node-1", 3, 2, "node-1", "node-2", "node-3")

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/jatin711-debug/cronos_db_golang/internal/metrics"
 	"github.com/jatin711-debug/cronos_db_golang/internal/pebblemem"
 )
@@ -37,6 +38,9 @@ type PebbleStore struct {
 	// flushPendingMap; tests replace it, under claimMu, to fail a write.
 	writePending func(map[string]int64) error
 
+	flushes *flushFailures
+	fs      vfs.FS
+
 	quit      chan struct{}
 	wg        sync.WaitGroup
 	closeOnce sync.Once
@@ -47,6 +51,10 @@ type PebbleStore struct {
 // dataDir/dedup_<partitionID>. mem sizes its memtables and gives the cache
 // shared across partitions; nil gives the defaults and Pebble's own cache.
 func NewPebbleStore(dataDir string, partitionID int32, ttlHours int32, mem *pebblemem.Budget) (*PebbleStore, error) {
+	return newPebbleStore(dataDir, partitionID, ttlHours, mem, vfs.Default)
+}
+
+func newPebbleStore(dataDir string, partitionID int32, ttlHours int32, mem *pebblemem.Budget, fs vfs.FS) (*PebbleStore, error) {
 	// Create data directory
 	dir := filepath.Join(dataDir, fmt.Sprintf("dedup_%d", partitionID))
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -55,8 +63,11 @@ func NewPebbleStore(dataDir string, partitionID int32, ttlHours int32, mem *pebb
 
 	// Open PebbleDB with optimized settings for high throughput. The memtable
 	// size follows the node's memory limit: up to 64 MiB, Pebble's default 4.
+	flushes := &flushFailures{partitionID: partitionID}
 	opts := &pebble.Options{
+		FS:                          fs,
 		Logger:                      nil,
+		EventListener:               &pebble.EventListener{BackgroundError: flushes.failed},
 		MemTableStopWritesThreshold: 4,                       // Stay within pebblemem's planned memtable budget
 		L0CompactionThreshold:       2,                       // Trigger L0 compaction earlier (reduced from 4)
 		L0StopWritesThreshold:       20,                      // Allow more L0 files before stalling (increased from 12)
@@ -78,6 +89,8 @@ func NewPebbleStore(dataDir string, partitionID int32, ttlHours int32, mem *pebb
 		openedAt:    time.Now().UnixNano(),
 		pending:     make(map[string]int64),
 		quit:        make(chan struct{}),
+		flushes:     flushes,
+		fs:          fs,
 	}
 
 	store.writePending = store.flushPendingMap
@@ -618,7 +631,7 @@ func (p *PebbleStore) Close() error {
 		if err := p.flushPending(); err != nil {
 			errs = append(errs, fmt.Errorf("flush pending before close: %w", err))
 		}
-		if err := p.db.Flush(); err != nil {
+		if err := p.flushTables(); err != nil {
 			errs = append(errs, fmt.Errorf("flush before close: %w", err))
 		}
 		if err := p.db.Close(); err != nil {
@@ -638,7 +651,7 @@ func (p *PebbleStore) Checkpoint(destDir string) error {
 	// This store runs without Pebble's own WAL, so a checkpoint holds only
 	// what has reached an sstable. Flush the memtable first, or every ID
 	// recorded since the last flush would be missing from it.
-	if err := p.db.Flush(); err != nil {
+	if err := p.flushTables(); err != nil {
 		return fmt.Errorf("flush memtable before checkpoint: %w", err)
 	}
 	if err := p.db.Checkpoint(destDir); err != nil {

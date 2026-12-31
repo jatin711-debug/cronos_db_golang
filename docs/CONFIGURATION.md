@@ -85,7 +85,7 @@ not guaranteed disk quotas. See the [retention contract](RETENTION_AND_EVENT_LIF
 | `--event-lifecycle` | `CRONOS_EVENT_LIFECYCLE` | `false` | Enable inspecting, canceling and rescheduling future events. Standalone requires RF=1/minISR=1; a cluster requires majority acknowledgements and capable replicas/voters. Incompatible with CDC sinks and experimental features. Activation changes the persistent format; turning it off is not a supported downgrade. |
 | `--wal-relocation-bytes` | `CRONOS_WAL_RELOCATION_BYTES` | `0` | Encoded future-event bytes that a retention pass may copy forward to release pinned old segments. Requires lifecycle mode. `0` disables copying. |
 | `--max-schedule-ahead` | `CRONOS_MAX_SCHEDULE_AHEAD` | `0` | Refuse publishes and reschedules due further ahead than this duration, for example `168h`. `0` means no limit. The log is removed from its start only, so an event due far ahead keeps every later segment on disk until it is delivered, unless `--wal-relocation-bytes` copies it forward. |
-| `--backup-interval` | `CRONOS_BACKUP_INTERVAL` | `1h` | Back up partitions at wall-clock multiples of this duration. `0` disables scheduled backups. Choose an interval that matches how much recovery work you can tolerate. |
+| `--backup-interval` | `CRONOS_BACKUP_INTERVAL` | `1h` | Back up partitions at wall-clock multiples of this duration. `0` disables scheduled backups. Choose an interval that matches how much recovery work you can tolerate. Publishes wait while the message IDs, consumer state and dead letters are saved and the logs are cut: about 0.1 s on a fast disk, up to about a second on a slow one or with gigabytes of data. |
 | `--backup-retention` | `CRONOS_BACKUP_RETENTION` | `168h` | How long backup generations are kept. `0` keeps them indefinitely, so monitor free space. |
 | `--backup-dir` | `CRONOS_BACKUP_DIR` | empty | Backup destination; empty uses `backups` under the data directory. Use a separate volume/failure domain to survive loss of the data volume. |
 
@@ -154,7 +154,7 @@ payloads held by the scheduler, not the whole process.
 | Flag | Environment variable | Default | What it does and when to change it |
 |---|---|---|---|
 | `--dedup-ttl` | `CRONOS_DEDUP_TTL_HOURS` | `168` | Hours to retain message-ID deduplication records. IDs are unique per topic: the same ID on two topics is two messages. Cover your longest publish retry/backfill window. After expiration, a repeated ID can be accepted again. |
-| `--bloom-capacity` | `CRONOS_BLOOM_CAPACITY` | `100000000` | Expected IDs per partition for the Bloom filter that avoids disk lookups. Larger capacity uses more memory; the durable dedup store remains authoritative. |
+| `--bloom-capacity` | `CRONOS_BLOOM_CAPACITY` | `100000000` | Expected IDs per partition for the Bloom filter that avoids disk lookups. Larger capacity uses more memory, about 1.25 bytes per ID: 125 MB at the default. A node holds a filter for each partition it leads, so in a cluster size it for the partitions a node leads when another one is down. The durable dedup store remains authoritative. |
 | `--follower-reads` | `CRONOS_FOLLOWER_READS` | `false` | Allow followers to serve replay reads. Their view can lag the leader; leave off when replay must use the leader. |
 | `--exactly-once-commits` | `CRONOS_EXACTLY_ONCE_COMMITS` | `false` | Experimental commit-ID storage. Refused in production and unused by the normal Ack path; enabling it does not provide end-to-end exactly-once delivery. |
 
@@ -180,7 +180,7 @@ certificates. Changing the replication factor does not create missing nodes.
 | `--raft-join` | `CRONOS_RAFT_JOIN` | empty | Parsed but unused. Join through `--cluster-seeds`; changing this value has no effect. |
 | `--virtual-nodes` | `CRONOS_VIRTUAL_NODES` | `2048` | Hash-ring positions per node. More positions spread partition ownership more evenly; nodes should agree on this value. |
 | `--heartbeat-interval` | `CRONOS_HEARTBEAT_INTERVAL` | `1s` | Time between membership heartbeats. Shorter intervals increase traffic and detect failures sooner. |
-| `--failure-timeout` | `CRONOS_FAILURE_TIMEOUT` | `5s` | Heartbeat silence before failure detection escalates. Allow for expected network pauses to avoid unnecessary leadership changes. |
+| `--failure-timeout` | `CRONOS_FAILURE_TIMEOUT` | `5s` | Silence after which a node is suspected and other nodes are elected to lead its partitions; those take no publishes until then. Allow for expected network pauses to avoid unnecessary leadership changes. |
 | `--suspect-timeout` | `CRONOS_SUSPECT_TIMEOUT` | `3s` | Time a suspected node remains suspect before it is considered dead. |
 | `--use-memberlist` | `CRONOS_USE_MEMBERLIST` | `false` | Unsupported. Setting `true` fails startup; the server uses its own membership protocol. |
 | `--clock-skew-threshold-ms` | `CRONOS_CLOCK_SKEW_THRESHOLD_MS` | `5000` | Parsed but unused; this setting currently enforces no clock-skew limit. Synchronize node clocks operationally. |

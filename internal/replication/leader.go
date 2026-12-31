@@ -110,7 +110,8 @@ type FollowerInfo struct {
 	NextOffset int64
 	// LastAckTS is the unix timestamp of the last successful ack from the follower.
 	LastAckTS int64
-	// HighWatermark is the highest offset the follower has acknowledged.
+	// HighWatermark is the highest offset the follower has acknowledged, -1
+	// when it has acknowledged none.
 	HighWatermark int64
 	// Connected is true when a gRPC client is currently configured for the follower.
 	Connected bool
@@ -131,6 +132,9 @@ type FollowerInfo struct {
 	queued [][]*types.Event
 	// pendingSends counts queued and in-flight sends. Guarded by mu.
 	pendingSends int
+	// owed are the publishes whose batches found the queue full. One send behind
+	// it reads those from the log (see queueOwed). Guarded by mu.
+	owed []*PendingReplication
 
 	// progressSent is the consumer-progress version this follower last
 	// acknowledged; progressSending marks a send in flight. Guarded by mu.
@@ -187,6 +191,9 @@ type FollowerInfo struct {
 	// logStartSent is the log start this follower was last told and
 	// acknowledged. Guarded by mu.
 	logStartSent int64
+	// committedSent is the offset through which this follower was told that
+	// the log is committed, plus one. Guarded by mu.
+	committedSent int64
 }
 
 // progressResendInterval bounds how long a follower can go without a fresh
@@ -206,7 +213,7 @@ const progressResendInterval = 30 * time.Second
 const progressFullInterval = 30 * time.Minute
 
 // maxPendingSendsPerFollower bounds the batches a slow follower may hold in
-// memory. Beyond it the follower is skipped and later caught up from the WAL.
+// memory. What comes beyond it is sent from the WAL (see queueOwed).
 // Publishes wait for their quorum outside the partition's publish lock (see
 // StartReplication), so a follower has a batch queued for every publish in
 // flight on the partition; the bound leaves room for them.
@@ -293,11 +300,12 @@ func (l *Leader) AddFollower(id, address string) error {
 		nextOffset = l.wal.GetNextOffset()
 	}
 	l.followers[id] = &FollowerInfo{
-		ID:         id,
-		Address:    address,
-		NextOffset: nextOffset,
-		Connected:  false,
-		InSync:     false,
+		ID:            id,
+		Address:       address,
+		NextOffset:    nextOffset,
+		HighWatermark: -1, // it has acknowledged nothing yet
+		Connected:     false,
+		InSync:        false,
 	}
 	l.mu.Unlock()
 
@@ -562,7 +570,9 @@ func computeBatchChecksum(events []*types.Event) uint32 {
 	h := crc32.NewIEEE()
 	buf := make([]byte, 20)
 	for _, e := range events {
-		if e.Checksum == 0 {
+		// That of an event without a payload is 0. Setting it again would be a
+		// write to an event that other sends read.
+		if e.Checksum == 0 && len(e.Payload) > 0 {
 			e.Checksum = crc32.ChecksumIEEE(e.Payload)
 		}
 		binary.BigEndian.PutUint64(buf[0:8], uint64(e.Offset))
