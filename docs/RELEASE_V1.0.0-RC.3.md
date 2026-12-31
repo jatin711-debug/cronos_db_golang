@@ -124,7 +124,7 @@ image stay on v0.16.0.
 ## Verification
 
 On the source of this release (`a3c9c16`; the commits after it change only
-documentation), on Linux amd64, in nightly run 52815518586:
+documentation and a unit test), on Linux amd64, in nightly run 52815518586:
 
 - The 39 acceptance tests that run as processes on one machine, three times each.
 - Network partitions, and restarts of memory-limited containers with a gigabyte
