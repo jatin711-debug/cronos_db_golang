@@ -186,6 +186,7 @@ func TestBackupRestoresWholePartitionState(t *testing.T) {
 		}
 
 		// Timers are not in a backup; they come back from the log.
+		waitForTimers(t, p)
 		if got := p.Scheduler.GetTimingWheelDepth(); got != 3 {
 			t.Errorf("partition %d: %d timers pending after restore, want the 3 future events", p.ID, got)
 		}
