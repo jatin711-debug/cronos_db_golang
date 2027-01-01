@@ -48,7 +48,15 @@ pids=()
 stop() {
   trap - EXIT
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
-  for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+  # One that goes on would take its CPU from every later measurement.
+  for _ in $(seq 60); do
+    if ! kill -0 "${pids[@]}" 2>/dev/null; then break; fi
+    sleep 0.5
+  done
+  for pid in "${pids[@]}"; do
+    if kill -KILL "$pid" 2>/dev/null; then echo "a node did not stop within 30 s and was killed" >&2; fi
+    wait "$pid" 2>/dev/null || true
+  done
   rm -rf "$private" "$out"/node?-data
 }
 trap stop EXIT
