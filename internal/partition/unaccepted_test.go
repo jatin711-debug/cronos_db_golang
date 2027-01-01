@@ -130,7 +130,11 @@ func TestHeldRangesMergeInAnyOrder(t *testing.T) {
 // Recovery records where a logged event is instead of a bare claim, so that a
 // retry can be answered from the log.
 func TestRecoverDedupFromWALRecordsLogPosition(t *testing.T) {
-	pm := NewPartitionManager("node-1", unacceptedTestConfig(t))
+	// Without replicas everything in the log is accepted, and recorded as that in the
+	// background at any moment.
+	cfg := unacceptedTestConfig(t)
+	cfg.ClusterEnabled, cfg.ReplicationFactor, cfg.MinInSyncReplicas = true, 3, 2
+	pm := NewPartitionManager("node-1", cfg)
 	defer pm.StopAllPartitions()
 	if err := pm.CreatePartition(0, "orders"); err != nil {
 		t.Fatal(err)
