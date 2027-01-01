@@ -161,6 +161,13 @@ from the third hour on, with a limit of 384 MiB, and around 265 MiB without cgo.
 Whether anything grows more slowly than these runs can show is for the long run
 below.
 
+**And with the released v1.0.0-rc.3.** All three passed again (run 53028287836 on
+`c40fe05`). 5,780,594 events were accepted, and each was delivered to both groups or
+dead-lettered as intended, and exported; none came early. After a killed leader the
+partitions took publishes again within 5.0 and 7.9 s, after the loss of the whole
+cluster within 11.9 s. Memory outside the Go runtime stayed below 10 MiB at the
+median of every half hour in the steady run with cgo.
+
 **Nodes on hosts of their own.** `scripts/soak/ssh-nodes.sh` runs `TestSoak` with
 its nodes on three machines and can switch these off and on. It was tried for 20
 minutes with stand-ins on one machine. The gate below, 24 to 72 hours on separate
