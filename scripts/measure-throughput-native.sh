@@ -123,6 +123,16 @@ else
     "-partition-count=$partitions" "${load[@]}" > "$out/loadtest.txt" 2> "$out/client.log" || status=$?
   grep -E 'Duration:|Total Published:|Total Errors:|Throughput:' "$out/loadtest.txt" || true
 fi
-for n in 1 2 3; do echo "node$n $(awk '/^VmHWM/ {printf "%.0f MiB", $2 / 1024}' "/proc/${pids[n - 1]}/status" 2>/dev/null || echo exited)"; done | tee "$out/peak-memory.txt"
+# What each node used in all. CPU time per event differs less between runs than the
+# rate does on a machine that the nodes share.
+ticks=$(getconf CLK_TCK)
+for n in 1 2 3; do
+  proc=/proc/${pids[n - 1]}
+  if [ -r "$proc/stat" ]; then
+    echo "node$n $(awk '/^VmHWM/ {printf "%.0f MiB", $2 / 1024}' "$proc/status"), $(sed 's/.*) //' "$proc/stat" | awk -v t="$ticks" '{printf "%.1f", ($12 + $13) / t}') s of CPU"
+  else
+    echo "node$n exited"
+  fi
+done | tee "$out/resources.txt"
 echo "results: $out"
 exit $status
