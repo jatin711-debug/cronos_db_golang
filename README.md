@@ -144,10 +144,11 @@ Read the [release requirements and limits](docs/PRODUCTION_RELEASE.md) and
 
 ## Performance
 
-The recorded v0.7.0 tests delivered roughly **17–19K events/second** with
-production security and durability settings on three processes sharing one
-laptop. These are dated measurements, not a deployment capacity guarantee.
-The [benchmark record](docs/CLUSTER_PERFORMANCE_VALIDATION_2026-10-16.md)
+v1.0.0-rc.3 accepted and delivered roughly **55–60K events/second** with
+production security and durability settings, in batches of 1,000, on three
+processes sharing one cloud machine with 4 CPUs. v0.7.0 reached 20–23K in the
+same test. These are dated measurements, not a deployment capacity
+guarantee. The [benchmark record](docs/CLUSTER_PERFORMANCE_VALIDATION_2027-01-01.md)
 includes the hardware, settings, comparisons, and limits.
 
 ## Documentation
