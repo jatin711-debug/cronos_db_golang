@@ -118,8 +118,8 @@ image stay on v0.16.0.
   such an event again until it has them. That can be the case for seconds to
   minutes after a node was replaced or was down for long, and only if the leader
   fails in that time.
-- Where the nodes use all of their CPUs, throughput is up to about 18% lower
-  than with v1.0.0-rc.2, because every replica records the message IDs. See the
+- Where the nodes use all of their CPUs, throughput is 3% to 9% lower than
+  with v1.0.0-rc.2, because every replica records the message IDs. See the
   [measurements](CLUSTER_PERFORMANCE_VALIDATION_2027-01-01.md).
 - Dead letters that wait to be retried are forgotten when another node becomes
   the partition's leader. They stay in the queue; retry them again.

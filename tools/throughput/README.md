@@ -2,7 +2,7 @@
 
 The harness measures the candidate selected for a run. Published results are in the
 records of [2027-01-01](../../docs/CLUSTER_PERFORMANCE_VALIDATION_2027-01-01.md)
-(v0.7.0, v0.16.0 and v1.0.0-rc.3) and
+(v0.7.0, v0.16.0, v1.0.0-rc.2 and v1.0.0-rc.3) and
 [2026-10-16](../../docs/CLUSTER_PERFORMANCE_VALIDATION_2026-10-16.md) (v0.7.0); the
 [release requirements](../../docs/PRODUCTION_RELEASE.md) track unproven capacity.
 
