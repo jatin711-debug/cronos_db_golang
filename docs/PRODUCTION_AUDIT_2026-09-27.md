@@ -744,7 +744,7 @@ Sources: [worker.go:50](../internal/delivery/worker.go#L50), [worker.go:95](../i
 
 The WAL record can survive while the scheduling contract is lost. Timer recovery checkpoints have the same general requirement: a replay frontier is safe only if all earlier pending work is durably represented elsewhere.
 
-Sources: [snapshot.go:62](../internal/partition/snapshot.go#L62), [manager.go:597](../internal/partition/manager.go#L597), [scheduler.go:555](../internal/scheduler/scheduler.go#L555), [scheduler.go:651](../internal/scheduler/scheduler.go#L651), [manager.go:1191](../internal/partition/manager.go#L1191).
+Sources: [snapshot.go:62](https://github.com/jatin711-debug/cronos_db_golang/blob/2d87a133dff7fa863a2210a8be3e6345b8a82f08/internal/partition/snapshot.go#L62), [manager.go:597](../internal/partition/manager.go#L597), [scheduler.go:555](../internal/scheduler/scheduler.go#L555), [scheduler.go:651](../internal/scheduler/scheduler.go#L651), [manager.go:1191](../internal/partition/manager.go#L1191).
 
 **Required:** choose one coherent recovery model: a durable pending-timer index with a proven replay frontier, or WAL reconstruction with safe completion filtering. Scan overdue/eligible cold entries from a persisted frontier. Rebuild scheduling and dedup state before making a promoted replica writable. Verify multiple consecutive restarts, not only the first replay.
 

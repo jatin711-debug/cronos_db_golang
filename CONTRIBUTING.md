@@ -89,7 +89,7 @@ Architecture and developer walkthrough:
 
 ## Pull Request Process
 
-1. **Fork & Branch:** Create a focused branch for your change, from `developement` (the development branch; `main` is fast-forwarded to it when CI passes).
+1. **Fork & Branch:** Create a focused branch for your change, from `main`.
 2. **Code Style:** Run `gofmt` (or `make lint`). Prefer clear GoDoc on exported types and fields.
 3. **Tests:** Add or update tests. Unit tests must pass; add integration/chaos coverage when changing cluster/replication paths.
 4. **Docs:** Update architecture or feature docs when behavior or defaults change.
