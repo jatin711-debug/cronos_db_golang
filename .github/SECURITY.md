@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes go into the development branch, `main`, and the next release. Only the
+Security fixes go into `main` and the next release. Only the
 latest release is supported; there are no fixes for older ones.
 
 | Version | Supported          |

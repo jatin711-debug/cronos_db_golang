@@ -19,7 +19,7 @@ import re
 
 from mkdocs.structure.files import File
 
-GITHUB_BLOB = "https://github.com/jatin711-debug/cronos_db_golang/blob/developement/"
+GITHUB_BLOB = "https://github.com/jatin711-debug/cronos_db_golang/blob/main/"
 
 # Root-level docs injected into the site: repo path -> site path.
 ROOT_PAGES = {
@@ -46,8 +46,6 @@ def on_files(files, config):
             continue
         with open(abs_path, encoding="utf-8") as fh:
             content = fh.read()
-        # The repo README is the site homepage (index.md).
-        content = content.replace("](README.md", "](index.md")
         files.append(File.generated(config, site_path, content=content))
     return files
 
@@ -126,7 +124,7 @@ def on_page_markdown(markdown, page, config, files):
             if line:
                 fragment = "L" + line
 
-        url = GITHUB_BLOB + path_part.lstrip("./")
+        url = GITHUB_BLOB + path_part.removeprefix("./")
         if fragment:
             url += "#" + fragment
         return f"{prefix}{url}{suffix})"

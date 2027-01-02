@@ -694,16 +694,15 @@ Rust tests, dashboard tests/build, Go/npm vulnerability checks, Helm assertions,
 a scan of the built image for known vulnerabilities, a fault campaign against
 three server processes, and a disposable kind cluster running the production
 chart with security enabled. It runs for pull requests and for pushes to
-`main`. Work on the development branch is not checked as it is pushed; a
-commit there can be checked on request with
-`gh workflow run ci.yml --ref developement`.
+`main`. Another branch is not checked as it is pushed; a commit there can be
+checked on request with `gh workflow run ci.yml --ref <branch>`.
 The five jobs (`go`, `fault-campaign`, `dashboard-and-chart`, `go-security`,
 `production-chart-startup`) are required checks on `main` since 2026-10-13, for
 administrators as well: `main` moves only to a commit on which all five have
 passed in a run for a pull request or a push. A run on request does not count
 for this, because GitHub does not hold its results against the commit. A
-release therefore goes through a pull request from the development branch to
-`main`, which runs the five jobs, and `main` moves when they are green. A
+release therefore goes through a pull request to `main`, which runs the five
+jobs, and `main` moves when they are green. A
 vulnerability finding fails its job; it is not silently waived.
 
 Run chart assertions locally with `python scripts/check-production-chart.py`
@@ -759,7 +758,7 @@ The acceptance tests make faults that show once in a few runs, and a change
 gets one run. `.github/workflows/nightly.yml` runs them three times over
 every night on `main`, on processes and on containers, and keeps the node
 logs of a failure for two weeks. It runs on request for any branch:
-`gh workflow run nightly.yml --ref developement`.
+`gh workflow run nightly.yml --ref <branch>`.
 
 ### Binaries
 
@@ -920,7 +919,7 @@ them has to show it for itself first.
 
 ## What `v0.7.0` was released without
 
-Releases are cut from the development branch when CI is green on the
+Releases are cut from `main` when CI is green on the
 commit. `v0.7.0` was published as the latest release and as the `latest`
 image; the five CI jobs are required checks on `main` (see [Checks](#checks)).
 
