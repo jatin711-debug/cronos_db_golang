@@ -1972,10 +1972,10 @@ Where this section and those two differ, they are right.
 - Current releases (`v0.14.0`+) publish signed multi-arch (`linux/amd64` and
   `linux/arm64`) container images with SLSA provenance and SPDX SBOM via
   `release.yml` (see [docs/PRODUCTION_RELEASE.md](docs/PRODUCTION_RELEASE.md)).
-  The release gates of the [1.0 readiness review](docs/RELEASE_READINESS_1.0.0_2026-10-28.md)
-  are still open: a multi-host soak, recovery and upgrade drills, and machine
-  or power-loss testing. Deployment-specific capacity is unproven, and no new
-  capacity claim is made.
+  Of the release gates of the [1.0 readiness review](docs/RELEASE_READINESS_1.0.0_2026-10-28.md),
+  the soak of 24 to 72 hours on separate hosts with real power cuts is still
+  open ([what 1.0 was released without](docs/PRODUCTION_RELEASE.md#what-v100-was-released-without)).
+  Deployment-specific capacity is unproven, and no new capacity claim is made.
 - Replication lag is reported by a partition's leader only. Partition health
   answers for any partition the node holds. Retention and compaction take
   partition 0 as "all local partitions".

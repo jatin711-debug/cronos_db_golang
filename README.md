@@ -53,7 +53,7 @@ docker run --rm --name cronos-dev \
   -p 127.0.0.1:9000:9000 \
   -p 127.0.0.1:8080:8080 \
   -v cronos-data:/data \
-  johnny711dock/cronos-db:0.16.0 \
+  johnny711dock/cronos-db:1.0.0 \
   --dev --node-id=local --data-dir=/data
 ```
 
@@ -77,7 +77,7 @@ and admin binaries for Linux, macOS, and Windows are on the
 With Go 1.26.12 or later, add the SDK to your application:
 
 ```bash
-go get github.com/jatin711-debug/cronos_db_golang@v0.16.0
+go get github.com/jatin711-debug/cronos_db_golang@v1.0.0
 ```
 
 This program connects to the development node and publishes a JSON event
@@ -140,11 +140,13 @@ Future-event cancellation and rescheduling are opt-in and have upgrade
 constraints. Transactions, online partition splitting, cross-region
 replication, and exactly-once commits are refused in production.
 Read the [release requirements and limits](docs/PRODUCTION_RELEASE.md) and
-[upgrade notes](docs/RELEASE_V0.16.0.md) before deploying.
+[release notes](docs/RELEASE_V1.0.0.md) before deploying: they say how to upgrade,
+and what has not been tested, such as a long run on separate machines. What stays
+compatible through 1.x is in the [compatibility promise](docs/COMPATIBILITY.md).
 
 ## Performance
 
-v1.0.0-rc.3 accepted and delivered roughly **55–60K events/second** with
+v1.0.0 accepted and delivered roughly **55–60K events/second** with
 production security and durability settings, in batches of 1,000, on three
 processes sharing one cloud machine with 4 CPUs. v0.7.0 reached 20–23K in the
 same test. These are dated measurements, not a deployment capacity

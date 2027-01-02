@@ -9,6 +9,10 @@ known issues**. Passing the existing tests does not establish completeness:
 the three new Go probes and the new chart assertion fail while the corresponding
 ordinary SDK, backup and chart tests pass.
 
+**v1.0.0 was released with one of the gates below open**: no soak of 24 to 72 hours on
+separate hosts, and no power cut of a real disk. See the
+[v1.0.0 notes](RELEASE_V1.0.0.md#what-has-not-been-tested).
+
 ## Resolution
 
 All thirteen are fixed on branch `fix/1.0-readiness`. Each probe became a

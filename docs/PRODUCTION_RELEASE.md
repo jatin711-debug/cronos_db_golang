@@ -1,5 +1,22 @@
 # Production release requirements
 
+**v1.0.0 is the first stable release.** Its server and client are those of
+v1.0.0-rc.3. What stays compatible from here on is in the
+[compatibility promise](COMPATIBILITY.md). One release gate is open: a soak of 24
+to 72 hours with the nodes on separate hosts and their power cut (see
+[below](#what-v100-was-released-without)).
+
+## v1.0.0 release
+
+The [v1.0.0 notes](RELEASE_V1.0.0.md) say how to upgrade and what was tested. The
+chart and default image tag are `1.0.0`. The release workflow builds, scans and
+tests the images and publishes them to `ghcr.io/jatin711-debug/cronos-db` with
+attested provenance, an SBOM and a cosign signature; the same index is copied to
+`johnny711dock/cronos-db:1.0.0` and `:latest`. Publication status, checksums and
+the exact deployment digest are on the
+[release page](https://github.com/jatin711-debug/cronos_db_golang/releases/tag/v1.0.0).
+This release makes no capacity claim.
+
 **v0.16.0 hardens the Go SDK and core distributed subsystems, adds the Schema
 Registry HTTP Admin API and `cronos-admin schema` CLI, automates Docker Hub
 `:latest` tagging, and expands fault-injection acceptance coverage**: `pkg/client`
@@ -883,6 +900,23 @@ second; the last column says what they do not show.
 
 No throughput, payload-size or latency figure is promised. None has been
 measured on production hardware.
+
+## What v1.0.0 was released without
+
+These are limits of what has been shown, not defects that are known:
+
+- **A long run on separate hosts.** The release requirements asked for 24 to 72
+  hours. Runs of five hours passed with the three nodes on one machine. On separate
+  hosts there was one run of two hours, with v0.14.2
+  ([record](PRODUCTION_VALIDATION.md#separate-host-soak-2026-12-01)).
+- **A power cut of a real disk.** The simulated cuts drop what was not synced. They do
+  not show what a disk does that loses or reorders writes it has confirmed.
+- **Capacity on production hardware.** See
+  [Performance](PERFORMANCE.md) for what was measured, and where.
+
+`scripts/soak/ssh-nodes.sh` runs the first two on three Linux hosts
+([how](FAULT_TESTING.md#with-three-hosts-and-ssh)). A deployment that depends on one of
+them has to show it for itself first.
 
 ## What `v0.7.0` was released without
 
