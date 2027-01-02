@@ -70,6 +70,34 @@ the two hours and the other two stayed flat, which only a longer run can tell
 apart from growth that levels off. The gate asks for 24 to 72 hours; this was
 two, in one data center, over SSH tunnels.
 
+## v1.0.0 — 2027-01-02
+
+The server and the client are those of v1.0.0-rc.3 (`c40fe05`), so what is recorded for
+it below holds. Added since:
+
+**From v0.16.0.** The `upgrade` job of nightly run 53309731102 (on `bf171e0`, the same
+server) started from v0.16.0 instead of the last release candidate and passed: the
+rolling upgrade, the rollback and the second upgrade under traffic, the restore from
+backups that v0.16.0 made, and `TestDataDrill` with a gigabyte on each node.
+`TestRollingUpgradeAndRollback` now also registers a topic schema before the upgrade,
+since v1.0.0 copies schemas into the cluster's metadata by itself. Against v0.16.0 on
+the development machine every node had the schema after each of the three steps, and
+every partition refused an event that breaks it. All of the 641, 504 and 561 events
+published during the steps were delivered.
+
+**A failed nightly.** In the scheduled run 53284698915 on `bf171e0`, `TestPowerLoss`
+failed ten seconds before its first power cut: node3 exited, because its disk was gone
+(`transport endpoint is not connected`). LazyFS, which simulates the disk, had crashed.
+The same LazyFS crashed on the development machine within a second with nothing but a
+script writing to it, 1 time in 34. It changes its table of locks from several threads
+without holding one; the race detector reports 271 conflicts with several threads and
+none with one. The test now runs it with one thread, and says so when it ends before its
+time. With that the test passed with `every_event` and `batch`, and with `periodic`,
+where it has to find lost events, it found 22.
+
+**Still open:** a soak of 24 to 72 hours on separate hosts with power cuts. v1.0.0 was
+released without it.
+
 ## Towards v1.0.0-rc.3 — 2026-12-30
 
 Measured on the changes since v1.0.0-rc.2, most of it on GitHub's shared runners:

@@ -1,10 +1,10 @@
 # Power-loss and network-fault testing
 
 The acceptance suite kills nodes, wipes their disks and cuts the network
-between containers, all on one machine. Two release gates need more than
-that: proof that a power cut loses no acknowledged event, and a soak on
-separate hosts. This page covers the tools for both and what each has shown
-so far.
+between containers, all on one machine. Two questions need more than that:
+whether a power cut loses an acknowledged event, and how a cluster does over days on
+separate hosts. This page covers the tools for both and what each has shown so far.
+v1.0.0 was released without the second, and without a power cut of a real disk.
 
 ## Power cuts with LazyFS
 
@@ -40,6 +40,10 @@ version, pass a configuration with `CRONOS_LAZYFS_CONFIG` and put `{{FIFO}}`
 where the fault FIFO path goes.
 
 `CRONOS_POWERLOSS_FSYNC` sets the nodes' `--fsync-mode` (`every_event`).
+
+The test runs LazyFS with one thread (`-s`). With more, this version of it can crash,
+which takes the node's disk away and ends the node. The test reports that as what it
+is, "LazyFS ended during the test".
 
 **Results (2026-11-19, WSL2 Ubuntu 24.04, LazyFS at commit `3edad01`):**
 
@@ -138,8 +142,8 @@ partition, or on one only for a link that fails in one direction.
 
 The soak (`TestSoak`) runs its three nodes as processes of one machine. It
 finds lost or early events, leaks and unbounded growth, but the nodes share
-one kernel, disk, clock and power supply. The 1.0 gate asks for 24 to 72
-hours on three hosts.
+one kernel, disk, clock and power supply. The release requirements ask for 24 to
+72 hours on three hosts, which has not been done yet.
 
 With `CRONOS_SOAK_REMOTE` naming a JSON file, `TestSoak` drives a cluster
 whose nodes run on other hosts. It keeps its ledger on the machine it runs

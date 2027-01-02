@@ -240,6 +240,7 @@ type lazyMount struct {
 	dir, root, fifo string
 	cmd             *exec.Cmd
 	out             *bytes.Buffer
+	ended           chan error // has LazyFS's exit status once it has ended
 }
 
 func mountLazyFS(t *testing.T, bin, base string) *lazyMount {
@@ -267,11 +268,15 @@ func mountLazyFS(t *testing.T, bin, base string) *lazyMount {
 	if err := os.WriteFile(config, []byte(strings.ReplaceAll(template, "{{FIFO}}", m.fifo)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	m.cmd = exec.Command(bin, m.dir, "--config-path", config, "-o", "modules=subdir", "-o", "subdir="+m.root, "-f")
+	// -s: one thread. With more, LazyFS 0.2 can crash, as it changes its table of
+	// locks without holding one, and takes the node's disk away with it.
+	m.cmd = exec.Command(bin, m.dir, "--config-path", config, "-o", "modules=subdir", "-o", "subdir="+m.root, "-f", "-s")
 	m.cmd.Stdout, m.cmd.Stderr = m.out, m.out
 	if err := m.cmd.Start(); err != nil {
 		t.Fatalf("start LazyFS: %v", err)
 	}
+	m.ended = make(chan error, 1)
+	go func() { m.ended <- m.cmd.Wait() }()
 	t.Cleanup(func() { m.unmount(t) })
 	deadline := time.Now().Add(30 * time.Second)
 	for !mounted(m.dir) {
@@ -300,6 +305,12 @@ func (m *lazyMount) recover(t *testing.T) {
 }
 
 func (m *lazyMount) unmount(t *testing.T) {
+	select {
+	case err := <-m.ended:
+		t.Errorf("LazyFS ended during the test (%v), and the node's disk at %s went with it; this is no fault of the node's:\n%s", err, m.dir, m.out.String())
+		m.ended <- err
+	default:
+	}
 	command := []string{"fusermount3", "-u", m.dir}
 	if raw := os.Getenv("CRONOS_LAZYFS_UNMOUNT"); raw != "" {
 		command = append(strings.Fields(raw), m.dir)
@@ -309,10 +320,8 @@ func (m *lazyMount) unmount(t *testing.T) {
 	if out, err := exec.Command(command[0], command[1:]...).CombinedOutput(); err != nil && mounted(m.dir) {
 		t.Errorf("unmount %s: %v: %s", m.dir, err, out)
 	}
-	done := make(chan struct{})
-	go func() { _ = m.cmd.Wait(); close(done) }()
 	select {
-	case <-done:
+	case <-m.ended:
 	case <-time.After(10 * time.Second):
 		_ = m.cmd.Process.Kill()
 	}

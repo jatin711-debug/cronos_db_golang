@@ -49,6 +49,7 @@ can break a promise. The release notes say so then.
 
 `scripts/check-compatibility.sh` compares the Go client, the messages and the
 flags with an earlier release. The nightly tests upgrade a running cluster from
-the last release and roll it back, under traffic; restore a cluster from the
-backups of the last release; and upgrade one with gigabytes on every node
+the last release and roll it back, under traffic and with a topic schema; restore
+a cluster from the backups of the last release; and upgrade one with gigabytes on
+every node
 ([Release Requirements](PRODUCTION_RELEASE.md)).
